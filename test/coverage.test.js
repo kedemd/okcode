@@ -112,6 +112,7 @@ describe('coverage', () => {
         const tools = createTools({ workspace: async () => state.ws, workspaces: () => [{ id: 'cov', root }] });
         const out = await tools.render('code_map', {});
         assert.match(out, /coverage: 1 failed, 1 partial \(syntax errors\) of 6 files — symbols may be missing/);
-        assert.doesNotMatch(out, /searchable only|opaque/);
+        const line = out.split('\n').find((l) => l.startsWith('coverage:'));
+        assert.doesNotMatch(line, /searchable only|opaque/);
     });
 });

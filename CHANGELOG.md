@@ -11,6 +11,10 @@
 
 **Changes**
 
+- New `coverage` verb (`ws.coverage({ dir, lang, limit, offset })`, `okcode coverage [--dir D] [--lang L]`): what the
+  index did not parse and why — totals, per language, then each file as failed / partial (syntax errors at given
+  lines) / searchable-only / opaque / skipped, with a concrete reason. code_map shows a one-line summary. Tree-sitter
+  records now keep their syntax-error lines (query versions bumped: tree-sitter files re-parse once).
 - Opening an indexed workspace costs a fraction of the memory it did. The in-memory index no longer holds JSON trees:
   symbols are compact typed records shared between copies, and imports, exports, references and the other analyser
   fields are kept as compact JSON text, parsed only by the verbs that read them. The store is read in pages of 256

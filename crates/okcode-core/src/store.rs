@@ -1502,6 +1502,12 @@ impl Store {
             _ => Vec::new(),
         };
         row.insert("references".into(), Value::Array(refs));
+        // The lines a recovering parser hit ERROR/MISSING nodes at (coverage reports the file as partial).
+        if let Some(Value::Array(a)) = file.get("syntaxErrors") {
+            if !a.is_empty() {
+                row.insert("syntaxErrors".into(), Value::Array(a.clone()));
+            }
+        }
         let row = Value::Object(row);
         let mut warnings = Vec::new();
         let mut symbols = Vec::new();

@@ -228,6 +228,38 @@ pub fn structure(w: &Ws) -> R {
     Ok(())
 }
 
+/// coverage: what the index did not take, or took without symbols, and why.
+pub fn coverage(w: &Ws) -> R {
+    let opt = |k: &str| fv(w.a, k).filter(truthy).unwrap_or(Value::Null);
+    let cv = w.call("coverage", vec![json!({ "dir": opt("dir"), "lang": opt("lang"), "limit": opt("limit"), "offset": opt("offset") })])?;
+    if w.json() {
+        j(&plain(&cv));
+        return Ok(());
+    }
+    let t = &cv["totals"];
+    out(&format!("\n{} ({})", u(&cv, "id"), w.root));
+    out(&format!(
+        "  {} files · {} parsed · {} partial · {} failed · {} searchable only · {} opaque · {} skipped\n",
+        u(t, "files"), u(t, "parsed"), u(t, "partial"), u(t, "failed"), u(t, "searchableOnly"), u(t, "opaque"), u(t, "skipped")
+    ));
+    out("  LANGUAGE           FILES  PARSED  FAILED  SEARCHABLE-ONLY");
+    for l in items(&cv["byLang"]) {
+        out(&format!("  {} {} {} {} {}", pad(&l["lang"], 18), pad(&l["files"], 6), pad(&l["parsed"], 7), pad(&l["failed"], 7), u(&l, "searchableOnly")));
+    }
+    let files = items(&cv["files"]);
+    if !files.is_empty() {
+        out("\n  NOT FULLY PARSED");
+        for f in &files {
+            out(&format!("  {} {} {}", pad(&f["state"], 16), pad(&f["file"], 34), u(f, "reason")));
+        }
+    }
+    if truthy(&cv["truncated"]) {
+        out(&format!("  [showing {} of {} — continue with --offset {}]", files.len(), u(&cv, "total"), u(&cv, "next")));
+    }
+    out("");
+    Ok(())
+}
+
 /// The paging footer find and refs print: `[showing N of M — continue with --offset K]`.
 fn footer(hits: &Value, n: usize, at_least_key: &str) {
     if truthy(prop(hits, "truncated")) && !prop(hits, "next").is_null() {

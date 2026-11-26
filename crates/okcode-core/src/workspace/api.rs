@@ -18,11 +18,11 @@ use serde_json::{json, Value};
 pub const METHODS: &[&str] = &[
     "refresh", "scanWarnings", "sync", "flush", "structure", "packages", "package", "find", "ask", "files", "symbols",
     "outline", "mentions", "grep", "isLibraryPath", "glob", "refs", "importers", "read", "readFile", "readAt", "editBatch",
-    "edit", "writeAt", "writeWholeFile", "syntaxCheck", "stats", "close", "callers", "callees", "impact",
+    "edit", "writeAt", "writeWholeFile", "syntaxCheck", "stats", "close", "callers", "callees", "impact", "coverage",
 ];
 pub const SYNC_METHODS: &[&str] = &["isLibraryPath", "scanWarnings"];
 /// The methods that never read a symbol: they run without loading them.
-const SYMBOL_FREE: &[&str] = &["refresh", "scanWarnings", "sync", "flush", "grep", "isLibraryPath", "glob", "close", "callers", "callees"];
+const SYMBOL_FREE: &[&str] = &["refresh", "scanWarnings", "sync", "flush", "grep", "isLibraryPath", "glob", "close", "callers", "callees", "coverage"];
 
 fn arg(args: &[Value], i: usize) -> Value {
     args.get(i).cloned().unwrap_or(Value::Null)
@@ -83,6 +83,7 @@ impl Workspace {
             "callers" => self.callers(&s(args, 0), o::<super::calls::CallersOpts>(args, 1)?),
             "callees" => self.callees(&s(args, 0)),
             "impact" => self.impact(o::<super::calls::ImpactOpts>(args, 0)?),
+            "coverage" => self.coverage(o::<super::coverage::CoverageOpts>(args, 0)?),
             "close" => self.close(),
             other => Err(Error::msg(format!("workspace has no method {other}"))),
         }

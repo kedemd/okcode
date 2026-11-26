@@ -11,12 +11,10 @@
 
 **Changes**
 
-<<<<<<< HEAD
 - New `coverage` verb (`ws.coverage({ dir, lang, limit, offset })`, `okcode coverage [--dir D] [--lang L]`): what the
   index did not parse and why — totals, per language, then each file as failed / partial (syntax errors at given
   lines) / searchable-only / opaque / skipped, with a concrete reason. code_map shows a one-line summary. Tree-sitter
   records now keep their syntax-error lines (query versions bumped: tree-sitter files re-parse once).
-=======
 - Docs link to code: markdown/MDX/RST/README/docs files are read for inline code spans naming a symbol
   (`` `registerSingleton` ``, `` `Foo.bar()` ``, `` `src/a.ts#name` ``) and relative links to files (`#anchors`
   stripped), resolved through the symbol index into the call-graph table as `mentions` rows (a name several
@@ -24,7 +22,6 @@
   `docs(query)` / `okcode docs <symbol|file>` / `code_callers direction: "docs"` list the docs naming a symbol or
   file by section and line; `impact` / `code_impact` add the docs to update. Fixed: prefix lookups on the link
   table (`rel#…`) matched nothing, so callers of a file whose symbols moved were re-resolved only via its importers.
->>>>>>> feat-mentions
 - Opening an indexed workspace costs a fraction of the memory it did. The in-memory index no longer holds JSON trees:
   symbols are compact typed records shared between copies, and imports, exports, references and the other analyser
   fields are kept as compact JSON text, parsed only by the verbs that read them. The store is read in pages of 256

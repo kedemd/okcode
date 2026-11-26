@@ -46,13 +46,8 @@ pub fn need(v: Option<String>, usage: &str) -> Result<String, Exit> {
 }
 
 const WS_COMMANDS: &[&str] = &[
-<<<<<<< HEAD
-    "structure", "find", "refs", "callers", "callees", "impact", "importers", "grep", "glob", "outline", "ask", "packages", "read", "read-at", "edit",
-    "edit-batch", "write", "check", "stats", "coverage",
-=======
     "structure", "find", "refs", "callers", "callees", "impact", "docs", "importers", "grep", "glob", "outline", "ask", "packages", "read", "read-at", "edit",
-    "edit-batch", "write", "check", "stats",
->>>>>>> feat-mentions
+    "edit-batch", "write", "check", "stats", "coverage",
 ];
 
 fn main() -> ExitCode {

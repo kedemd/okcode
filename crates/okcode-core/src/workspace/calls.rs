@@ -366,10 +366,7 @@ fn expand_all(rows: Vec<Value>) -> Vec<Value> {
 
 /// What a file's rows were resolved FROM: its bytes and the analyser that read them (an analyser
 /// upgrade re-parses without changing the hash, and must re-resolve), plus this resolver's version.
-<<<<<<< HEAD
-const RESOLVER_VERSION: &str = "r6";
-=======
-const RESOLVER_VERSION: &str = "r3";
+const RESOLVER_VERSION: &str = "r7";
 
 /// A doc → code row (docs_links.rs), kept in the same table as the call rows.
 pub(crate) fn is_mention(r: &Value) -> bool {
@@ -403,7 +400,6 @@ impl Workspace {
         Ok(out)
     }
 }
->>>>>>> feat-mentions
 fn version_of(f: &FileRecord) -> String {
     format!("{}|{}|{RESOLVER_VERSION}", f.hash.as_deref().unwrap_or(""), f.analyzer_version.as_deref().unwrap_or(""))
 }
@@ -583,11 +579,7 @@ impl Workspace {
             };
             let need: Vec<String> = need.into_iter().filter(|r| !is_doc(r)).collect();
             let mut stored = store.references_of(&need)?;
-<<<<<<< HEAD
-            let batch: Vec<(String, Vec<Value>, (String, String))> = {
-=======
-            let mut batch: Vec<(String, Vec<Value>, (String, String))> = self.with_edges(|edges| {
->>>>>>> feat-mentions
+            let mut batch: Vec<(String, Vec<Value>, (String, String))> = {
                 let ix = self.read_ix();
                 // This chunk's edges, plus one hop of their targets (re-exports are followed one hop).
                 let mut edges: HashMap<String, Vec<Edge>> = HashMap::new();
@@ -619,12 +611,8 @@ impl Workspace {
                         Some((rel.clone(), ctx.rows_of(f, refs), cur.get(rel).cloned().unwrap_or_default()))
                     })
                     .collect()
-<<<<<<< HEAD
             };
-=======
-            });
             batch.extend(self.doc_rows(&store, chunk, &cur)?);
->>>>>>> feat-mentions
             store.calls_replace(&batch, &[])?;
         }
         store.calls_replace(&[], &removed)?;

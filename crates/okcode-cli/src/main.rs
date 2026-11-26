@@ -46,8 +46,13 @@ pub fn need(v: Option<String>, usage: &str) -> Result<String, Exit> {
 }
 
 const WS_COMMANDS: &[&str] = &[
+<<<<<<< HEAD
     "structure", "find", "refs", "callers", "callees", "impact", "importers", "grep", "glob", "outline", "ask", "packages", "read", "read-at", "edit",
     "edit-batch", "write", "check", "stats", "coverage",
+=======
+    "structure", "find", "refs", "callers", "callees", "impact", "docs", "importers", "grep", "glob", "outline", "ask", "packages", "read", "read-at", "edit",
+    "edit-batch", "write", "check", "stats",
+>>>>>>> feat-mentions
 ];
 
 fn main() -> ExitCode {
@@ -104,6 +109,7 @@ fn run(a: &Args, no_args: bool) -> Result<(), Exit> {
             "callers" => look::callers(&w)?,
             "callees" => look::callees(&w)?,
             "impact" => look::impact(&w)?,
+            "docs" => look::docs(&w)?,
             "importers" => look::importers(&w)?,
             "grep" => look::grep(&w)?,
             "glob" => look::glob(&w)?,

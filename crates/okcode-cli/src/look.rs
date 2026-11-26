@@ -676,6 +676,34 @@ pub fn callees(w: &Ws) -> R {
     Ok(())
 }
 
+/// docs <symbol|file>
+pub fn docs(w: &Ws) -> R {
+    let q = need(w.a.positional.first().cloned(), "docs needs a symbol or a file")?;
+    let r = w.call("docs", vec![json!(q)])?;
+    if w.json() {
+        j(&plain(&r));
+        return Ok(());
+    }
+    if !truthy(&r["ok"]) {
+        out(&u(&r, "reason"));
+        return Err(Exit { code: 1, message: String::new() });
+    }
+    let targets: Vec<String> = items(&r["targets"]).iter().map(|t| s(t)).collect();
+    out(&format!("\n{} mention(s) of {} in {} doc(s)\n", u(&r, "total"), targets.join(", "), u(&r, "files")));
+    for d in items(&r["docs"]) {
+        let sec = if d["section"].is_null() { String::new() } else { format!("  § {}", s(&d["section"])) };
+        out(&format!("  {}:{}{sec}  `{}` → {}  [{}]", u(&d, "file"), u(&d, "line"), u(&d, "text"), u(&d, "target"), u(&d, "via")));
+    }
+    let amb = items(&r["ambiguous"]);
+    if !amb.is_empty() {
+        out(&format!("\n{} more mention(s) by name only — several definitions share it:", amb.len()));
+        for d in &amb {
+            out(&format!("  {}:{}  `{}`", u(d, "file"), u(d, "line"), u(d, "text")));
+        }
+    }
+    Ok(())
+}
+
 /// impact [--since REF] [--depth N]
 pub fn impact(w: &Ws) -> R {
     let mut o = json!({ "depth": num_or(w.a, "depth", 2.0), "limit": num_or(w.a, "limit", 500.0) });
@@ -713,6 +741,14 @@ pub fn impact(w: &Ws) -> R {
     out(&format!("\n{} test file(s) to run{}", tests.len(), if tests.is_empty() { String::new() } else { ":".into() }));
     for t in &tests {
         out(&format!("  {}", s(t)));
+    }
+    let docs = items(&r["docs"]);
+    if !docs.is_empty() {
+        out(&format!("\n{} doc(s) to update:", items(&r["docFiles"]).len()));
+        for d in &docs {
+            let sec = if d["section"].is_null() { String::new() } else { format!("  § {}", s(&d["section"])) };
+            out(&format!("  {}:{}{sec}  → {}", u(d, "file"), u(d, "line"), u(d, "target")));
+        }
     }
     Ok(())
 }

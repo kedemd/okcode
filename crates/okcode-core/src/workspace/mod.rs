@@ -23,6 +23,7 @@
 pub mod api;
 pub mod calls;
 pub mod coverage;
+pub mod docs_links;
 pub mod edit;
 pub mod graph;
 pub mod grep;

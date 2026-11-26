@@ -22,7 +22,7 @@
 use super::lookup::owner_of;
 use super::Workspace;
 use crate::error::{Error, Result};
-use crate::record::{FileRecord, JsObj, Sym};
+use crate::record::{FileRecord, Sym};
 use crate::workspace::graph::EdgeAccess;
 use okcode_analysis::edges::edges::{Edge, EdgeIndex, EdgeResolver, FileRow};
 use serde::Deserialize;

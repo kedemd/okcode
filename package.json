@@ -29,7 +29,7 @@
         "node": ">=20"
     },
     "dependencies": {
-        "@kedem/okdb": "^3.2.0"
+        "@kedem/okdb": "^3.3.0"
     },
     "license": "MIT",
     "devDependencies": {

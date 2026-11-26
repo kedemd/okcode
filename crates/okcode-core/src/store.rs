@@ -1291,9 +1291,10 @@ impl Store {
         Ok((rows, cut))
     }
 
-    /// `calls_where` with a key PREFIX (e.g. every target inside one file: `rel#`). All rows.
+    /// `calls_where` with a key PREFIX (e.g. every target inside one file: `rel#`), as an index range (okdb's
+    /// `prefix` option matches whole leading values, not string prefixes). All rows.
     pub fn calls_where_prefix(&self, field: &str, prefix: &str) -> Result<(Vec<Value>, bool)> {
-        let hits = self.env_call("query", vec![json!(CALLS), json!({}), json!({ "index": [field], "prefix": [prefix] })])?;
+        let hits = self.env_call("query", vec![json!(CALLS), json!({}), json!({ "index": [field], "startIndex": [prefix], "endIndex": [format!("{prefix}\u{10FFFF}")] })])?;
         let rows: Vec<Value> = match hits {
             Value::Array(a) => a.into_iter().filter_map(|h| h.get("value").cloned()).filter(|v| v.get(field).and_then(Value::as_str).is_some_and(|x| x.starts_with(prefix))).collect(),
             _ => Vec::new(),

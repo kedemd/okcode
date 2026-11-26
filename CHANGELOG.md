@@ -11,6 +11,13 @@
 
 **Changes**
 
+- Docs link to code: markdown/MDX/RST/README/docs files are read for inline code spans naming a symbol
+  (`` `registerSingleton` ``, `` `Foo.bar()` ``, `` `src/a.ts#name` ``) and relative links to files (`#anchors`
+  stripped), resolved through the symbol index into the call-graph table as `mentions` rows (a name several
+  definitions share stays ambiguous, never guessed; a link to a missing file is `broken` until it appears). New
+  `docs(query)` / `okcode docs <symbol|file>` / `code_callers direction: "docs"` list the docs naming a symbol or
+  file by section and line; `impact` / `code_impact` add the docs to update. Fixed: prefix lookups on the link
+  table (`rel#…`) matched nothing, so callers of a file whose symbols moved were re-resolved only via its importers.
 - Opening an indexed workspace costs a fraction of the memory it did. The in-memory index no longer holds JSON trees:
   symbols are compact typed records shared between copies, and imports, exports, references and the other analyser
   fields are kept as compact JSON text, parsed only by the verbs that read them. The store is read in pages of 256

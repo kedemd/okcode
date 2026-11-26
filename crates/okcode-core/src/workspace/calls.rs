@@ -19,6 +19,7 @@
 //! Freshness: `callfiles` keeps, per file, the hash and symbol signature its rows came from. Before a
 //! query (and after a sync) the files whose hash moved are resolved again, plus every file that called
 //! into or imports a file whose symbols moved, added or removed.
+use super::docs_links::{self, is_doc};
 use super::lookup::owner_of;
 use super::Workspace;
 use crate::error::{Error, Result};
@@ -343,13 +344,47 @@ fn expand(r: &Value) -> Vec<Value> {
         .collect()
 }
 
+/// The call rows among `rows`, as call sites (doc mentions left out).
 fn expand_all(rows: Vec<Value>) -> Vec<Value> {
-    rows.iter().flat_map(expand).collect()
+    rows.iter().filter(|r| !is_mention(r)).flat_map(expand).collect()
 }
 
 /// What a file's rows were resolved FROM: its bytes and the analyser that read them (an analyser
 /// upgrade re-parses without changing the hash, and must re-resolve), plus this resolver's version.
-const RESOLVER_VERSION: &str = "r2";
+const RESOLVER_VERSION: &str = "r3";
+
+/// A doc → code row (docs_links.rs), kept in the same table as the call rows.
+pub(crate) fn is_mention(r: &Value) -> bool {
+    r.get("kind").and_then(Value::as_str) == Some("mentions")
+}
+
+/// The doc → code rows of every doc of `chunk`: each doc's text read in bounded batches (each_text),
+/// its mentions resolved against the index's files and the store's symbol names.
+impl Workspace {
+    fn doc_rows(&self, store: &crate::store::Store, chunk: &[String], cur: &HashMap<String, (String, String)>) -> Result<Vec<(String, Vec<Value>, (String, String))>> {
+        let docs: Vec<String> = chunk.iter().filter(|r| is_doc(r)).cloned().collect();
+        if docs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut raws: Vec<(String, Vec<docs_links::Raw>)> = Vec::new();
+        self.each_text(&docs, false, &mut |rec, text| {
+            raws.push((rec.rel.clone(), docs_links::extract(&rec.rel, text)));
+            true
+        })?;
+        let mut out = Vec::new();
+        let ix = self.read_ix();
+        let has = |r: &str| ix.files.get(r).is_some_and(|f| f.indexed);
+        let mut look = docs_links::StoreLookup { files: &has, store, cache: HashMap::new() };
+        // a doc whose text could not be read is left out: its callfiles row is not written, so it is
+        // resolved again next time
+        for (rel, raw) in raws {
+            let rows = docs_links::rows_of(&rel, raw, &mut look)?;
+            let v = cur.get(&rel).cloned().unwrap_or_default();
+            out.push((rel, rows, v));
+        }
+        Ok(out)
+    }
+}
 fn version_of(f: &FileRecord) -> String {
     format!("{}|{}|{RESOLVER_VERSION}", f.hash.as_deref().unwrap_or(""), f.analyzer_version.as_deref().unwrap_or(""))
 }
@@ -499,6 +534,11 @@ impl Workspace {
             for rel in moved.iter().chain(removed.iter()) {
                 let (rows, _) = store.calls_where_prefix("target", &format!("{rel}#"))?;
                 extra.extend(rows.iter().filter_map(|r| r.get("file").and_then(Value::as_str).map(String::from)));
+                // docs linking to the file itself (resolved: target; broken until it appeared: name)
+                for field in ["target", "name"] {
+                    let (rows, _) = store.calls_where(field, rel, None)?;
+                    extra.extend(rows.iter().filter(|r| is_mention(r)).filter_map(|r| r.get("file").and_then(Value::as_str).map(String::from)));
+                }
             }
             self.with_edges(|edges| {
                 for rel in moved.iter().chain(removed.iter()) {
@@ -517,12 +557,14 @@ impl Workspace {
                 let ix = self.read_ix();
                 chunk.iter().filter(|r| ix.files.get(*r).is_some_and(|f| f.extra_get("references").is_none())).cloned().collect()
             };
+            let need: Vec<String> = need.into_iter().filter(|r| !is_doc(r)).collect();
             let mut stored = store.references_of(&need)?;
-            let batch: Vec<(String, Vec<Value>, (String, String))> = self.with_edges(|edges| {
+            let mut batch: Vec<(String, Vec<Value>, (String, String))> = self.with_edges(|edges| {
                 let ix = self.read_ix();
                 let ctx = Ctx { files: &ix.files, edges };
                 chunk
                     .iter()
+                    .filter(|rel| !is_doc(rel))
                     .filter_map(|rel| {
                         let f = ix.files.get(rel)?;
                         let refs = match f.extra_get("references") {
@@ -533,6 +575,7 @@ impl Workspace {
                     })
                     .collect()
             });
+            batch.extend(self.doc_rows(&store, chunk, &cur)?);
             store.calls_replace(&batch, &[])?;
         }
         store.calls_replace(&[], &removed)?;
@@ -718,6 +761,72 @@ impl Workspace {
     }
 }
 
+/// A mention row as the answer lists it.
+fn mention_out(r: &Value) -> Value {
+    json!({
+        "file": r["file"], "line": r["line"],
+        "section": r.get("caller").cloned().unwrap_or(Value::Null),
+        "text": r.get("text").cloned().unwrap_or(Value::Null),
+        "target": r.get("target").cloned().unwrap_or(Value::Null),
+        "via": r.get("via").cloned().unwrap_or(Value::Null),
+    })
+}
+
+/// The mention rows pointing at each of `targets` (exact `target` match), deduplicated, in doc/line order.
+fn mentions_of(store: &crate::store::Store, targets: &[String]) -> Result<Vec<Value>> {
+    let mut seen = HashSet::new();
+    let mut out: Vec<Value> = Vec::new();
+    for t in targets {
+        for r in store.calls_where("target", t, None)?.0.into_iter().filter(is_mention) {
+            if seen.insert(format!("{}:{}:{}:{}", r["file"], r["line"], r["text"], r["via"])) {
+                out.push(mention_out(&r));
+            }
+        }
+    }
+    out.sort_by(|a, b| (a["file"].as_str(), a["line"].as_i64()).cmp(&(b["file"].as_str(), b["line"].as_i64())));
+    Ok(out)
+}
+
+impl Workspace {
+    /// docs(query): the docs that mention a symbol (`name`, `Class.member`, `file#path`) or a file (a
+    /// link or code span naming it, or a mention of any symbol in it) — with section and line.
+    pub fn docs(&self, query: &str) -> Result<Value> {
+        if self.unindexed {
+            return Err(Error::code("OKCODE_NOT_INDEXED", format!("workspace \"{}\" is not indexed — docs needs an index", self.id)));
+        }
+        self.ensure_open_files()?;
+        let store = self.store.clone().ok_or_else(|| Error::msg("docs needs a store"))?;
+        self.calls_sync()?;
+        let q = query.trim().trim_start_matches("./").to_string();
+        let is_file = self.read_ix().files.get(&q).is_some_and(|f| f.indexed);
+        if is_file {
+            let mut list = mentions_of(&store, std::slice::from_ref(&q))?;
+            let (inner, _) = store.calls_where_prefix("target", &format!("{q}#"))?;
+            let mut seen: HashSet<String> = list.iter().map(|r| format!("{}:{}:{}:{}", r["file"], r["line"], r["text"], r["via"])).collect();
+            list.extend(inner.iter().filter(|r| is_mention(r)).filter(|r| seen.insert(format!("{}:{}:{}:{}", r["file"], r["line"], r["text"], r["via"]))).map(mention_out));
+            list.sort_by(|a, b| (a["file"].as_str(), a["line"].as_i64()).cmp(&(b["file"].as_str(), b["line"].as_i64())));
+            let files: indexmap::IndexSet<&str> = list.iter().filter_map(|r| r["file"].as_str()).collect();
+            return Ok(json!({ "ok": true, "targets": [q], "file": true, "total": list.len(), "files": files.len(), "docs": list, "ambiguous": [] }));
+        }
+        let targets = self.call_targets(&store, &q)?;
+        if targets.is_empty() {
+            return Ok(json!({ "ok": false, "reason": format!("no symbol or file named \"{query}\" in this workspace") }));
+        }
+        let keys: Vec<String> = targets.iter().map(|(r, p, _)| format!("{r}#{p}")).collect();
+        let list = mentions_of(&store, &keys)?;
+        // spans naming it that several definitions share: listed apart, never counted
+        let mut names: Vec<String> = targets.iter().map(|t| t.2.clone()).collect();
+        names.dedup();
+        let mut ambiguous = Vec::new();
+        for n in &names {
+            let (rows, _) = store.calls_where("name", n, Some(CANDIDATES_COUNT))?;
+            ambiguous.extend(rows.iter().filter(|r| is_mention(r) && r["status"] == "ambiguous").take(CANDIDATES_SHOWN).map(mention_out));
+        }
+        let files: indexmap::IndexSet<&str> = list.iter().filter_map(|r| r["file"].as_str()).collect();
+        Ok(json!({ "ok": true, "targets": keys, "file": false, "total": list.len(), "files": files.len(), "docs": list, "ambiguous": ambiguous }))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ImpactOpts {
@@ -800,7 +909,7 @@ impl Workspace {
         };
         let ranges = diff_ranges(&diff);
         if ranges.is_empty() {
-            return Ok(json!({ "ok": true, "since": since, "files": [], "changed": [], "impacted": [], "tests": [], "note": "no changes" }));
+            return Ok(json!({ "ok": true, "since": since, "files": [], "changed": [], "impacted": [], "tests": [], "docs": [], "docFiles": [], "note": "no changes" }));
         }
         // The changed files as they are now (re-ingested if they moved), then their call rows.
         let rels: Vec<String> = ranges.keys().cloned().collect();
@@ -852,9 +961,16 @@ impl Workspace {
                 })
             })
             .collect();
+        // docs to update: those naming a changed symbol, or linking to a changed file
+        let mut doc_keys: Vec<String> = seeds.iter().map(|s| s.0.clone()).collect();
+        doc_keys.extend(ranges.keys().cloned());
+        let docs = mentions_of(&store, &doc_keys)?;
+        let doc_files: indexmap::IndexSet<String> = docs.iter().filter_map(|r| r["file"].as_str().map(String::from)).collect();
         Ok(json!({
             "ok": true,
             "since": since,
+            "docs": docs,
+            "docFiles": doc_files.into_iter().collect::<Vec<_>>(),
             "depth": o.depth,
             "files": files_out,
             "changed": changed,

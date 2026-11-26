@@ -225,7 +225,7 @@ fn names_json(n: &Option<Vec<Name>>) -> Option<Value> {
 }
 
 /// The edges crate's input row for a record.
-fn file_row(f: &crate::record::FileRecord) -> FileRow {
+pub(crate) fn file_row(f: &crate::record::FileRecord) -> FileRow {
     FileRow {
         rel: f.rel.clone(),
         lang: Some(f.lang.clone()),

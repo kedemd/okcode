@@ -74,3 +74,21 @@
 (assignment_expression
   left: (identifier) @name
   right: [(new_expression constructor: (identifier) @of) (call_expression function: (identifier) @of)]) @reference.bind
+
+; Type relationships, for the type graph: `class X extends Y implements I, J<T>` and
+; `interface I extends J` → `extends` references (the supertype node, of = the subtype).
+(class_declaration
+  name: (type_identifier) @of
+  (class_heritage (extends_clause value: (identifier) @reference.extends)))
+(class_declaration
+  name: (type_identifier) @of
+  (class_heritage (implements_clause [(type_identifier) @reference.extends (generic_type name: (type_identifier) @reference.extends)])))
+(abstract_class_declaration
+  name: (type_identifier) @of
+  (class_heritage (extends_clause value: (identifier) @reference.extends)))
+(abstract_class_declaration
+  name: (type_identifier) @of
+  (class_heritage (implements_clause [(type_identifier) @reference.extends (generic_type name: (type_identifier) @reference.extends)])))
+(interface_declaration
+  name: (type_identifier) @of
+  (extends_type_clause [(type_identifier) @reference.extends (generic_type name: (type_identifier) @reference.extends)]))

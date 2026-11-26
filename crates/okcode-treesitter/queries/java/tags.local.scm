@@ -37,3 +37,15 @@
     "final")
   declarator: (variable_declarator
     name: (identifier) @name)) @definition.constant
+
+; Type relationships: `class X extends Y implements I, J<T>`, `interface I extends J` → `extends`
+; references (the supertype's name, of = the subtype).
+(class_declaration
+  name: (identifier) @of
+  superclass: (superclass [(type_identifier) @reference.extends (generic_type (type_identifier) @reference.extends)]))
+(class_declaration
+  name: (identifier) @of
+  interfaces: (super_interfaces (type_list [(type_identifier) @reference.extends (generic_type (type_identifier) @reference.extends)])))
+(interface_declaration
+  name: (identifier) @of
+  (extends_interfaces (type_list [(type_identifier) @reference.extends (generic_type (type_identifier) @reference.extends)])))

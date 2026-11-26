@@ -26,3 +26,13 @@
 (assignment
   left: (identifier) @name
   right: (call function: (identifier) @of)) @reference.bind
+
+; Type relationships: `class X(Base, mod.Mixin)` → `extends` references (of = X; a dotted base keeps
+; its module as the receiver). Keyword arguments (`metaclass=`) are not bases.
+(class_definition
+  name: (identifier) @of
+  superclasses: (argument_list (identifier) @reference.extends))
+(class_definition
+  name: (identifier) @of
+  superclasses: (argument_list
+    (attribute object: (identifier) @recv attribute: (identifier) @name) @reference.extends))

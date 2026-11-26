@@ -21,6 +21,7 @@
 //! Each area keeps its own state in an `XState` struct (in its file) and its helpers in its file.
 pub mod api;
 pub mod calls;
+pub mod calls_types;
 pub mod edit;
 pub mod graph;
 pub mod grep;

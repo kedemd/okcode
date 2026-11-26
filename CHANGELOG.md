@@ -11,6 +11,11 @@
 
 **Changes**
 
+- Type relationships: `subtypes <type>` (who extends / implements it, `--depth` up to 5) and `supertypes <type>`
+  (what it extends; bases defined nowhere listed apart) for TS/JS, Python, Java, C# and PHP. Stored as `extends`
+  rows of the caller index and resolved like calls (this file's types, else imports followed to the definition). A
+  method query (`subtypes Base.save`) names each subtype's override, and `callers` of a method lists them too. Also
+  `code_callers` direction `subtypes` / `supertypes`. Re-indexes TS, Python, Java, C#, PHP and JS files once.
 - Opening an indexed workspace costs a fraction of the memory it did. The in-memory index no longer holds JSON trees:
   symbols are compact typed records shared between copies, and imports, exports, references and the other analyser
   fields are kept as compact JSON text, parsed only by the verbs that read them. The store is read in pages of 256

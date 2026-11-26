@@ -60,3 +60,15 @@
         name: (identifier) @name))) @definition.constant
   (#eq? @_mod "const")
 )
+
+; Type relationships: C# does not tell a base class from an interface syntactically — every entry of
+; the base list is an `extends` reference (of = the declaring type).
+(class_declaration
+  name: (identifier) @of
+  (base_list [(identifier) @reference.extends (generic_name (identifier) @reference.extends)]))
+(interface_declaration
+  name: (identifier) @of
+  (base_list [(identifier) @reference.extends (generic_name (identifier) @reference.extends)]))
+(struct_declaration
+  name: (identifier) @of
+  (base_list [(identifier) @reference.extends (generic_name (identifier) @reference.extends)]))

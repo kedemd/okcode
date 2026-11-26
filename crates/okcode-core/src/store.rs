@@ -1485,11 +1485,13 @@ impl Store {
                     let keep: &[&str] = match kind {
                         Some("call") => &["name", "line", "recv"],
                         Some("bind") => &["name", "line", "of"],
+                        // a supertype as written (recv: its module, `mod.Base`), of = the subtype
+                        Some("extends") => &["name", "line", "of", "recv"],
                         _ => return None,
                     };
                     let mut m = Map::new();
-                    if kind == Some("bind") {
-                        m.insert("kind".into(), json!("bind"));
+                    if let Some(k @ ("bind" | "extends")) = kind {
+                        m.insert("kind".into(), json!(k));
                     }
                     for k in keep {
                         if let Some(v) = r.get(*k) {

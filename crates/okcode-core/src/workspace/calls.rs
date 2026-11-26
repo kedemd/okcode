@@ -102,6 +102,8 @@ impl Imports for HashMap<String, Vec<Edge>> {
 struct Ctx<'a> {
     files: &'a indexmap::IndexMap<String, FileRecord>,
     edges: &'a dyn Imports,
+    /// whether anything in the workspace defines a name (None: keep every site)
+    defined: Option<&'a dyn Fn(&str) -> bool>,
 }
 
 fn is_top(s: &Sym) -> bool {
@@ -330,8 +332,13 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
+        // A name-only site whose name NOTHING in the workspace defines (a builtin, a library method:
+        // `isinstance`, `assertEqual`, `console.log`) can never become a caller of anything here: not
+        // stored. (When such a name gets a definition, the file defining it is "moved" and its name
+        // re-resolves the files that call it — see calls_sync.) Import-bound externals are kept.
         let mut out: Vec<Value> = loose
             .into_iter()
+            .filter(|((kind, name, status), _)| *kind != "call" || *status != "ambiguous" || self.defined.map_or(true, |d| d(name)))
             .map(|((kind, name, status), mut at)| {
                 at.sort_by_key(|x| x[0].as_i64().unwrap_or(0));
                 json!({ "kind": kind, "file": f.rel, "line": at[0][0], "name": name, "status": status, "at": at })
@@ -521,7 +528,7 @@ impl Workspace {
 
 /// What a file's rows were resolved FROM: its bytes and the analyser that read them (an analyser
 /// upgrade re-parses without changing the hash, and must re-resolve), plus this resolver's version.
-const RESOLVER_VERSION: &str = "r9";
+const RESOLVER_VERSION: &str = "r10";
 
 /// A doc → code row (docs_links.rs), kept in the same table as the call rows.
 pub(crate) fn is_mention(r: &Value) -> bool {
@@ -760,6 +767,16 @@ impl Workspace {
         self.ensure_file_symbols(&typed)?;
         let lite: Vec<FileRow> = self.read_ix().files.values().map(super::graph::file_row_lite).collect();
         let resolver = EdgeResolver::new(&lite, &EdgeAccess(self.access.clone()));
+        // "Does anything here define this name?" — the store's symbol-name index, each name asked once.
+        let known: std::cell::RefCell<HashMap<String, bool>> = std::cell::RefCell::new(HashMap::new());
+        let defined = |name: &str| -> bool {
+            if let Some(&k) = known.borrow().get(name) {
+                return k;
+            }
+            let k = store.symbols_named(name, 1).map(|(r, _)| !r.is_empty()).unwrap_or(true);
+            known.borrow_mut().insert(name.to_string(), k);
+            k
+        };
         for chunk in dirty.chunks(SYNC_CHUNK) {
             // Call sites: a freshly parsed record carries its own; the rest are read from the store.
             let need: Vec<String> = {
@@ -793,7 +810,7 @@ impl Workspace {
                 drop(ix);
                 self.ensure_file_symbols(&need)?;
                 let ix = self.read_ix();
-                let ctx = Ctx { files: &ix.files, edges: &edges };
+                let ctx = Ctx { files: &ix.files, edges: &edges, defined: Some(&defined) };
                 chunk
                     .iter()
                     .filter(|rel| !is_doc(rel))
@@ -1242,7 +1259,7 @@ mod tests {
         let mut edges = EdgeIndex::new(EdgeAccess(std::sync::Arc::new(access)));
         let rows: Vec<_> = ix.values().map(crate::workspace::graph::file_row).collect();
         edges.ensure(&rows, 1);
-        let ctx = Ctx { files: &ix, edges: &edges };
+        let ctx = Ctx { files: &ix, edges: &edges, defined: None };
         let mut out = Vec::new();
         for f in ix.values() {
             let refs = match f.extra_get("references") {

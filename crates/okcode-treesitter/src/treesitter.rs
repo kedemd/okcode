@@ -46,7 +46,7 @@ static LANGUAGES: &[Cfg] = &[
         id: "typescript",
         exts: &[".ts", ".mts", ".cts"],
         tsx_exts: &[".tsx"],
-        query_version: 8,
+        query_version: 9,
         import_query_version: 1,
         comment: C_STYLE,
         widen: Some((&["lexical_declaration", "variable_declaration", "export_statement"], true)),
@@ -56,18 +56,18 @@ static LANGUAGES: &[Cfg] = &[
         id: "python",
         exts: &[".py"],
         tsx_exts: &[],
-        query_version: 5,
+        query_version: 6,
         import_query_version: 1,
         comment: HASH,
         widen: None,
         decorators: Some(Decorators { wrapper: &["decorated_definition"], sibling: &[], leading: &[] }),
     },
-    Cfg { id: "go", exts: &[".go"], tsx_exts: &[], query_version: 5, import_query_version: 1, comment: SLASH, widen: None, decorators: None },
+    Cfg { id: "go", exts: &[".go"], tsx_exts: &[], query_version: 6, import_query_version: 1, comment: SLASH, widen: None, decorators: None },
     Cfg {
         id: "rust",
         exts: &[".rs"],
         tsx_exts: &[],
-        query_version: 6,
+        query_version: 7,
         import_query_version: 1,
         comment: SLASH,
         widen: None,
@@ -77,7 +77,7 @@ static LANGUAGES: &[Cfg] = &[
         id: "php",
         exts: &[".php", ".phtml"],
         tsx_exts: &[],
-        query_version: 4,
+        query_version: 5,
         import_query_version: 1,
         comment: C_STYLE,
         widen: None,
@@ -87,7 +87,7 @@ static LANGUAGES: &[Cfg] = &[
         id: "java",
         exts: &[".java"],
         tsx_exts: &[],
-        query_version: 2,
+        query_version: 3,
         import_query_version: 1,
         comment: C_STYLE,
         widen: None,
@@ -97,7 +97,7 @@ static LANGUAGES: &[Cfg] = &[
         id: "csharp",
         exts: &[".cs"],
         tsx_exts: &[],
-        query_version: 3,
+        query_version: 4,
         import_query_version: 1,
         comment: C_STYLE,
         widen: None,
@@ -107,7 +107,7 @@ static LANGUAGES: &[Cfg] = &[
         id: "c",
         exts: &[".c"],
         tsx_exts: &[],
-        query_version: 5,
+        query_version: 6,
         import_query_version: 1,
         comment: C_STYLE,
         widen: Some((&["function_definition"], false)),
@@ -117,7 +117,7 @@ static LANGUAGES: &[Cfg] = &[
         id: "cpp",
         exts: &[".cpp", ".cc", ".cxx", ".h", ".hpp", ".hh", ".hxx", ".ipp"],
         tsx_exts: &[],
-        query_version: 6,
+        query_version: 7,
         import_query_version: 1,
         comment: C_STYLE,
         widen: Some((&["function_definition"], false)),
@@ -1083,13 +1083,40 @@ pub fn extract_for(id: &str, path: &str, text: &str) -> Result<Value, String> {
     let imports = build_imports(&src, root, &g.import_query);
     let exports: Vec<Value> = symbols.iter().filter(|s| s.get("exported").is_some() && s.get("parent").is_none()).map(|s| s["name"].clone()).collect();
     let references: Vec<Value> = refs.iter().map(ref_json).collect();
-    Ok(json!({
+    let mut out = json!({
         "symbols": symbols,
         "imports": imports,
         "exports": exports,
         "references": references,
         "analyzerVersion": format!("{}:q{}.{}", manifest_version(id), cfg.query_version, cfg.import_query_version),
-    }))
+    });
+    // The lines of the ERROR/MISSING nodes (1-based, distinct, first SYNTAX_ERROR_LINES): a parse that
+    // recovered — symbols past an error may be missing. Absent on a clean parse.
+    let lines = syntax_error_lines(&src, root);
+    if !lines.is_empty() {
+        out["syntaxErrors"] = json!(lines);
+    }
+    Ok(out)
+}
+
+/// How many syntax-error lines a record keeps.
+pub const SYNTAX_ERROR_LINES: usize = 20;
+
+fn syntax_error_lines(src: &Src, root: Node) -> Vec<usize> {
+    if !root.has_error() {
+        return Vec::new();
+    }
+    let mut lines: Vec<usize> = Vec::new();
+    for e in collect_syntax_errors(root) {
+        let l = src.line_of(e.start);
+        if lines.last() != Some(&l) && !lines.contains(&l) {
+            lines.push(l);
+            if lines.len() >= SYNTAX_ERROR_LINES {
+                break;
+            }
+        }
+    }
+    lines
 }
 
 fn diagnostics_of(text: &str, tree: &tree_sitter::Tree) -> Vec<Value> {

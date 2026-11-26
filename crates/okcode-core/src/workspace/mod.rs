@@ -15,12 +15,14 @@
 //! |             | the unindexed (`index: 'none'`) paths of every verb                           |
 //! | edit.rs     | classifyCommit, targets/palette/moduleKind/commit/readBack,                   |
 //! |             | api editBatch/edit/writeAt/writeWholeFile/syntaxCheck                         |
+//! | coverage.rs | api coverage (what was not indexed or parsed, and why)                         |
 //! | graph.rs    | cappedList, mentionsOf, edges, api packages/package/ask/mentions/refs/        |
 //! |             | importers                                                                     |
 //!
 //! Each area keeps its own state in an `XState` struct (in its file) and its helpers in its file.
 pub mod api;
 pub mod calls;
+pub mod coverage;
 pub mod edit;
 pub mod graph;
 pub mod grep;

@@ -47,7 +47,7 @@ pub fn need(v: Option<String>, usage: &str) -> Result<String, Exit> {
 
 const WS_COMMANDS: &[&str] = &[
     "structure", "find", "refs", "callers", "callees", "impact", "importers", "grep", "glob", "outline", "ask", "packages", "read", "read-at", "edit",
-    "edit-batch", "write", "check", "stats",
+    "edit-batch", "write", "check", "stats", "coverage",
 ];
 
 fn main() -> ExitCode {
@@ -117,6 +117,7 @@ fn run(a: &Args, no_args: bool) -> Result<(), Exit> {
             "write" => edit::write(&w)?,
             "check" => edit::check(&w)?,
             "stats" => mgmt::stats(&opened, a)?,
+            "coverage" => look::coverage(&w)?,
             _ => unreachable!("WS_COMMANDS"),
         }
         // Writes happen after the answer, never in front of it.

@@ -39,6 +39,7 @@ look up
   find <query> [--kind K]          where a symbol or phrase is defined
   refs <query>                     where it is used, ranked local/imported/textual
   importers <file>                 who resolved-imports this file (reverse edges)
+  coverage [--dir D] [--lang L]    what was not indexed or parsed, and why
   grep <pattern> [--glob G]        rg over the workspace: every matching line
   glob <pattern>                   files whose paths match a glob
   outline <file>                   one file in named pieces with line ranges
@@ -93,6 +94,8 @@ const HELP = {
     workspaces: 'okcode workspaces\n  Workspaces registered in the store.',
     'remove-workspace': "okcode remove-workspace <id>\n  Drop a workspace's index (files are untouched).",
     stats: 'okcode stats\n  Counters for this workspace.',
+    coverage:
+        'okcode coverage [--dir D] [--lang L] [--limit N] [--offset K]\n  What the index did not take, or took without symbols, and why: totals, per language,\n  then each file (failed and partial parses first) with its reason. Run it when find or\n  callers missed something.',
 };
 
 // ── argv ────────────────────────────────────────────────────────────────
@@ -532,6 +535,26 @@ async function check(ws) {
     if (!r.ok) throw new Exit(1);
 }
 
+// coverage: what the index did not take, or took without symbols, and why.
+async function coverage(ws) {
+    const opt = (k) => (flags[k] && flags[k] !== true ? flags[k] : null);
+    const c = await ws.coverage({ dir: opt('dir'), lang: opt('lang'), limit: opt('limit'), offset: opt('offset') });
+    if (JSON_OUT) return j(c);
+    const t = c.totals;
+    out(`\n${c.id} (${root})`);
+    out(
+        `  ${t.files} files · ${t.parsed} parsed · ${t.partial} partial · ${t.failed} failed · ${t.searchableOnly} searchable only · ${t.opaque} opaque · ${t.skipped} skipped\n`,
+    );
+    out('  LANGUAGE           FILES  PARSED  FAILED  SEARCHABLE-ONLY');
+    for (const l of c.byLang) out(`  ${pad(l.lang, 18)} ${pad(l.files, 6)} ${pad(l.parsed, 7)} ${pad(l.failed, 7)} ${l.searchableOnly}`);
+    if (c.files.length) {
+        out('\n  NOT FULLY PARSED');
+        for (const f of c.files) out(`  ${pad(f.state, 16)} ${pad(f.file, 34)} ${f.reason}`);
+    }
+    if (c.truncated) out(`  [showing ${c.files.length} of ${c.total} — continue with --offset ${c.next}]`);
+    out('');
+}
+
 async function stats(ws) {
     const s = await ws.stats();
     if (JSON_OUT) return j(s);
@@ -703,6 +726,7 @@ const WS_COMMANDS = {
     write,
     check,
     stats,
+    coverage,
 };
 const MGMT_COMMANDS = {
     status,

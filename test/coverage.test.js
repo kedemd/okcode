@@ -107,10 +107,11 @@ describe('coverage', () => {
         assert.equal(p2.files[0].state, 'searchable-only');
     });
 
-    it('code_map carries a one-line coverage summary', async () => {
+    it('code_map names failed and partial parses (the ones that can hide symbols), nothing else', async () => {
         const { state, root } = await setup();
         const tools = createTools({ workspace: async () => state.ws, workspaces: () => [{ id: 'cov', root }] });
         const out = await tools.render('code_map', {});
-        assert.match(out, /coverage: 5 of 6 files not fully parsed — 1 failed, 1 partial, 1 searchable only, 2 opaque/);
+        assert.match(out, /coverage: 1 failed, 1 partial \(syntax errors\) of 6 files — symbols may be missing/);
+        assert.doesNotMatch(out, /searchable only|opaque/);
     });
 });

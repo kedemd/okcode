@@ -2,8 +2,10 @@
 //!
 //! Each stored call site (`references` rows: name, line, receiver) is resolved against the file's own
 //! symbols, its resolved imports (the edge index) and a few receiver shapes, and written as one row of
-//! the `calls` type: `{ file, line, name, caller, target, status, via }`, indexed on `target`, `file`
-//! and `name`. Nothing of it is held in memory: a query reads the rows it needs.
+//! the `calls` type: `{ kind: "call", file, line, name, caller, target, status, via }`, indexed on
+//! `target`, `file` and `name`. Nothing of it is held in memory: a query reads the rows it needs.
+//! Supertypes (`class X extends Y`) share the table as `kind: "extends"` rows (caller = the subtype;
+//! resolved by `resolve_type`, queried in calls_types.rs).
 //!
 //! Resolution, in order (no type inference):
 //!   - `foo()`: a top-level `foo` of this file (`local`); else an import binding `foo`, followed to the
@@ -41,16 +43,16 @@ const SYNC_CHUNK: usize = 64;
 /// Ambiguous candidates listed (the total is still counted up to `CANDIDATES_COUNT`).
 const CANDIDATES_SHOWN: usize = 8;
 const CANDIDATES_COUNT: usize = 200;
-const MAX_DEPTH: usize = 5;
+pub(crate) const MAX_DEPTH: usize = 5;
 
 fn js_truthy(v: &Value) -> bool {
     crate::record::truthy(v)
 }
-fn de_depth<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<usize, D::Error> {
+pub(crate) fn de_depth<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<usize, D::Error> {
     let v = Value::deserialize(d)?;
     Ok(v.as_f64().filter(|f| *f >= 1.0).map_or(1, |f| (f as usize).min(MAX_DEPTH)))
 }
-fn de_cap<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<usize, D::Error> {
+pub(crate) fn de_cap<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<usize, D::Error> {
     let v = Value::deserialize(d)?;
     Ok(v.as_f64().filter(|f| *f >= 1.0).map_or(500, |f| (f as usize).min(10_000)))
 }
@@ -260,55 +262,86 @@ impl<'a> Ctx<'a> {
         from.rsplit(['/', '.']).next() == Some(local)
     }
 
-    /// Every call row of one file.
-    /// Every link row of one file, from its call sites (`refs`: the record's own when freshly parsed,
-    /// else the stored ones).
+    /// A supertype as written in `f` (`Base`, or `mod.Base` with `recv` = mod), resolved like a call
+    /// target: a top-level type of this file (`local`), else an import binding followed to its
+    /// defining file (`import`), or a module import's member (`module`).
+    fn resolve_type(&self, f: &FileRecord, name: &str, recv: Option<&str>) -> Resolved {
+        if let Some(m) = recv {
+            return match self.binding(&f.rel, m) {
+                Some((to, _)) if to.is_empty() => ("external", "module", None),
+                Some((to, imported)) if imported == "*" => match self.exported(&to, name) {
+                    Some((r, p)) => ("resolved", "module", Some(format!("{r}#{p}"))),
+                    None => ("ambiguous", "module", None),
+                },
+                _ => ("ambiguous", "module", None),
+            };
+        }
+        match self.class_seen_from(&f.rel, name) {
+            Some((r, p)) => ("resolved", if r == f.rel { "local" } else { "import" }, Some(format!("{r}#{p}"))),
+            None => match self.binding(&f.rel, name) {
+                Some((to, _)) if to.is_empty() => ("external", "import", None),
+                Some(_) => ("ambiguous", "import", None),
+                None => ("ambiguous", "name", None),
+            },
+        }
+    }
+
+    /// Every link row of one file, from its call sites and supertypes (`refs`: the record's own when
+    /// freshly parsed, else the stored ones).
     fn rows_of(&self, f: &FileRecord, refs: Vec<Value>) -> Vec<Value> {
         let binds: Vec<(String, i64, String)> = refs
             .iter()
             .filter(|r| r.get("kind").and_then(Value::as_str) == Some("bind"))
             .filter_map(|r| Some((r.get("name")?.as_str()?.to_string(), r.get("line")?.as_i64()?, r.get("of")?.as_str()?.to_string())))
             .collect();
-        // One row per (caller, name, target, status, via, receiver), its call lines listed: a function
-        // that calls the same thing many times is one row (sites = lines.len()).
-        let mut groups: indexmap::IndexMap<(Option<String>, String, Option<String>, &'static str, &'static str, Option<String>), Vec<i64>> = indexmap::IndexMap::new();
+        // One row per (kind, caller, name, target, status, via, receiver), its lines listed: a function
+        // that calls the same thing many times is one row (sites = lines.len()). An `extends` row's
+        // caller is the subtype.
+        type Key = (&'static str, Option<String>, String, Option<String>, &'static str, &'static str, Option<String>);
+        let mut groups: indexmap::IndexMap<Key, Vec<i64>> = indexmap::IndexMap::new();
         for r in &refs {
-            let kind = r.get("kind").and_then(Value::as_str);
-            if kind.is_some_and(|k| k != "call") {
-                continue;
-            }
+            let kind = match r.get("kind").and_then(Value::as_str) {
+                None | Some("call") => "call",
+                Some("extends") => "extends",
+                Some(_) => continue,
+            };
             let (Some(name), Some(line)) = (r.get("name").and_then(Value::as_str), r.get("line").and_then(Value::as_i64)) else { continue };
             let recv = r.get("recv").and_then(Value::as_str);
-            let (status, via, target) = self.resolve(f, name, line, recv, &binds);
-            let caller = owner_of(f, line).map(sym_path);
-            groups.entry((caller, name.to_string(), target, status, via, recv.map(String::from))).or_default().push(line);
+            let (status, via, target, caller) = if kind == "extends" {
+                let (st, via, t) = self.resolve_type(f, name, recv);
+                (st, via, t, r.get("of").and_then(Value::as_str).map(|of| subtype_path(f, of, line)))
+            } else {
+                let (st, via, t) = self.resolve(f, name, line, recv, &binds);
+                (st, via, t, owner_of(f, line).map(sym_path))
+            };
+            groups.entry((kind, caller, name.to_string(), target, status, via, recv.map(String::from))).or_default().push(line);
         }
         // Sites that did not resolve are the bulk (method calls on unknown receivers): one row per
-        // (name, status), every site kept inside it as [line, caller, recv, via].
-        let mut loose: indexmap::IndexMap<(String, &'static str), Vec<Value>> = indexmap::IndexMap::new();
+        // (kind, name, status), every site kept inside it as [line, caller, recv, via].
+        let mut loose: indexmap::IndexMap<(&'static str, String, &'static str), Vec<Value>> = indexmap::IndexMap::new();
         let mut bound = Vec::new();
         for (k, lines) in groups {
-            if k.3 == "resolved" {
+            if k.4 == "resolved" {
                 bound.push((k, lines));
             } else {
-                let at = loose.entry((k.1.clone(), k.3)).or_default();
+                let at = loose.entry((k.0, k.2.clone(), k.4)).or_default();
                 for l in lines {
-                    at.push(json!([l, k.0, k.5, k.4]));
+                    at.push(json!([l, k.1, k.6, k.5]));
                 }
             }
         }
         let mut out: Vec<Value> = loose
             .into_iter()
-            .map(|((name, status), mut at)| {
+            .map(|((kind, name, status), mut at)| {
                 at.sort_by_key(|x| x[0].as_i64().unwrap_or(0));
-                json!({ "kind": "call", "file": f.rel, "line": at[0][0], "name": name, "status": status, "at": at })
+                json!({ "kind": kind, "file": f.rel, "line": at[0][0], "name": name, "status": status, "at": at })
             })
             .collect();
         out.extend(bound
             .into_iter()
-            .map(|((caller, name, target, status, via, recv), lines)| {
+            .map(|((kind, caller, name, target, status, via, recv), lines)| {
                 let mut m = Map::new();
-                m.insert("kind".into(), json!("call"));
+                m.insert("kind".into(), json!(kind));
                 m.insert("file".into(), json!(f.rel));
                 m.insert("line".into(), json!(lines[0]));
                 if lines.len() > 1 {
@@ -332,15 +365,30 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// A stored row as its call sites, one record each: `{ file, line, name, caller, target, status, via, recv }`.
+/// The path of the type `of` declared in `f` at `line` (the innermost of that name holding the line;
+/// a nested class keeps its `Outer.Inner` path).
+fn subtype_path(f: &FileRecord, of: &str, line: i64) -> String {
+    let holds = |s: &Sym| s.line_start().unwrap_or(0.0) as i64 <= line && line <= s.line_end().unwrap_or(f64::MAX) as i64;
+    let named: Vec<&Sym> = f.symbols.iter().filter(|s| s.name() == Some(of)).collect();
+    let inner = named.iter().copied().filter(|s| holds(s)).max_by_key(|s| s.line_start().unwrap_or(0.0) as i64);
+    inner.or(named.first().copied()).map_or_else(|| of.to_string(), sym_path)
+}
+
+/// Whether a stored row is of `kind` (rows from before kinds existed are calls).
+pub(crate) fn is_kind(r: &Value, kind: &str) -> bool {
+    r.get("kind").and_then(Value::as_str).unwrap_or("call") == kind
+}
+
+/// A stored row as its sites, one record each: `{ kind, file, line, name, caller, target, status, via, recv }`.
 fn expand(r: &Value) -> Vec<Value> {
+    let kind = r.get("kind").cloned().unwrap_or(json!("call"));
     let file = r.get("file").cloned().unwrap_or(Value::Null);
     let name = r.get("name").cloned().unwrap_or(Value::Null);
     let status = r.get("status").cloned().unwrap_or(Value::Null);
     if let Some(at) = r.get("at").and_then(Value::as_array) {
         return at
             .iter()
-            .map(|x| json!({ "file": file, "line": x[0], "name": name, "caller": x[1], "target": Value::Null, "status": status, "via": x[3], "recv": x[2] }))
+            .map(|x| json!({ "kind": kind, "file": file, "line": x[0], "name": name, "caller": x[1], "target": Value::Null, "status": status, "via": x[3], "recv": x[2] }))
             .collect();
     }
     let lines: Vec<Value> = r.get("lines").and_then(Value::as_array).cloned().unwrap_or_else(|| vec![r.get("line").cloned().unwrap_or(Value::Null)]);
@@ -348,7 +396,7 @@ fn expand(r: &Value) -> Vec<Value> {
         .into_iter()
         .map(|l| {
             json!({
-                "file": file, "line": l, "name": name,
+                "kind": kind, "file": file, "line": l, "name": name,
                 "caller": r.get("caller").cloned().unwrap_or(Value::Null),
                 "target": r.get("target").cloned().unwrap_or(Value::Null),
                 "status": status,
@@ -359,14 +407,18 @@ fn expand(r: &Value) -> Vec<Value> {
         .collect()
 }
 
-/// The call rows among `rows`, as call sites (doc mentions left out).
-fn expand_all(rows: Vec<Value>) -> Vec<Value> {
+pub(crate) fn expand_all(rows: Vec<Value>) -> Vec<Value> {
     rows.iter().filter(|r| !is_mention(r)).flat_map(expand).collect()
+}
+
+/// The call sites among stored rows (the `links` table holds `extends` rows too).
+fn expand_calls(rows: Vec<Value>) -> Vec<Value> {
+    rows.iter().filter(|r| is_kind(r, "call")).flat_map(expand).collect()
 }
 
 /// What a file's rows were resolved FROM: its bytes and the analyser that read them (an analyser
 /// upgrade re-parses without changing the hash, and must re-resolve), plus this resolver's version.
-const RESOLVER_VERSION: &str = "r7";
+const RESOLVER_VERSION: &str = "r8";
 
 /// A doc → code row (docs_links.rs), kept in the same table as the call rows.
 pub(crate) fn is_mention(r: &Value) -> bool {
@@ -442,9 +494,9 @@ pub(crate) fn walk_callers(store: &crate::store::Store, seeds: &[(String, String
             if depth > o_depth {
                 continue;
             }
-            let mut rows = expand_all(store.calls_where("target", &key, None)?.0);
+            let mut rows = expand_calls(store.calls_where("target", &key, None)?.0);
             if depth > 1 && include_ambiguous {
-                rows.extend(expand_all(store.calls_where("name", &name, Some(CANDIDATES_COUNT))?.0).into_iter().filter(|r| r.get("status").and_then(Value::as_str) == Some("ambiguous")));
+                rows.extend(expand_calls(store.calls_where("name", &name, Some(CANDIDATES_COUNT))?.0).into_iter().filter(|r| r.get("status").and_then(Value::as_str) == Some("ambiguous")));
             }
             for r in rows {
                 let n_sites = 1usize;
@@ -622,7 +674,7 @@ impl Workspace {
     /// The definitions a query names: `file#path`, a path, a `Class.member` suffix, or a bare name —
     /// read from the store's symbol `name` index (no symbols need to be in memory). Deduplicated
     /// (overload signatures share one `rel#path`).
-    fn call_targets(&self, store: &crate::store::Store, query: &str) -> Result<Vec<(String, String, String)>> {
+    pub(crate) fn call_targets(&self, store: &crate::store::Store, query: &str) -> Result<Vec<(String, String, String)>> {
         let (file_hint, path) = match query.split_once('#') {
             Some((f, n)) => (Some(f).filter(|f| !f.is_empty()), n),
             None => (None, query),
@@ -681,7 +733,7 @@ impl Workspace {
         for n in &names {
             let (rows, cut) = store.calls_where("name", n, Some(CANDIDATES_COUNT))?;
             amb_cut |= cut;
-            for r in expand_all(rows).into_iter().filter(|r| r.get("status").and_then(Value::as_str) == Some("ambiguous")) {
+            for r in expand_calls(rows).into_iter().filter(|r| r.get("status").and_then(Value::as_str) == Some("ambiguous")) {
                 amb_total += 1;
                 if ambiguous.len() < CANDIDATES_SHOWN {
                     ambiguous.push(json!({ "file": r["file"], "line": r["line"], "caller": r["caller"], "recv": r.get("recv").cloned().unwrap_or(Value::Null) }));
@@ -709,7 +761,7 @@ impl Workspace {
                 })
             })
             .collect();
-        Ok(json!({
+        let mut out = json!({
             "ok": true,
             "targets": targets.iter().map(|(r, p, _)| format!("{r}#{p}")).collect::<Vec<_>>(),
             "depth": o.depth,
@@ -727,7 +779,12 @@ impl Workspace {
                 "candidatesAtLeast": cand_cut,
                 "candidatesShown": candidates,
             },
-        }))
+        });
+        // A method's overrides in subtypes: a call through the base type may land in any of them.
+        if let Some(ov) = self.overrides_for(&store, query)? {
+            out["overrides"] = json!(ov);
+        }
+        Ok(out)
     }
 
     /// callees(query): what the named definition(s) call, one row per call site.
@@ -747,7 +804,7 @@ impl Workspace {
         for (rel, path, _) in &targets {
             if !by_file.contains_key(rel) {
                 let (rows, _) = store.calls_where("file", rel, None)?;
-                by_file.insert(rel.clone(), expand_all(rows));
+                by_file.insert(rel.clone(), expand_calls(rows));
             }
             for r in &by_file[rel] {
                 if r.get("caller").and_then(Value::as_str) != Some(path.as_str()) {
@@ -1022,6 +1079,79 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `extends` rows of every file of a small workspace, as `subtype → target|(status)`.
+    fn extends_rows(files: &[(&str, &str)]) -> Vec<String> {
+        let dir = std::env::temp_dir().join(format!("okcode-types-{}-{}", std::process::id(), files[0].0.replace(['/', '.'], "_")));
+        let mut ix: indexmap::IndexMap<String, FileRecord> = indexmap::IndexMap::new();
+        for (rel, text) in files {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, text).unwrap();
+            let mut v = okcode_analysis::extract(rel, Some(text));
+            v["lang"] = json!(okcode_analysis::lang_of(rel));
+            ix.insert(rel.to_string(), FileRecord::from_value(rel, v));
+        }
+        let access = okcode_analysis::access::local_fs::LocalFs::new(&dir).unwrap();
+        let mut edges = EdgeIndex::new(EdgeAccess(std::sync::Arc::new(access)));
+        let rows: Vec<_> = ix.values().map(crate::workspace::graph::file_row).collect();
+        edges.ensure(&rows, 1);
+        let ctx = Ctx { files: &ix, edges: &edges };
+        let mut out = Vec::new();
+        for f in ix.values() {
+            let refs = match f.extra_get("references") {
+                Some(Value::Array(a)) => a,
+                _ => Vec::new(),
+            };
+            for r in expand_all(ctx.rows_of(f, refs)).into_iter().filter(|r| r["kind"] == "extends") {
+                let to = r["target"].as_str().map_or_else(|| format!("({})", r["status"].as_str().unwrap_or("")), String::from);
+                out.push(format!("{}#{} → {to}", r["file"].as_str().unwrap(), r["caller"].as_str().unwrap_or("")));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn extends_typescript_and_js() {
+        let got = extends_rows(&[
+            ("src/base.ts", "export class Base { save() {} }\nexport interface Thing {}\n"),
+            ("src/sub.ts", "import { Base, Thing } from './base';\nexport class Sub extends Base implements Thing { save() {} }\ninterface More extends Thing {}\nclass Err extends Error {}\n"),
+            ("src/plain.js", "import { Base } from './base';\nclass J extends Base {}\nclass K extends J {}\n"),
+        ]);
+        assert_eq!(
+            got,
+            [
+                "src/plain.js#J → src/base.ts#Base",
+                "src/plain.js#K → src/plain.js#J",
+                "src/sub.ts#Err → (ambiguous)",
+                "src/sub.ts#More → src/base.ts#Thing",
+                "src/sub.ts#Sub → src/base.ts#Base",
+                "src/sub.ts#Sub → src/base.ts#Thing",
+            ]
+        );
+    }
+
+    #[test]
+    fn extends_python() {
+        let got = extends_rows(&[
+            ("pkg/base.py", "class Base:\n    pass\n"),
+            ("pkg/sub.py", "from pkg.base import Base\nimport pkg.base as b\nclass Sub(Base):\n    pass\nclass Other(b.Base, Sub):\n    pass\n"),
+        ]);
+        assert!(got.contains(&"pkg/sub.py#Sub → pkg/base.py#Base".to_string()), "{got:?}");
+        assert!(got.contains(&"pkg/sub.py#Other → pkg/sub.py#Sub".to_string()), "{got:?}");
+    }
+
+    #[test]
+    fn extends_java_csharp_php() {
+        let java = extends_rows(&[("A.java", "class Base {}\ninterface I {}\nclass A extends Base implements I {}\n")]);
+        assert_eq!(java, ["A.java#A → A.java#Base", "A.java#A → A.java#I"]);
+        let cs = extends_rows(&[("A.cs", "class Base {}\ninterface IThing {}\nclass A : Base, IThing {}\n")]);
+        assert_eq!(cs, ["A.cs#A → A.cs#Base", "A.cs#A → A.cs#IThing"]);
+        let php = extends_rows(&[("a.php", "<?php\nclass Base {}\ninterface I {}\nclass A extends Base implements I {}\n")]);
+        assert_eq!(php, ["a.php#A → a.php#Base", "a.php#A → a.php#I"]);
+    }
 
     #[test]
     fn diff_hunks() {

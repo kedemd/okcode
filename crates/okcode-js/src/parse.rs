@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 pub const TEXT_MAX: u64 = 512 * 1024;
 const MAX_DEPTH: usize = 3;
 // The analyzer versions stored rows are checked against; JSX_TAG matches okcode-treesitter's jsxFallbackVersionTag.
-pub const JS_ANALYZER_VERSION: &str = "js:5";
+pub const JS_ANALYZER_VERSION: &str = "js:6";
 const JSX_TAG: &str = "0.23.2+tree-sitter-javascript@0.23.1:q6.1";
 
 const TEXT: &[&str] = &[
@@ -579,6 +579,24 @@ impl<'a, 'g, 's> Visit<'a> for Calls<'g, 's> {
             self.bind(id.name.as_str(), &it.right, it.span);
         }
         walk::walk_assignment_expression(self, it);
+    }
+    /// `class X extends Y` (`extends`, name = Y, of = X): the type graph's edge. Only a plain or
+    /// `ns.Y` superclass names a type; an anonymous class has no subtype to record.
+    fn visit_class(&mut self, it: &Class<'a>) {
+        if let (Some(id), Some(sup)) = (&it.id, it.heritage.as_ref().map(|h| &h.expression)) {
+            if let Some((name, recv)) = Self::callee(sup) {
+                let mut r = serde_json::Map::new();
+                r.insert("name".into(), json!(name));
+                r.insert("kind".into(), json!("extends"));
+                r.insert("of".into(), json!(id.name.as_str()));
+                r.insert("line".into(), json!(self.g.line(sup.span().start as usize)));
+                if let Some(rv) = recv.filter(|r| r != "this") {
+                    r.insert("recv".into(), json!(rv));
+                }
+                self.refs.push(Value::Object(r));
+            }
+        }
+        walk::walk_class(self, it);
     }
 }
 

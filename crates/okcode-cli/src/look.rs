@@ -651,6 +651,44 @@ pub fn callers(w: &Ws) -> R {
             out(&format!("  {}:{}  {recv}…  in {}", u(&a, "file"), u(&a, "line"), if a["caller"].is_null() { "(top level)".into() } else { s(&a["caller"]) }));
         }
     }
+    let ov = items(&r["overrides"]);
+    if !ov.is_empty() {
+        out(&format!("\n{} override(s) in subtypes — a call through the base may land there:", ov.len()));
+        for o in ov {
+            out(&format!("  {}", s(&o)));
+        }
+    }
+    Ok(())
+}
+
+/// subtypes / supertypes <type> [--depth N] [--limit N]
+pub fn types(w: &Ws, verb: &str) -> R {
+    let q = need(w.a.positional.first().cloned(), &format!("{verb} needs a class or interface"))?;
+    let o = json!({ "depth": num_or(w.a, "depth", 1.0), "limit": num_or(w.a, "limit", 500.0) });
+    let r = w.call(verb, vec![json!(q), o])?;
+    if w.json() {
+        j(&plain(&r));
+        return Ok(());
+    }
+    if !truthy(&r["ok"]) {
+        out(&u(&r, "reason"));
+        return Err(Exit { code: 1, message: String::new() });
+    }
+    let targets: Vec<String> = items(&r["targets"]).iter().map(|t| s(t)).collect();
+    let capped = if truthy(&r["capped"]) { format!(" (capped: at least {})", u(&r, "atLeast")) } else { String::new() };
+    out(&format!("\n{} {verb} of {} within depth {}{capped}\n", u(&r, "total"), targets.join(", "), u(&r, "depth")));
+    for t in items(&r[verb]) {
+        let ind = "  ".repeat(t["depth"].as_u64().unwrap_or(1) as usize);
+        let ov = if truthy(&t["overrides"]) { format!("  overrides {}", s(&t["overrides"])) } else { String::new() };
+        out(&format!("{ind}{}  {}:{}  [{}]{ov}", u(&t, "type"), u(&t, "file"), u(&t, "line"), u(&t, "via")));
+    }
+    let loose = items(&r["unresolved"]);
+    if !loose.is_empty() {
+        out("\nnot defined in this workspace (builtin / library / unresolved):");
+        for x in loose {
+            out(&format!("  {}  {}:{}  [{}]", u(&x, "name"), u(&x, "file"), u(&x, "line"), u(&x, "status")));
+        }
+    }
     Ok(())
 }
 

@@ -56,3 +56,15 @@
       (argument (string (string_content) @name)))) @definition.constant
   (#eq? @_fn "define")
 )
+
+; Type relationships: `class X extends Y implements I, J`, `interface I extends J` → `extends`
+; references (of = the subtype; a qualified name's last segment).
+(class_declaration
+  name: (name) @of
+  (base_clause [(name) @reference.extends (qualified_name (name) @reference.extends .)]))
+(class_declaration
+  name: (name) @of
+  (class_interface_clause [(name) @reference.extends (qualified_name (name) @reference.extends .)]))
+(interface_declaration
+  name: (name) @of
+  (base_clause [(name) @reference.extends (qualified_name (name) @reference.extends .)]))

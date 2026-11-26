@@ -43,3 +43,32 @@ fn tsx_components_are_calls() {
     assert_eq!(find(&r, "call", "Panel").len(), 1);
     assert!(find(&r, "call", "div").is_empty());
 }
+
+fn supers(r: &[Value], of: &str) -> Vec<String> {
+    let mut v: Vec<String> = r.iter().filter(|x| x["kind"] == "extends" && x["of"] == of).map(|x| x["name"].as_str().unwrap().to_string()).collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn extends_per_language() {
+    let r = refs("typescript", "a.ts", "class A extends B implements I, J<number> {}\nabstract class Z extends B {}\ninterface I extends K, L<string> {}\n");
+    assert_eq!(supers(&r, "A"), ["B", "I", "J"], "{r:?}");
+    assert_eq!(supers(&r, "Z"), ["B"]);
+    assert_eq!(supers(&r, "I"), ["K", "L"]);
+    let r = refs("typescript", "a.tsx", "class A extends B implements I {}\n");
+    assert_eq!(supers(&r, "A"), ["B", "I"], "{r:?}");
+    let r = refs("python", "a.py", "class A(Base, mod.Mixin, metaclass=M):\n    pass\n");
+    assert_eq!(supers(&r, "A"), ["Base", "Mixin"], "{r:?}");
+    assert_eq!(find(&r, "extends", "Mixin")[0]["recv"], "mod");
+    let r = refs("java", "A.java", "class A extends B<T> implements I, J<X> {}\ninterface I extends K {}\n");
+    assert_eq!(supers(&r, "A"), ["B", "I", "J"], "{r:?}");
+    assert_eq!(supers(&r, "I"), ["K"]);
+    let r = refs("csharp", "A.cs", "class A : B, IThing<int> {}\ninterface IThing<T> : IBase {}\nstruct S : IBase {}\n");
+    assert_eq!(supers(&r, "A"), ["B", "IThing"], "{r:?}");
+    assert_eq!(supers(&r, "IThing"), ["IBase"]);
+    assert_eq!(supers(&r, "S"), ["IBase"]);
+    let r = refs("php", "a.php", "<?php\nclass A extends B implements I, \\Ns\\J {}\ninterface I extends K {}\n");
+    assert_eq!(supers(&r, "A"), ["B", "I", "J"], "{r:?}");
+    assert_eq!(supers(&r, "I"), ["K"]);
+}

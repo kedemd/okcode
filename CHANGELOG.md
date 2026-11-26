@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.0.5] - 2026-11-26
+
 **Changes**
 
 - Requires `@kedem/okdb` ^3.3.0: store compaction now runs online, in place, instead of copying and swapping files.

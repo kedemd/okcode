@@ -48,6 +48,8 @@ pub struct Index {
     pub cache_max_bytes: usize,
     /// a store is attached (ingest/drop mark `pending`)
     pub has_store: bool,
+    /// some records still have `syms_pending` (their symbols are in the store, not here yet)
+    pub symbols_pending: bool,
 }
 
 pub fn sha1_upper(buf: &[u8]) -> String {
@@ -74,6 +76,13 @@ impl Index {
         self.evict_over_budget(rel);
     }
 
+    /// Mark a cached text as just used (most recent in the LRU); no-op if it is not cached.
+    pub fn touch_content(&mut self, rel: &str) {
+        if let Some(bytes) = self.content_lru.shift_remove(rel) {
+            self.content_lru.insert(rel.to_string(), bytes);
+        }
+    }
+
     /// forgetContent(rel) — accounting only (the caller drops/clears the record)
     pub fn forget_content(&mut self, rel: &str) {
         if let Some(had) = self.content_lru.shift_remove(rel) {
@@ -86,18 +95,17 @@ impl Index {
         if self.cached_bytes <= self.cache_max_bytes {
             return;
         }
-        let order: Vec<(String, usize)> = self.content_lru.iter().map(|(k, v)| (k.clone(), *v)).collect();
-        for (rel, bytes) in order {
-            if self.cached_bytes <= self.cache_max_bytes {
-                break;
-            }
-            if rel == keep {
+        // Oldest first, skipping only `keep`: O(evicted), not O(cache) per insert.
+        let mut i = 0;
+        while self.cached_bytes > self.cache_max_bytes && i < self.content_lru.len() {
+            if self.content_lru.get_index(i).map_or(false, |(k, _)| k == keep) {
+                i += 1;
                 continue;
             }
+            let Some((rel, bytes)) = self.content_lru.shift_remove_index(i) else { break };
             if let Some(r) = self.files.get_mut(&rel) {
                 r.content = None;
             }
-            self.content_lru.shift_remove(&rel);
             self.cached_bytes -= bytes;
         }
     }
@@ -119,6 +127,30 @@ impl Index {
             self.pending.insert(rel, PendingOp::Save);
         }
         self.generation
+    }
+
+    /// drop() for every record whose rel `keep` rejects, in ONE pass (order of the rest kept). A
+    /// walk that finds many files gone (a branch switch) is O(n), not O(n) per file. Returns the count.
+    pub fn drop_where(&mut self, mut gone: impl FnMut(&str) -> bool) -> usize {
+        let mut dropped: Vec<String> = Vec::new();
+        self.files.retain(|rel, _| {
+            if gone(rel) {
+                dropped.push(rel.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for rel in &dropped {
+            self.forget_content(rel);
+            if self.has_store {
+                self.pending.insert(rel.clone(), PendingOp::Remove);
+            }
+        }
+        if !dropped.is_empty() {
+            self.generation += 1;
+        }
+        dropped.len()
     }
 
     /// drop(rel)

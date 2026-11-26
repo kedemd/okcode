@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 pub const TEXT_MAX: u64 = 512 * 1024;
 const MAX_DEPTH: usize = 3;
 // The analyzer versions stored rows are checked against; JSX_TAG matches okcode-treesitter's jsxFallbackVersionTag.
-pub const JS_ANALYZER_VERSION: &str = "js:3";
+pub const JS_ANALYZER_VERSION: &str = "js:5";
 const JSX_TAG: &str = "0.23.2+tree-sitter-javascript@0.23.1:q6.1";
 
 const TEXT: &[&str] = &[
@@ -515,27 +515,83 @@ struct Calls<'g, 's> {
 }
 
 impl<'g, 's> Calls<'g, 's> {
-    fn callee_name(e: &Expression) -> Option<String> {
+    /// (called name, receiver): `foo()` → (foo, None), `a.foo()` → (foo, "a"), `this.foo()` → (foo,
+    /// "this"), `a.b.foo()` → (foo, "?") — the receiver is kept only when it is a plain name.
+    fn callee(e: &Expression) -> Option<(String, Option<String>)> {
         match e {
-            Expression::Identifier(i) => Some(i.name.to_string()),
-            Expression::StaticMemberExpression(m) => Some(m.property.name.to_string()),
+            Expression::Identifier(i) => Some((i.name.to_string(), None)),
+            Expression::StaticMemberExpression(m) => {
+                let recv = match &m.object {
+                    Expression::ThisExpression(_) => "this".to_string(),
+                    Expression::Identifier(i) => i.name.to_string(),
+                    _ => "?".to_string(),
+                };
+                Some((m.property.name.to_string(), Some(recv)))
+            }
             _ => None,
         }
+    }
+    fn push(&mut self, name: String, recv: Option<String>, kind: &str, span: Span) {
+        let mut r = serde_json::Map::new();
+        r.insert("name".into(), json!(name));
+        r.insert("kind".into(), json!(kind));
+        r.insert("line".into(), json!(self.g.line(span.start as usize)));
+        if let Some(rv) = recv {
+            r.insert("recv".into(), json!(rv));
+        }
+        self.refs.push(Value::Object(r));
     }
 }
 
 impl<'a, 'g, 's> Visit<'a> for Calls<'g, 's> {
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        if let Some(name) = Self::callee_name(&it.callee) {
-            self.refs.push(json!({"name": name, "kind": "call", "line": self.g.line(it.span.start as usize)}));
+        if let Some((name, recv)) = Self::callee(&it.callee) {
+            self.push(name, recv, "call", it.span);
         }
         walk::walk_call_expression(self, it);
     }
     fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
-        if let Some(name) = Self::callee_name(&it.callee) {
-            self.refs.push(json!({"name": name, "kind": "call", "line": self.g.line(it.span.start as usize)}));
+        if let Some((name, recv)) = Self::callee(&it.callee) {
+            self.push(name, recv, "call", it.span);
         }
         walk::walk_new_expression(self, it);
+    }
+    /// `<Panel />`: a capitalised JSX element renders a component — a call of it for the caller index.
+    fn visit_jsx_opening_element(&mut self, it: &JSXOpeningElement<'a>) {
+        if let JSXElementName::IdentifierReference(id) = &it.name {
+            let n = id.name.as_str();
+            if n.starts_with(|c: char| c.is_ascii_uppercase()) {
+                self.push(n.to_string(), None, "call", it.span);
+            }
+        }
+        walk::walk_jsx_opening_element(self, it);
+    }
+    /// `const x = new Foo()` / `x = Foo()`: a local whose class is known (`bind`, of = Foo), so a later
+    /// `x.bar()` in the same function can resolve to Foo.bar.
+    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&it.id, &it.init) {
+            self.bind(id.name.as_str(), init, it.span);
+        }
+        walk::walk_variable_declarator(self, it);
+    }
+    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left {
+            self.bind(id.name.as_str(), &it.right, it.span);
+        }
+        walk::walk_assignment_expression(self, it);
+    }
+}
+
+impl<'g, 's> Calls<'g, 's> {
+    fn bind(&mut self, local: &str, init: &Expression, span: Span) {
+        let callee = match init {
+            Expression::NewExpression(n) => &n.callee,
+            Expression::CallExpression(c) => &c.callee,
+            _ => return,
+        };
+        if let Expression::Identifier(c) = callee {
+            self.refs.push(json!({"name": local, "kind": "bind", "of": c.name.as_str(), "line": self.g.line(span.start as usize)}));
+        }
     }
 }
 

@@ -133,7 +133,7 @@ impl Workspace {
     pub fn grep_universe(&self, ready: bool) -> Result<Vec<String>> {
         let mut out: Vec<String>;
         if ready {
-            self.ensure_open()?;
+            self.ensure_open_files()?;
             let ix = self.read_ix();
             out = ix.files.values().filter(|f| f.indexed && !is_secret(&f.rel)).map(|f| f.rel.clone()).collect();
         } else {
@@ -182,6 +182,15 @@ impl Workspace {
                 }
             }
         }
+        // No index to narrow with (regex-only literal, `fts: symbols`, not ready yet): a facade that can
+        // search on its own side (the local one, natively) still returns a superset without the files
+        // being read into okcode.
+        if !self.caps.files_containing {
+            if let Ok(Some(hit)) = self.access.files_containing(&rels, literal, matcher.ignore_case) {
+                let kept = rels.into_iter().filter(|r| hit.contains(r)).collect();
+                return (kept, "target");
+            }
+        }
         (rels, fallback)
     }
 
@@ -190,15 +199,11 @@ impl Workspace {
     fn grep_texts(&self, rels: &[String], ready: bool) -> Result<HashMap<String, Got>> {
         let mut out = HashMap::new();
         if ready {
-            self.verify(rels, false)?;
-            let ix = self.read_ix();
-            for rel in rels {
-                if let Some(f) = ix.files.get(rel) {
-                    if let Some(c) = &f.content {
-                        out.insert(rel.clone(), Got { text: c.to_string(), at: f.hash.clone() });
-                    }
-                }
-            }
+            // Verified and collected batch by batch, so nothing in `rels` is lost to the text cache's eviction.
+            self.each_text(rels, true, &mut |f, c| {
+                out.insert(f.rel.clone(), Got { text: c.to_string(), at: f.hash.clone() });
+                true
+            })?;
             return Ok(out);
         }
         let noop = |_: &str, _: &str| {};
@@ -571,7 +576,7 @@ impl Workspace {
                 rows.push((rel, r.get("size").cloned().unwrap_or(Value::Null), Value::Null, lang, false));
             }
         } else if ready {
-            self.ensure_open()?;
+            self.ensure_open_files()?;
             let ix = self.read_ix();
             for f in ix.files.values() {
                 let lines = json!(f.lines);

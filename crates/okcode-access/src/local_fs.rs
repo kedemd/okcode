@@ -63,36 +63,76 @@ impl LocalFs {
         if out.len() > cap {
             return;
         }
+        let subdirs = Self::scan_dir(dir, rel_dir, skip, out);
+        for (full, rel) in subdirs {
+            self.walk(&full, &rel, skip, cap, out);
+        }
+    }
+
+    /// One directory: its files into `out` (readdir order), its subdirectories returned.
+    fn scan_dir(dir: &Path, rel_dir: &str, skip: &HashSet<&str>, out: &mut Vec<FileRow>) -> Vec<(PathBuf, String)> {
         let entries = match fs::read_dir(dir) {
             Ok(e) => e,
-            Err(_) => return,
+            Err(_) => return vec![],
         };
         let mut subdirs: Vec<(PathBuf, String)> = vec![];
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let rel = if rel_dir.is_empty() { name.clone() } else { format!("{rel_dir}/{name}") };
-            let full = e.path();
             let ft = match e.file_type() {
                 Ok(t) => t,
                 Err(_) => continue,
             };
             if ft.is_dir() {
                 if !skip.contains(name.as_str()) && !PRUNE_DOT_DIRS.contains(&name.as_str()) {
-                    subdirs.push((full, rel));
+                    subdirs.push((e.path(), rel));
                 }
                 continue;
             }
-            if !ft.is_file() || !readable(&full) {
+            // A regular file (not a symlink): the entry's own stat is the file's, relative to the
+            // open directory (no second path resolution).
+            if !ft.is_file() {
                 continue;
             }
-            if let Ok(m) = fs::metadata(&full) {
+            let full = e.path();
+            if !readable(&full) {
+                continue;
+            }
+            if let Ok(m) = e.metadata() {
                 if m.is_file() {
                     out.push(row_of(rel, &m));
                 }
             }
         }
-        for (full, rel) in subdirs {
-            self.walk(&full, &rel, skip, cap, out);
+        subdirs
+    }
+
+    /// The whole tree, its top-level directories walked in parallel; rows come out in exactly the
+    /// order of the sequential walk.
+    fn walk_parallel(&self, dir: &Path, rel_dir: &str, skip: &HashSet<&str>, out: &mut Vec<FileRow>) {
+        let subdirs = Self::scan_dir(dir, rel_dir, skip, out);
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+        if subdirs.len() < 2 || workers < 2 {
+            for (full, rel) in subdirs {
+                self.walk(&full, &rel, skip, usize::MAX, out);
+            }
+            return;
+        }
+        let next = AtomicU64::new(0);
+        let slots: Vec<std::sync::Mutex<Vec<FileRow>>> = subdirs.iter().map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        std::thread::scope(|sc| {
+            for _ in 0..workers.min(subdirs.len()) {
+                sc.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed) as usize;
+                    let Some((full, rel)) = subdirs.get(i) else { break };
+                    let mut rows = Vec::new();
+                    self.walk(full, rel, skip, usize::MAX, &mut rows);
+                    *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = rows;
+                });
+            }
+        });
+        for s in slots {
+            out.extend(s.into_inner().unwrap_or_else(|e| e.into_inner()));
         }
     }
 }
@@ -142,7 +182,11 @@ impl Access for LocalFs {
                 return Ok(ListOut { rows: out, truncated: false });
             }
         }
-        self.walk(&start_abs, &start_rel, &skip, cap, &mut out);
+        if cap == usize::MAX {
+            self.walk_parallel(&start_abs, &start_rel, &skip, &mut out);
+        } else {
+            self.walk(&start_abs, &start_rel, &skip, cap, &mut out);
+        }
         if out.len() > cap {
             out.truncate(cap);
             return Ok(ListOut { rows: out, truncated: true });
@@ -188,6 +232,36 @@ impl Access for LocalFs {
 
     fn commit(&self, p: &str, bytes: &[u8], o: &CommitOpts) -> Option<Result<CommitResult, String>> {
         Some(self.abs(p).map(|file| commit_at(&file, bytes, o)))
+    }
+
+    /// The grep pre-filter, natively: which of `paths` contain `text`. Files are read one at a time per
+    /// worker (nothing is kept), so memory stays at a file per core. A SUPERSET: a file whose bytes
+    /// might decode to something else (a UTF-16 BOM, NUL bytes, invalid UTF-8) is always included.
+    fn files_containing(&self, paths: &[String], text: &str, ignore_case: bool) -> Result<Option<HashSet<String>>, String> {
+        if text.is_empty() || text.contains(['\0', '\n']) || (ignore_case && !text.is_ascii()) {
+            return Ok(None);
+        }
+        let files = paths.iter().map(|p| self.abs(p)).collect::<Result<Vec<_>, _>>()?;
+        let needle: Vec<u8> = if ignore_case { text.to_ascii_lowercase().into_bytes() } else { text.as_bytes().to_vec() };
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8).max(1);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let hits: std::sync::Mutex<HashSet<String>> = std::sync::Mutex::new(HashSet::new());
+        std::thread::scope(|sc| {
+            for _ in 0..workers {
+                sc.spawn(|| {
+                    let finder = memchr::memmem::Finder::new(&needle);
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(file) = files.get(i) else { break };
+                        let Ok(buf) = fs::read(file) else { continue };
+                        if may_contain(&buf, &needle, &finder, ignore_case) {
+                            hits.lock().unwrap_or_else(|e| e.into_inner()).insert(paths[i].clone());
+                        }
+                    }
+                });
+            }
+        });
+        Ok(Some(hits.into_inner().unwrap_or_else(|e| e.into_inner())))
     }
 
     fn remove(&self, paths: &[String]) -> Result<(), String> {
@@ -318,4 +392,32 @@ fn commit_at(file: &Path, bytes: &[u8], o: &CommitOpts) -> CommitResult {
     })();
     let _ = fs::remove_file(&tmp);
     r
+}
+
+/// `buf` contains `needle` (lowercase ASCII when `ignore_case`), or might once decoded.
+fn may_contain(buf: &[u8], needle: &[u8], finder: &memchr::memmem::Finder, ignore_case: bool) -> bool {
+    if buf.starts_with(&[0xff, 0xfe]) || buf.starts_with(&[0xfe, 0xff]) || memchr::memchr(0, buf).is_some() || std::str::from_utf8(buf).is_err() {
+        return true;
+    }
+    if !ignore_case {
+        return finder.find(buf).is_some();
+    }
+    // Unicode lowercasing turns these into ASCII letters (KELVIN SIGN → k, İ → i̇): such a file may match.
+    if memchr::memmem::find(buf, "\u{212A}".as_bytes()).is_some() || memchr::memmem::find(buf, "\u{130}".as_bytes()).is_some() {
+        return true;
+    }
+    let (lo, up) = (needle[0], needle[0].to_ascii_uppercase());
+    let n = needle.len();
+    let mut at = 0;
+    while let Some(off) = memchr::memchr2(lo, up, &buf[at..]) {
+        let i = at + off;
+        if i + n > buf.len() {
+            return false;
+        }
+        if buf[i..i + n].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+        at = i + 1;
+    }
+    false
 }

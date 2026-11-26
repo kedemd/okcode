@@ -17,7 +17,7 @@ pub struct Args {
     pub positional: Vec<String>,
 }
 
-const BOOL: &[&str] = &["json", "refresh", "force", "create", "all", "help", "h", "regex", "case-sensitive", "smart-case"];
+const BOOL: &[&str] = &["json", "refresh", "force", "create", "all", "help", "h", "regex", "case-sensitive", "smart-case", "no-wait", "include-ambiguous"];
 const REPEAT: &[&str] = &["glob", "path"];
 
 impl Args {
@@ -86,6 +86,18 @@ mod tests {
     fn p(s: &str) -> Args {
         Args::parse(&s.split_whitespace().map(String::from).collect::<Vec<_>>())
     }
+    #[test]
+    fn boolean_flags_never_swallow_the_next_flag() {
+        // `sync --no-wait --root X` must keep X as the root (it used to become no-wait's value: the
+        // cwd was then indexed under the workspace's id)
+        let a = Args::parse(&["sync".into(), "--no-wait".into(), "--root".into(), "/x".into()]);
+        assert!(a.on("no-wait"));
+        assert_eq!(a.get("root").as_deref(), Some("/x"));
+        let a = Args::parse(&["callers".into(), "f".into(), "--include-ambiguous".into(), "--root".into(), "/y".into()]);
+        assert!(a.on("include-ambiguous"));
+        assert_eq!(a.get("root").as_deref(), Some("/y"));
+    }
+
     #[test]
     fn parses_like_js() {
         let a = p("grep foo --glob *.js --glob !x --json --limit=5 --root");

@@ -16,6 +16,7 @@ use okcode_analysis::access::Access;
 use okcode_analysis::chunk as chunkmod;
 use okcode_analysis::embed::identity::{self, Parts};
 use crate::db::{fn_marker, register_callback, BatchCall};
+use okcode_okdb::wire::Pull;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -23,6 +24,11 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 pub const FILES: &str = "files";
 pub const SYMBOLS: &str = "symbols";
 pub const PACKAGES: &str = "packages";
+/// The link graph: one row per typed edge (`kind`: `call` today; implements/mentions later) — source
+/// file, line, caller, name, target, status, via — indexed on target, file and name (workspace/calls.rs).
+pub const CALLS: &str = "links";
+/// Per file: the hash and symbol signature its `links` rows were resolved from.
+pub const CALLFILES: &str = "linkfiles";
 pub const FTS_NAME: &str = "text";
 pub const CONTENT: &str = "content";
 pub const PREPARED: &str = "prepared";
@@ -37,6 +43,11 @@ pub const STOPWORDS: &[&str] = &[
 ];
 
 const SLUG_MAX: usize = 40;
+
+/// Rows per range read when a whole type is loaded (bounds the JSON alive at once).
+const LOAD_PAGE: usize = 256;
+/// The same for reads decoded in place (only bytes are alive per page, so a page can be larger).
+const LOAD_PAGE_RAW: usize = 1024;
 
 /// store.js `fts` option.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -74,7 +85,7 @@ pub struct StoreOptions {
 /// store.load() → `{ files, packages }` (insertion order = okdb key order).
 #[derive(Clone, Debug, Default)]
 pub struct Loaded {
-    pub files: Vec<FileRecord>,
+    pub files: IndexMap<String, FileRecord>,
     pub packages: Vec<Value>,
 }
 
@@ -466,7 +477,9 @@ struct Stash {
     bytes: usize,
 }
 
-const STASH_MAX_BYTES: usize = 96 << 20;
+/// What a store keeps for its resolvers beyond the workspace's own text cache. Overflow costs only a
+/// facade read later (the item is retried), never a lost document, so this stays small.
+const STASH_MAX_BYTES: usize = 32 << 20;
 
 impl Stash {
     fn put(&mut self, rel: &str, hash: &str, text: Arc<str>) {
@@ -696,6 +709,8 @@ impl Store {
                 BatchCall { scope: "env".into(), env: Some(env_name.clone()), method: "ensureType".into(), args: vec![json!(FILES)] },
                 BatchCall { scope: "env".into(), env: Some(env_name.clone()), method: "ensureType".into(), args: vec![json!(SYMBOLS), json!({ "indexes": [["file"], ["name"]] })] },
                 BatchCall { scope: "env".into(), env: Some(env_name.clone()), method: "ensureType".into(), args: vec![json!(PACKAGES)] },
+                BatchCall { scope: "env".into(), env: Some(env_name.clone()), method: "ensureType".into(), args: vec![json!(CALLS), json!({ "indexes": [["target"], ["file"], ["name"]] })] },
+                BatchCall { scope: "env".into(), env: Some(env_name.clone()), method: "ensureType".into(), args: vec![json!(CALLFILES)] },
             ],
         )?;
         for r in setup {
@@ -843,21 +858,64 @@ impl Store {
         }
     }
 
-    /// load() as JSON in the JS shape: `(files: [(rel, row)], packages: [(name | null, row)])`. Rows keep
-    /// every stored field verbatim (nulls included); `path`, `rel`, `symbols`, `imports`, `exports` are
-    /// set the way store.js sets them.
+    /// Every row of `ty`, in key order, read in bounded pages (`LOAD_PAGE` rows per request) and
+    /// handed over one at a time, OWNED: the caller converts it and lets it go, so at no point is a
+    /// whole table alive as JSON. Pages are separate reads (consistency is per row, as okdb's own
+    /// renewable range scans are).
+    fn scan_rows(&self, ty: &str, mut each: impl FnMut(String, Value)) -> Result<()> {
+        let mut after: Option<String> = None;
+        loop {
+            let mut opts = Map::new();
+            opts.insert("limit".into(), json!(LOAD_PAGE));
+            if let Some(k) = after.take() {
+                opts.insert("start".into(), Value::String(k));
+                opts.insert("exclusiveStart".into(), Value::Bool(true));
+            }
+            let page = match self.env_call("getRange", vec![json!(ty), Value::Object(opts)])? {
+                Value::Array(a) => a,
+                _ => Vec::new(),
+            };
+            let n = page.len();
+            for e in page {
+                let Value::Object(mut e) = e else { continue };
+                let key = match e.remove("key") {
+                    Some(Value::String(k)) => k,
+                    Some(other) => js_string(Some(&other)),
+                    None => continue,
+                };
+                after = Some(key.clone());
+                each(key, e.remove("value").unwrap_or(Value::Null));
+            }
+            if n < LOAD_PAGE || after.is_none() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The packages rows, keyed as JS keys its packages Map (by name, last write wins, first position
+    /// kept; a nameless one under `undefined`): `(name | null, row)`.
+    fn load_packages(&self) -> Result<Vec<(Value, Value)>> {
+        let mut by_name: IndexMap<String, (Value, Value)> = IndexMap::new();
+        self.scan_rows(PACKAGES, |_, p| {
+            if !truthy(Some(&p)) {
+                return;
+            }
+            let key = p.get("name").cloned().unwrap_or(Value::Null);
+            let id = if p.get("name").is_some() { js_string(p.get("name")) } else { "\u{0}undefined".to_string() };
+            by_name.insert(id, (key, p));
+        })?;
+        Ok(by_name.into_values().collect())
+    }
+
+    /// load() as JSON in the JS shape (the binding's `store.load`): `(files: [(rel, row)], packages:
+    /// [(name | null, row)])`. Rows keep every stored field verbatim (nulls included); `path`, `rel`,
+    /// `symbols`, `imports`, `exports` are set the way store.js sets them.
     pub fn load_raw(&self) -> Result<(Vec<(String, Value)>, Vec<(Value, Value)>)> {
-        let mut got = self.db.call_batch(false, vec![self.env_req("getRange", vec![json!(FILES), json!({})]), self.env_req("getRange", vec![json!(SYMBOLS), json!({})]), self.env_req("getRange", vec![json!(PACKAGES), json!({})])])?.into_iter();
-        let mut entries = || -> Result<Vec<Value>> { Ok(got.next().unwrap_or(Ok(Value::Null))?.as_array().cloned().unwrap_or_default()) };
-        let files: Vec<(String, Value)> = entries()?
-            .into_iter()
-            .filter_map(|e| Some((e.get("key")?.as_str()?.to_string(), e.get("value")?.clone())))
-            .filter(|(_, v)| truthy(Some(v)))
-            .collect();
-        let symbols: Vec<Value> = entries()?.into_iter().filter_map(|e| e.get("value").cloned()).filter(|v| truthy(Some(v))).collect();
-        let packages: Vec<Value> = entries()?.into_iter().filter_map(|e| e.get("value").cloned()).filter(|v| truthy(Some(v))).collect();
         let mut recs: IndexMap<String, Map<String, Value>> = IndexMap::new();
-        for (rel, v) in files {
+        self.scan_rows(FILES, |rel, v| {
+            if !truthy(Some(&v)) {
+                return;
+            }
             let mut o = match v {
                 Value::Object(o) => o,
                 _ => Map::new(),
@@ -871,12 +929,15 @@ impl Store {
                 }
             }
             recs.insert(rel, o);
-        }
-        for s in symbols {
+        })?;
+        self.scan_rows(SYMBOLS, |_, s| {
+            if !truthy(Some(&s)) {
+                return;
+            }
             if let Some(Value::Array(a)) = s.get("file").and_then(Value::as_str).and_then(|f| recs.get_mut(f)).and_then(|o| o.get_mut("symbols")) {
                 a.push(s);
             }
-        }
+        })?;
         for o in recs.values_mut() {
             if let Some(Value::Array(a)) = o.get_mut("symbols") {
                 a.sort_by(|x, y| match (f64_of(x.get("lineStart")), f64_of(y.get("lineStart"))) {
@@ -885,24 +946,371 @@ impl Store {
                 });
             }
         }
-        // JS keys the packages Map by name (last write wins, first position kept); a nameless one sits under `undefined`.
-        let mut by_name: IndexMap<String, (Value, Value)> = IndexMap::new();
-        for p in packages {
-            let key = p.get("name").cloned().unwrap_or(Value::Null);
-            let id = if p.get("name").is_some() { js_string(p.get("name")) } else { "\u{0}undefined".to_string() };
-            by_name.insert(id, (key, p));
-        }
-        Ok((recs.into_iter().map(|(k, o)| (k, Value::Object(o))).collect(), by_name.into_values().collect()))
+        let packages = self.load_packages()?;
+        Ok((recs.into_iter().map(|(k, o)| (k, Value::Object(o))).collect(), packages))
     }
 
-    /// Everything known about the workspace, rehydrated into the shape the index works with in
-    /// memory. Symbols arrive grouped by file.
-    pub fn load(&self) -> Result<Loaded> {
-        let (files, packages) = self.load_raw()?;
-        Ok(Loaded {
-            files: files.iter().map(|(rel, v)| FileRecord::from_json(rel, v)).collect(),
-            packages: packages.into_iter().map(|(_, p)| p).collect(),
+    /// [`scan_rows`] without JSON values: each page's reply is walked in place ([`wire::Pull`]) and every
+    /// entry handed over as its key and a cursor at its value. Ok(false) = this bridge cannot hand
+    /// over raw replies (use `scan_rows`).
+    fn scan_rows_raw(&self, ty: &str, each: &mut dyn FnMut(&str, &mut Pull) -> Result<()>) -> Result<bool> {
+        let bad = |e: String| Error::msg(format!("okdb reply: {e}"));
+        let mut after: Option<String> = None;
+        loop {
+            let mut opts = Map::new();
+            opts.insert("limit".into(), json!(LOAD_PAGE_RAW));
+            if let Some(k) = after.take() {
+                opts.insert("start".into(), Value::String(k));
+                opts.insert("exclusiveStart".into(), Value::Bool(true));
+            }
+            let Some(bytes) = self.db.read_raw(&self.env_name, "getRange", vec![json!(ty), Value::Object(opts)])? else { return Ok(false) };
+            let mut p = Pull::new(&bytes);
+            let mut n = 0usize;
+            let mut ok = false;
+            let top = p.map_len().map_err(bad)?.unwrap_or(0);
+            for _ in 0..top {
+                let is_ok = p.str().map_err(bad)?.is_some_and(|k| k == "ok");
+                if !is_ok {
+                    p.skip().map_err(bad)?;
+                    continue;
+                }
+                ok = true;
+                let Some(len) = p.arr_len().map_err(bad)? else {
+                    p.skip().map_err(bad)?;
+                    continue;
+                };
+                for _ in 0..len {
+                    n += 1;
+                    let Some(m) = p.map_len().map_err(bad)? else {
+                        p.skip().map_err(bad)?;
+                        continue;
+                    };
+                    let (mut key, mut vpos) = (None::<String>, None::<usize>);
+                    for _ in 0..m {
+                        match p.str().map_err(bad)?.map(|k| k.into_owned()).as_deref() {
+                            Some("key") => {
+                                key = Some(match p.str().map_err(bad)? {
+                                    Some(k) => k.into_owned(),
+                                    None => js_string(p.value().map_err(bad)?.as_ref()),
+                                });
+                            }
+                            Some("value") => {
+                                vpos = Some(p.pos());
+                                p.skip().map_err(bad)?;
+                            }
+                            Some(_) => p.skip().map_err(bad)?,
+                            None => {
+                                p.skip().map_err(bad)?;
+                                p.skip().map_err(bad)?;
+                            }
+                        }
+                    }
+                    let Some(k) = key else { continue };
+                    if let Some(at) = vpos {
+                        each(&k, &mut p.at(at))?;
+                    }
+                    after = Some(k);
+                }
+            }
+            if !ok {
+                // an {err} envelope: decoded the ordinary way for its code and message
+                let v = okcode_okdb::wire::decode(&bytes).map_err(bad)?;
+                return okcode_okdb::envelope(0, v).map(|_| false).map_err(crate::db::berr);
+            }
+            if n < LOAD_PAGE_RAW || after.is_none() {
+                return Ok(true);
+            }
+        }
+    }
+
+    /// One stored file row, decoded in place into a record (same result as `FileRecord::from_map`).
+    fn file_from_pull(rel: &str, p: &mut Pull) -> std::result::Result<Option<FileRecord>, String> {
+        let Some(n) = p.map_len()? else { return Ok(None) };
+        let mut r = FileRecord { rel: rel.to_string(), lang: "other".into(), indexed: true, lossless: true, ..Default::default() };
+        let mut extra = String::from("{");
+        let mut symbols: Vec<crate::record::Sym> = Vec::new();
+        for _ in 0..n {
+            let Some(k) = p.str()? else {
+                p.skip()?;
+                p.skip()?;
+                continue;
+            };
+            let k = k.into_owned();
+            let num = |p: &mut Pull| -> std::result::Result<Option<f64>, String> { Ok(p.value()?.and_then(|v| v.as_f64())) };
+            let flag = |p: &mut Pull| -> std::result::Result<Option<bool>, String> { Ok(p.value()?.and_then(|v| v.as_bool())) };
+            let text = |p: &mut Pull| -> std::result::Result<Option<String>, String> {
+                Ok(match p.str()? {
+                    Some(s) => Some(s.into_owned()),
+                    None => {
+                        p.skip()?;
+                        None
+                    }
+                })
+            };
+            match k.as_str() {
+                "size" => r.size = num(p)?.unwrap_or(0.0) as u64,
+                "mtime" => r.mtime = num(p)?,
+                "lines" => r.lines = num(p)?.unwrap_or(0.0) as u64,
+                "parsed" => r.parsed = flag(p)?.unwrap_or(false),
+                "indexed" => r.indexed = flag(p)?.unwrap_or(true),
+                "lossless" => r.lossless = flag(p)?.unwrap_or(true),
+                "hash" => r.hash = text(p)?,
+                "lang" => r.lang = text(p)?.unwrap_or_else(|| "other".into()),
+                "reason" => r.reason = text(p)?,
+                "analyzerVersion" => r.analyzer_version = text(p)?,
+                "imports" | "exports" => {
+                    let start = p.pos();
+                    let j = if p.arr_len()?.is_some() {
+                        let mut q = p.at(start);
+                        let mut t = String::new();
+                        q.json_text(&mut t)?;
+                        *p = q;
+                        crate::record::Json::from_text(t)
+                    } else {
+                        p.skip()?;
+                        crate::record::Json::default()
+                    };
+                    if k == "imports" {
+                        r.imports = j;
+                    } else {
+                        r.exports = j;
+                    }
+                }
+                "symbols" => {
+                    if let Some(Value::Array(a)) = p.value()? {
+                        symbols = a.into_iter().map(|s| crate::record::Sym::from_value(s, Some(rel))).collect();
+                    }
+                }
+                // Call sites stay in the store: read per file by the verbs that need them (`references_of`).
+                "path" | "rel" | "content" | "references" => p.skip()?,
+                _ => {
+                    let before = extra.len();
+                    if extra.len() > 1 {
+                        extra.push(',');
+                    }
+                    okcode_okdb::wire::push_json_str(&mut extra, &k);
+                    extra.push(':');
+                    if !p.json_text(&mut extra)? {
+                        extra.truncate(before);
+                    }
+                }
+            }
+        }
+        extra.push('}');
+        r.extra = crate::record::Json::from_text(extra);
+        r.symbols = symbols.into();
+        Ok(Some(r))
+    }
+
+    /// One stored symbol row, decoded in place: (its `file`, the symbol without it).
+    fn sym_from_pull(p: &mut Pull) -> std::result::Result<Option<(String, crate::record::Sym)>, String> {
+        let Some(n) = p.map_len()? else { return Ok(None) };
+        let mut s = crate::record::Sym::default();
+        let mut rest: Option<Map<String, Value>> = None;
+        let mut file: Option<Value> = None;
+        for _ in 0..n {
+            let Some(k) = p.str()? else {
+                p.skip()?;
+                p.skip()?;
+                continue;
+            };
+            let k = k.into_owned();
+            let v = match p.str()? {
+                Some(t) => Value::String(t.into_owned()),
+                None => match p.value()? {
+                    Some(v) => v,
+                    None => continue, // undefined: dropped, as decode() drops it
+                },
+            };
+            if k == "file" {
+                file = Some(v);
+                continue;
+            }
+            s.put(&mut rest, k, v);
+        }
+        s.finish(rest);
+        Ok(match file {
+            Some(Value::String(f)) => Some((f, s)),
+            _ => None,
         })
+    }
+
+    /// The workspace's file records and packages, decoded straight into the compact in-memory form
+    /// (each page converted as it arrives and dropped). Symbols are NOT loaded here: a record that has
+    /// stored symbols is marked `syms_pending`, and [`load_symbols`](Self::load_symbols) fills them in
+    /// when a verb first needs them, so commands that never look at symbols never decode them.
+    pub fn load(&self) -> Result<Loaded> {
+        let bad = |e: String| Error::msg(format!("okdb reply: {e}"));
+        let mut files: IndexMap<String, FileRecord> = IndexMap::new();
+        let in_place = self.scan_rows_raw(FILES, &mut |rel, p| {
+            if let Some(rec) = Self::file_from_pull(rel, p).map_err(bad)? {
+                files.insert(rel.to_string(), rec);
+            }
+            Ok(())
+        })?;
+        if !in_place {
+            self.scan_rows(FILES, |rel, v| {
+                let Value::Object(mut o) = v else { return };
+                o.shift_remove("references");
+                let rec = FileRecord::from_map(&rel, o, Vec::new());
+                files.insert(rel, rec);
+            })?;
+        }
+        for r in files.values_mut() {
+            r.syms_pending = true;
+        }
+        Ok(Loaded { files, packages: self.load_packages()?.into_iter().map(|(_, p)| p).collect() })
+    }
+
+    /// Every stored symbol of the files `wanted` accepts, grouped by file in line order.
+    pub fn load_symbols(&self, wanted: &dyn Fn(&str) -> bool) -> Result<HashMap<String, Vec<crate::record::Sym>>> {
+        let bad = |e: String| Error::msg(format!("okdb reply: {e}"));
+        let mut syms: HashMap<String, Vec<crate::record::Sym>> = HashMap::new();
+        let in_place = self.scan_rows_raw(SYMBOLS, &mut |_, p| {
+            let Some((file, sym)) = Self::sym_from_pull(p).map_err(bad)? else { return Ok(()) };
+            if wanted(&file) {
+                syms.entry(file).or_default().push(sym);
+            }
+            Ok(())
+        })?;
+        if !in_place {
+            self.scan_rows(SYMBOLS, |_, s| {
+                let Value::Object(o) = s else { return };
+                let Some(file) = o.get("file").and_then(Value::as_str).map(String::from) else { return };
+                if !wanted(&file) {
+                    return;
+                }
+                let sym = crate::record::Sym::from_map(o, Some(&file));
+                syms.entry(file).or_default().push(sym);
+            })?;
+        }
+        for list in syms.values_mut() {
+            list.sort_by(|x, y| match (x.line_start(), y.line_start()) {
+                (Some(p), Some(q)) => p.partial_cmp(&q).unwrap_or(std::cmp::Ordering::Equal),
+                _ => std::cmp::Ordering::Equal,
+            });
+        }
+        Ok(syms)
+    }
+
+    /// The stored call sites (`references`) of each of `rels`, read in one batch. A file without a
+    /// stored row is absent from the answer.
+    pub fn references_of(&self, rels: &[String]) -> Result<HashMap<String, Vec<Value>>> {
+        let mut out = HashMap::new();
+        for chunk in rels.chunks(256) {
+            let reqs: Vec<BatchCall> = chunk.iter().map(|r| self.env_req("get", vec![json!(FILES), json!(r)])).collect();
+            for (rel, got) in chunk.iter().zip(self.db.call_batch(false, reqs)?) {
+                if let Ok(Value::Object(mut o)) = got {
+                    if let Some(Value::Array(a)) = o.remove("references") {
+                        out.insert(rel.clone(), a);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    // ── the caller index (see workspace/calls.rs) ─────────────────────────
+
+    /// Every `callfiles` row: rel → (hash, symbol signature) the file's call rows were resolved from.
+    pub fn callfiles(&self) -> Result<HashMap<String, (String, String)>> {
+        let mut out = HashMap::new();
+        self.scan_rows(CALLFILES, |rel, v| {
+            let h = v.get("hash").and_then(Value::as_str).unwrap_or("").to_string();
+            let g = v.get("sig").and_then(Value::as_str).unwrap_or("").to_string();
+            out.insert(rel, (h, g));
+        })?;
+        Ok(out)
+    }
+
+    /// Replace the call rows of each file in `files` ((rel, rows, Some((hash, sig))) — rows keyed
+    /// `rel::<n>`) and drop those of `removed`, one commit per file.
+    pub fn calls_replace(&self, files: &[(String, Vec<Value>, (String, String))], removed: &[String]) -> Result<()> {
+        if files.is_empty() && removed.is_empty() {
+            return Ok(());
+        }
+        let rels: Vec<&String> = files.iter().map(|f| &f.0).chain(removed.iter()).collect();
+        let stale_reqs: Vec<BatchCall> =
+            rels.iter().map(|rel| self.env_req("query", vec![json!(CALLS), json!({ "file": rel }), json!({ "index": ["file"], "prefix": [rel] })])).collect();
+        let stale: Vec<Vec<Value>> = self
+            .db
+            .call_batch(false, stale_reqs)?
+            .into_iter()
+            .zip(rels.iter())
+            .map(|(r, rel)| {
+                r.map(|v| {
+                    v.as_array()
+                        .map(|hits| {
+                            hits.iter()
+                                .filter(|h| h.get("value").and_then(|x| x.get("file")).and_then(Value::as_str) == Some(rel.as_str()))
+                                .filter_map(|h| h.get("key").cloned())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+            })
+            .collect::<Result<_>>()?;
+        let rm = |ty: &str, key: Value| json!({ "action": "remove", "args": [ty, key] });
+        let put = |ty: &str, key: Value, v: Value| json!({ "action": "put", "args": [ty, key, v] });
+        let mut reqs: Vec<BatchCall> = Vec::new();
+        for (i, (rel, rows, (hash, sig))) in files.iter().enumerate() {
+            let mut acts: Vec<Value> = stale[i].iter().map(|k| rm(CALLS, k.clone())).collect();
+            for (n, r) in rows.iter().enumerate() {
+                acts.push(put(CALLS, json!(format!("{rel}::{n}")), r.clone()));
+            }
+            acts.push(put(CALLFILES, json!(rel), json!({ "hash": hash, "sig": sig })));
+            reqs.push(self.env_req("commit", vec![Value::Array(acts)]));
+        }
+        for (j, rel) in removed.iter().enumerate() {
+            let mut acts: Vec<Value> = stale[files.len() + j].iter().map(|k| rm(CALLS, k.clone())).collect();
+            acts.push(rm(CALLFILES, json!(rel)));
+            reqs.push(self.env_req("commit", vec![Value::Array(acts)]));
+        }
+        for r in self.db.call_batch(false, reqs)? {
+            r?;
+        }
+        Ok(())
+    }
+
+    /// The `calls` rows whose `field` (an indexed one: target, file, name) equals `value` exactly, at
+    /// most `limit` (None = all). (rows, whether the limit cut them).
+    pub fn calls_where(&self, field: &str, value: &str, limit: Option<usize>) -> Result<(Vec<Value>, bool)> {
+        let mut opts = json!({ "index": [field], "prefix": [value] });
+        if let Some(n) = limit {
+            opts["limit"] = json!(n + 1);
+        }
+        let hits = self.env_call("query", vec![json!(CALLS), json!({ field: value }), opts])?;
+        let mut rows: Vec<Value> = match hits {
+            Value::Array(a) => a.into_iter().filter_map(|h| h.get("value").cloned()).filter(|v| v.get(field).and_then(Value::as_str) == Some(value)).collect(),
+            _ => Vec::new(),
+        };
+        let cut = limit.is_some_and(|n| rows.len() > n);
+        if let Some(n) = limit {
+            rows.truncate(n);
+        }
+        Ok((rows, cut))
+    }
+
+    /// `calls_where` with a key PREFIX (e.g. every target inside one file: `rel#`). All rows.
+    pub fn calls_where_prefix(&self, field: &str, prefix: &str) -> Result<(Vec<Value>, bool)> {
+        let hits = self.env_call("query", vec![json!(CALLS), json!({}), json!({ "index": [field], "prefix": [prefix] })])?;
+        let rows: Vec<Value> = match hits {
+            Value::Array(a) => a.into_iter().filter_map(|h| h.get("value").cloned()).filter(|v| v.get(field).and_then(Value::as_str).is_some_and(|x| x.starts_with(prefix))).collect(),
+            _ => Vec::new(),
+        };
+        Ok((rows, false))
+    }
+
+    /// The stored symbols named `name` (the okdb `name` index), at most `limit`.
+    pub fn symbols_named(&self, name: &str, limit: usize) -> Result<(Vec<Value>, bool)> {
+        let hits = self.env_call("query", vec![json!(SYMBOLS), json!({ "name": name }), json!({ "index": ["name"], "prefix": [name], "limit": limit + 1 })])?;
+        let mut rows: Vec<Value> = match hits {
+            Value::Array(a) => a.into_iter().filter_map(|h| h.get("value").cloned()).filter(|v| v.get("name").and_then(Value::as_str) == Some(name)).collect(),
+            _ => Vec::new(),
+        };
+        let cut = rows.len() > limit;
+        rows.truncate(limit);
+        Ok((rows, cut))
     }
 
     /// Write-through for a batch of files, in ONE transaction. Fault-isolated: one transaction means
@@ -1067,19 +1475,28 @@ impl Store {
         row.insert("analyzerVersion".into(), or("analyzerVersion", Value::Null));
         // Whether the text round-trips byte-for-byte as UTF-8 (a strict write refuses a lossy decode).
         row.insert("lossless".into(), json!(file.get("lossless") != Some(&Value::Bool(false))));
-        // `call: true` reference sites: name + line only, kept small.
+        // Call sites (name, line, receiver) and local class bindings (`bind`: name, line, of) — what the
+        // caller index resolves from — kept small. A call row carries no `kind` (as before).
         let refs: Vec<Value> = match file.get("references") {
             Some(Value::Array(a)) => a
                 .iter()
-                .filter(|r| r.get("kind").and_then(Value::as_str) == Some("call"))
-                .map(|r| {
+                .filter_map(|r| {
+                    let kind = r.get("kind").and_then(Value::as_str);
+                    let keep: &[&str] = match kind {
+                        Some("call") => &["name", "line", "recv"],
+                        Some("bind") => &["name", "line", "of"],
+                        _ => return None,
+                    };
                     let mut m = Map::new();
-                    for k in ["name", "line"] {
-                        if let Some(v) = r.get(k) {
-                            m.insert(k.into(), v.clone());
+                    if kind == Some("bind") {
+                        m.insert("kind".into(), json!("bind"));
+                    }
+                    for k in keep {
+                        if let Some(v) = r.get(*k) {
+                            m.insert((*k).into(), v.clone());
                         }
                     }
-                    Value::Object(m)
+                    Some(Value::Object(m))
                 })
                 .collect(),
             _ => Vec::new(),

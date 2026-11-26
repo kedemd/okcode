@@ -417,14 +417,15 @@ impl Workspace {
         };
         // Text is only cached for files something has touched; an empty palette makes the rule
         // inert, so read what is missing.
-        self.ensure_texts(&styled)?;
-        let sources: Vec<Option<String>> = {
-            let ix = self.read_ix();
-            styled
-                .iter()
-                .map(|rel| ix.files.get(rel).and_then(|f| f.content.as_ref()).filter(|c| c.contains("--")).map(|c| c.to_string()))
-                .collect()
-        };
+        // Batch by batch (each_text), keeping only the sheets that define custom properties.
+        let mut found: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        self.each_text(&styled, false, &mut |f, c| {
+            if c.contains("--") {
+                found.insert(f.rel.clone(), c.to_string());
+            }
+            true
+        })?;
+        let sources: Vec<Option<String>> = styled.iter().map(|rel| found.remove(rel)).collect();
         let out = okcode_analysis::text::convention_color::palette_from(&sources);
         let stamp = {
             let ix = self.read_ix();
@@ -607,7 +608,7 @@ impl Workspace {
                 "reason": format!("{first} could not be decoded losslessly as UTF-8 \u{2014} refusing to compose an edit on top of an uncertain decode"),
             }));
         }
-        let snap = Snapshot { rel: first.clone(), hash, content, symbols };
+        let snap = Snapshot { rel: first.clone(), hash, content, symbols: symbols.iter().map(crate::record::Sym::to_json).collect() };
 
         // Every target resolved against the SAME snapshot; the whole batch refused on the first
         // target that names a different file, is ambiguous, or does not resolve at all.

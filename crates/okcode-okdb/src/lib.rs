@@ -148,7 +148,7 @@ impl Bridge {
 }
 
 /// `{"ok": v}` → Ok(v); `{"err": {code, message, details}}` → Err.
-fn envelope(status: i32, env: Value) -> Result<Value> {
+pub fn envelope(status: i32, env: Value) -> Result<Value> {
     match env {
         Value::Object(mut m) => {
             if let Some(v) = m.remove("ok") {
@@ -257,6 +257,23 @@ impl Handle {
         let st = unsafe { (self.b.t.read)(self.h, r.as_ptr(), r.len(), &mut out, &mut len) };
         let env = self.b.take(out, len).map_err(|e| BridgeError::new(st, "BAD_REPLY", e))?;
         envelope(st, env)
+    }
+
+    /// [`read`](Self::read), but the reply's raw MessagePack envelope (`{ok: …}` / `{err: …}`), for
+    /// callers that decode it themselves ([`wire::Pull`]). A failing status is an Err here.
+    pub fn read_bytes(&self, req: &Value) -> Result<Vec<u8>> {
+        let r = wire::encode(req);
+        let (mut out, mut len) = (std::ptr::null_mut::<u8>(), 0usize);
+        let st = unsafe { (self.b.t.read)(self.h, r.as_ptr(), r.len(), &mut out, &mut len) };
+        if st != ffi::OKDB_OK {
+            return Err(self.b.take_err(st, out, len));
+        }
+        if out.is_null() {
+            return Err(BridgeError::new(st, "BAD_REPLY", "okdb returned no reply"));
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(out, len) }.to_vec();
+        unsafe { (self.b.t.free)(out, len) };
+        Ok(bytes)
     }
 
     /// Inline handles: run due work for up to `budget_ms`; the ms until the next deadline (None: nothing scheduled).

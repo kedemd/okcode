@@ -6,6 +6,7 @@
 use super::lookup::{owner_of, FindOpts};
 use super::Workspace;
 use crate::error::{Error, Result};
+use crate::record::JsObj;
 use crate::store::{as_query, AskOptions};
 use okcode_analysis::access::Access as FsAccess;
 use okcode_analysis::edges::edges::{EdgeIndex, FileRow, Import, Name, Symbol};
@@ -17,6 +18,7 @@ use std::sync::{Arc, Mutex};
 
 /// Bridges the okcode Access facade to the edges crate's read-only Access trait. A failed read
 /// answers "nothing there", same as a missing file.
+#[derive(Clone)]
 pub struct EdgeAccess(pub Arc<dyn FsAccess>);
 
 impl EdgeFs for EdgeAccess {
@@ -28,7 +30,17 @@ impl EdgeFs for EdgeAccess {
 /// The edge index and the generation it was built for, behind its own mutex.
 #[derive(Default)]
 pub struct GraphState {
-    edges: Mutex<Option<(std::sync::Arc<EdgeIndex<EdgeAccess>>, u64)>>,
+    edges: Mutex<Option<EdgeCache>>,
+}
+
+/// The built edge index, the rows it was built from and each file's hash then: the next build
+/// re-resolves only the files whose hash moved (`EdgeIndex::update`).
+#[derive(Clone)]
+struct EdgeCache {
+    idx: std::sync::Arc<EdgeIndex<EdgeAccess>>,
+    gen: u64,
+    rows: std::sync::Arc<Vec<FileRow>>,
+    hashes: std::sync::Arc<HashMap<String, Option<String>>>,
 }
 
 
@@ -219,6 +231,7 @@ fn file_row(f: &crate::record::FileRecord) -> FileRow {
         lang: Some(f.lang.clone()),
         imports: f
             .imports
+            .list()
             .iter()
             .map(|i| Import {
                 from: str_of(i.get("from")),
@@ -232,9 +245,9 @@ fn file_row(f: &crate::record::FileRecord) -> FileRow {
             .symbols
             .iter()
             .map(|s| Symbol {
-                kind: str_of(s.get("kind")).unwrap_or_default(),
-                name: str_of(s.get("name")).unwrap_or_default(),
-                parent: truthy_str(s.get("parent")),
+                kind: s.kind().unwrap_or_default().to_string(),
+                name: s.name().unwrap_or_default().to_string(),
+                parent: s.parent().filter(|p| !p.is_empty()).map(String::from),
             })
             .collect(),
     }
@@ -248,6 +261,24 @@ fn truthy(v: &Value) -> bool {
         Value::String(s) => !s.is_empty(),
         _ => true,
     }
+}
+
+/// The 1-based line of the first case-insensitive occurrence of `needle` (already lowercase) in
+/// `hay`. ASCII text is searched in place; anything else is lowercased first (as JS would).
+fn first_line_ci(hay: &str, needle: &str) -> Option<usize> {
+    let at = if hay.is_ascii() && needle.is_ascii() {
+        let (h, n) = (hay.as_bytes(), needle.as_bytes());
+        if n.is_empty() || n.len() > h.len() {
+            return None;
+        }
+        let first = n[0];
+        (0..=h.len() - n.len()).find(|&i| h[i].to_ascii_lowercase() == first && h[i..i + n.len()].eq_ignore_ascii_case(n))?
+    } else {
+        let lower = hay.to_lowercase();
+        let at = lower.find(needle)?;
+        return Some(lower[..at].matches('\n').count() + 1);
+    };
+    Some(hay[..at].matches('\n').count() + 1)
 }
 
 /// `extract(path, text).exports || []` — what packages.js needs from the analyser.
@@ -325,33 +356,68 @@ impl Workspace {
     /// row snapshot with NO lock held (ensure() reads config files through the JS-backed access
     /// bridge); the edges mutex is only taken briefly to read or install the finished index.
     /// Two racing callers may both build; the newest generation wins.
-    fn with_edges<R>(&self, f: impl FnOnce(&EdgeIndex<EdgeAccess>) -> R) -> R {
+    pub(crate) fn with_edges<R>(&self, f: impl FnOnce(&EdgeIndex<EdgeAccess>) -> R) -> R {
         let gen = self.read_ix().generation;
-        let cached = {
-            let slot = self.graph.edges.lock().unwrap_or_else(|e| e.into_inner());
-            match &*slot {
-                Some((idx, g)) if *g == gen => Some(idx.clone()),
-                _ => None,
+        let prior = self.graph.edges.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(c) = prior.as_ref().filter(|c| c.gen == gen) {
+            return f(&c.idx);
+        }
+        // Which files moved since the cached build (by hash); only their rows are rebuilt, and the
+        // index re-resolves only them when that is provably equivalent to a full build.
+        let (rows, hashes, changed, gen) = {
+            let ix = self.read_ix();
+            let hashes: HashMap<String, Option<String>> = ix.files.values().map(|f| (f.rel.clone(), f.hash.clone())).collect();
+            let reuse = prior.as_ref().filter(|c| c.rows.len() == ix.files.len() && ix.files.keys().zip(c.rows.iter()).all(|(k, r)| *k == r.rel));
+            match reuse {
+                Some(c) => {
+                    let mut rows: Vec<FileRow> = Vec::with_capacity(ix.files.len());
+                    let mut changed: Vec<String> = Vec::new();
+                    for (f, old) in ix.files.values().zip(c.rows.iter()) {
+                        if c.hashes.get(&f.rel) == Some(&f.hash) && f.hash.is_some() {
+                            rows.push(old.clone());
+                        } else {
+                            changed.push(f.rel.clone());
+                            rows.push(file_row(f));
+                        }
+                    }
+                    (rows, hashes, Some(changed), ix.generation)
+                }
+                None => (ix.files.values().map(file_row).collect::<Vec<_>>(), hashes, None, ix.generation),
             }
         };
-        let idx = match cached {
-            Some(i) => i,
-            None => {
-                let (rows, gen) = {
-                    let ix = self.read_ix();
-                    (ix.files.values().map(file_row).collect::<Vec<_>>(), ix.generation)
-                };
+        let idx = match (prior.as_ref(), changed) {
+            (Some(c), Some(changed)) => {
+                let mut next = (*c.idx).clone();
+                next.update(&rows, &changed, gen as i64);
+                next
+            }
+            _ => {
                 let mut fresh = EdgeIndex::new(EdgeAccess(self.access.clone()));
                 fresh.ensure(&rows, gen as i64);
-                let fresh = std::sync::Arc::new(fresh);
-                let mut slot = self.graph.edges.lock().unwrap_or_else(|e| e.into_inner());
-                if !matches!(&*slot, Some((_, g)) if *g > gen) {
-                    *slot = Some((fresh.clone(), gen));
-                }
                 fresh
             }
         };
-        f(&idx)
+        let cache = EdgeCache { idx: std::sync::Arc::new(idx), gen, rows: std::sync::Arc::new(rows), hashes: std::sync::Arc::new(hashes) };
+        {
+            let mut slot = self.graph.edges.lock().unwrap_or_else(|e| e.into_inner());
+            if !matches!(&*slot, Some(c) if c.gen > gen) {
+                *slot = Some(cache.clone());
+            }
+        }
+        f(&cache.idx)
+    }
+
+    /// `rels` narrowed to those the facade says may contain `text` (a superset), or all of them when it
+    /// cannot answer. Keeps the order of `rels`.
+    /// (the rels, whether the facade narrowed them).
+    fn prefilter(&self, rels: Vec<String>, text: &str, ignore_case: bool) -> (Vec<String>, bool) {
+        if rels.is_empty() || text.is_empty() {
+            return (rels, false);
+        }
+        match self.access.files_containing(&rels, text, ignore_case) {
+            Ok(Some(hit)) => (rels.into_iter().filter(|r| hit.contains(r)).collect(), true),
+            _ => (rels, false),
+        }
     }
 
     /// mentionsOf(text) → `[{ rel, line }]`, one hit per file (the first occurrence).
@@ -367,18 +433,17 @@ impl Workspace {
         // Withheld files stay withheld: an address is a lead even without the bytes.
         let candidates: Vec<String> =
             self.read_ix().files.values().filter(|f| f.indexed && !okcode_analysis::is_secret(&f.rel)).map(|f| f.rel.clone()).collect();
-        self.ensure_texts(&candidates)?;
-        let ix = self.read_ix();
+        // A facade that can search on its own side narrows the candidates first (a superset).
+        let (candidates, narrowed) = self.prefilter(candidates, &needle, true);
         let mut out = Vec::new();
-        for f in ix.files.values() {
-            let Some(content) = &f.content else { continue };
-            if !f.indexed || okcode_analysis::is_secret(&f.rel) {
-                continue;
+        // The prefilter read the files as they are NOW: verify the narrowed set so the scan sees that
+        // same text, not a stale cached copy.
+        self.each_text(&candidates, narrowed, &mut |f, content| {
+            if let Some(line) = first_line_ci(content, &needle) {
+                out.push((f.rel.clone(), line));
             }
-            let lower = content.to_lowercase();
-            let Some(at) = lower.find(&needle) else { continue };
-            out.push((f.rel.clone(), lower[..at].matches('\n').count() + 1));
-        }
+            true
+        })?;
         Ok(out)
     }
 
@@ -527,29 +592,30 @@ impl Workspace {
             let line = content[..at].matches('\n').count() + 1;
             let owner = owner_of(&f, line as i64).cloned();
             let win = self.window_at(&f, line as i64, owner.as_ref(), Some(self.opts.window_lines));
-            let owner_path = owner.as_ref().map(|ow| truthy_str(ow.get("path")).or_else(|| str_of(ow.get("name"))).unwrap_or_default());
+            let owner_path = owner.as_ref().map(|ow| ow.path().filter(|p| !p.is_empty()).or(ow.name()).unwrap_or_default().to_string());
             let key = format!("{}:{}", f.rel, owner_path.clone().unwrap_or_else(|| f.rel.clone()));
             if !seen.insert(key) {
                 continue;
             }
             let num = |v: &Value, k: &str| v.get(k).and_then(Value::as_i64).unwrap_or(0);
+            let snum = |v: &crate::record::Sym, k: &str| v.field(k).and_then(|x| x.as_i64()).unwrap_or(0);
             let (lines, span) = match (&owner, &win) {
-                (Some(ow), _) => (format!("{}-{}", num(ow, "lineStart"), num(ow, "lineEnd")), num(ow, "lineEnd") - num(ow, "lineStart") + 1),
+                (Some(ow), _) => (format!("{}-{}", snum(ow, "lineStart"), snum(ow, "lineEnd")), snum(ow, "lineEnd") - snum(ow, "lineStart") + 1),
                 (None, Some(w)) => (format!("{}-{}", num(w, "lineStart"), num(w, "lineEnd")), num(w, "lineEnd") - num(w, "lineStart") + 1),
                 (None, None) => (format!("{line}-{line}"), 1),
             };
             let src_line = content.split('\n').nth(line - 1).unwrap_or("").trim_matches(js_ws);
             out.push(json!({
-                "name": owner.as_ref().map(|ow| ow.get("name").cloned().unwrap_or(Value::Null)).unwrap_or_else(|| json!(f.rel)),
-                "kind": owner.as_ref().map(|ow| ow.get("kind").cloned().unwrap_or(Value::Null)).unwrap_or_else(|| json!(f.lang)),
+                "name": owner.as_ref().map(|ow| ow.field("name").map(|v| v.into_owned()).unwrap_or(Value::Null)).unwrap_or_else(|| json!(f.rel)),
+                "kind": owner.as_ref().map(|ow| ow.field("kind").map(|v| v.into_owned()).unwrap_or(Value::Null)).unwrap_or_else(|| json!(f.lang)),
                 "file": f.rel,
                 "path": owner_path.clone().unwrap_or_else(|| f.rel.clone()),
-                "parent": owner.as_ref().and_then(|ow| truthy_str(ow.get("parent"))),
+                "parent": owner.as_ref().and_then(|ow| ow.parent().filter(|p| !p.is_empty()).map(String::from)),
                 "lines": lines,
                 "span": span,
-                "signature": owner.as_ref().and_then(|ow| truthy_str(ow.get("signature"))),
-                "doc": owner.as_ref().and_then(|ow| truthy_str(ow.get("doc"))).map(|d| slice_utf16(&d, 160)).filter(|d| !d.is_empty()),
-                "exported": owner.as_ref().and_then(|ow| ow.get("exported")).map(truthy).unwrap_or(false),
+                "signature": owner.as_ref().and_then(|ow| ow.field_str("signature").filter(|p| !p.is_empty()).map(String::from)),
+                "doc": owner.as_ref().and_then(|ow| ow.field_str("doc").filter(|p| !p.is_empty())).map(|d| slice_utf16(d, 160)).filter(|d| !d.is_empty()),
+                "exported": owner.as_ref().map(|ow| ow.field_truthy("exported")).unwrap_or(false),
                 "at": f.hash,
                 "score": 20 + (20.0 * score + 0.5).floor() as i64,
                 "via": "vector",
@@ -622,7 +688,6 @@ impl Workspace {
         // isSecret as well as the flag: a store written under older rules can still hold `indexed: true`.
         let want: Vec<String> =
             self.read_ix().files.values().filter(|f| f.indexed && !okcode_analysis::is_secret(&f.rel)).map(|f| f.rel.clone()).collect();
-        self.ensure_texts(&want)?;
         let q = match query {
             Value::String(s) => s.clone(),
             other => js_string(other),
@@ -639,13 +704,13 @@ impl Workspace {
         }
         let mut raw: Vec<Hit> = Vec::new();
         let mut scan_capped = false;
-        {
-            let ix = self.read_ix();
-            'outer: for f in ix.files.values() {
-                if !f.indexed || okcode_analysis::is_secret(&f.rel) {
-                    continue;
-                }
-                let Some(content) = &f.content else { continue };
+        // Only files that can contain `q` are read (a facade-side superset), then batch by batch.
+        let (want, narrowed) = self.prefilter(want, &q, false);
+        self.each_text(&want, narrowed, &mut |f, content| {
+            if !content.contains(q.as_str()) {
+                return true;
+            }
+            {
                 for (i, line) in content.split('\n').enumerate() {
                     if !line.contains(q.as_str()) {
                         continue;
@@ -655,7 +720,7 @@ impl Workspace {
                     // The declaration itself is not a use of itself.
                     if !o.include_self {
                         if let Some(ow) = owner {
-                            if ow.get("name").and_then(Value::as_str) == Some(q.as_str()) && ow.get("lineStart").and_then(Value::as_i64) == Some(ln as i64) {
+                            if ow.name() == Some(q.as_str()) && ow.field("lineStart").and_then(|v| v.as_i64()) == Some(ln as i64) {
                                 continue;
                             }
                         }
@@ -664,27 +729,42 @@ impl Workspace {
                         rel: f.rel.clone(),
                         ln,
                         symbol: owner
-                            .map(|ow| truthy_str(ow.get("path")).or_else(|| str_of(ow.get("name"))).unwrap_or_default())
+                            .map(|ow| ow.path().filter(|p| !p.is_empty()).or(ow.name()).unwrap_or_default().to_string())
                             .unwrap_or_else(|| "(top level)".to_string()),
-                        kind: owner.map(|ow| ow.get("kind").cloned()).unwrap_or(Some(Value::Null)),
+                        kind: owner.map(|ow| ow.field("kind").map(|v| v.into_owned())).unwrap_or(Some(Value::Null)),
                         text: slice_utf16(line.trim_matches(js_ws), 160),
                     });
                     if raw.len() >= RAW_CAP {
                         scan_capped = true;
-                        break 'outer;
+                        return false;
                     }
                 }
             }
-        }
+            true
+        })?;
         let qual_re = {
             let src = format!(r"(^|[^A-Za-z0-9_.])([A-Za-z_$][A-Za-z0-9_$]*)\.{}(?-u:\b)", regex::escape(&q));
             regex::Regex::new(&src).ok()
         };
-        let mut out: Vec<Value> = Vec::with_capacity(raw.len());
+        // (label, call site?, the file's hash, index into raw): every hit is ranked; only the page is
+        // turned into JSON.
+        let mut out: Vec<(&'static str, bool, Option<String>, usize)> = Vec::with_capacity(raw.len());
         // labels per file are the expensive part: memoise the file-level facts.
+        // Call sites of the files with hits, for the `call` flag: from the store (records keep none).
+        let stored_refs: HashMap<String, Vec<Value>> = match &self.store {
+            Some(st) => {
+                let mut rels: Vec<String> = raw.iter().map(|h| h.rel.clone()).collect();
+                rels.dedup();
+                let ix = self.read_ix();
+                let rels: Vec<String> = rels.into_iter().filter(|r| ix.files.get(r).is_some_and(|f| f.extra_get("references").is_none())).collect();
+                drop(ix);
+                st.references_of(&rels)?
+            }
+            None => HashMap::new(),
+        };
         self.with_edges(|edges| {
             let ix = self.read_ix();
-            let file_defines = |rel: &str, name: &str| ix.files.get(rel).map(|t| t.symbols.iter().any(|s| s.get("name").and_then(Value::as_str) == Some(name))).unwrap_or(false);
+            let file_defines = |rel: &str, name: &str| ix.files.get(rel).map(|t| t.symbols.iter().any(|s| s.name() == Some(name))).unwrap_or(false);
             // `imported`: some resolved edge out of this file binds `q` to a name the TARGET defines;
             // one further re-export hop is followed on the target.
             let imported_from = |rel: &str| -> bool {
@@ -753,24 +833,65 @@ impl Workspace {
                 false
             };
             // References are either freshly parsed (every kind) or loaded back already trimmed to calls.
-            let call_at = |extra: &Map<String, Value>, ln: usize| {
-                extra.get("references").and_then(Value::as_array).map(|rs| {
-                    rs.iter().any(|r| {
-                        r.get("line").and_then(Value::as_i64) == Some(ln as i64)
-                            && r.get("name").and_then(Value::as_str) == Some(q.as_str())
+            // The file-level facts, computed once per file (hits arrive grouped by file): does it define
+            // `q`, does it import it, and the lines of its call sites of `q`.
+            struct FileFacts {
+                rel: String,
+                local: bool,
+                imported: bool,
+                call_lines: HashSet<i64>,
+            }
+            let call_lines_of = |f: &crate::record::FileRecord| -> HashSet<i64> {
+                let rs = match f.extra_get("references") {
+                    Some(Value::Array(a)) => a,
+                    _ => stored_refs.get(&f.rel).cloned().unwrap_or_default(),
+                };
+                rs.iter()
+                    .filter(|r| {
+                        r.get("name").and_then(Value::as_str) == Some(q.as_str())
                             && (!r.get("kind").map(truthy).unwrap_or(false) || r.get("kind").and_then(Value::as_str) == Some("call"))
                     })
-                }).unwrap_or(false)
+                    .filter_map(|r| r.get("line").and_then(Value::as_i64))
+                    .collect()
             };
-            for h in &raw {
+            let mut facts: Option<FileFacts> = None;
+            for (hi, h) in raw.iter().enumerate() {
                 let Some(f) = ix.files.get(&h.rel) else { continue };
-                let label = if f.symbols.iter().any(|s| s.get("name").and_then(Value::as_str) == Some(q.as_str())) {
+                if facts.as_ref().map_or(true, |x| x.rel != f.rel) {
+                    let local = f.symbols.iter().any(|s| s.name() == Some(q.as_str()));
+                    facts = Some(FileFacts { rel: f.rel.clone(), local, imported: !local && imported_from(&f.rel), call_lines: call_lines_of(f) });
+                }
+                let Some(ff) = facts.as_ref() else { continue };
+                let label = if ff.local {
                     "local"
-                } else if imported_from(&f.rel) || qualified_call(&f.rel, &f.lang, &h.text) {
+                } else if ff.imported || qualified_call(&f.rel, &f.lang, &h.text) {
                     "imported"
                 } else {
                     "textual"
                 };
+                // the hash only changes per file: shared with the previous hit when it is the same file
+                let at = match out.last() {
+                    Some((_, _, at, prev)) if raw[*prev].rel == h.rel => at.clone(),
+                    _ => f.hash.clone(),
+                };
+                out.push((label, ff.call_lines.contains(&(h.ln as i64)), at, hi));
+            }
+        });
+        // Definitions' own files and importers first: a STABLE sort, ties keep file/line order.
+        let rank = |v: &(&'static str, bool, Option<String>, usize)| match v.0 {
+            "local" => 0,
+            "imported" => 1,
+            _ => 2,
+        };
+        out.sort_by_key(rank);
+        let off = o.offset;
+        let n = pos(o.limit, 40);
+        let page: Vec<Value> = out
+            .iter()
+            .skip(off)
+            .take(n)
+            .map(|(label, call, at, hi)| {
+                let h = &raw[*hi];
                 let mut m = Map::new();
                 m.insert("file".into(), json!(h.rel));
                 m.insert("line".into(), json!(h.ln));
@@ -781,21 +902,11 @@ impl Workspace {
                 m.insert("text".into(), json!(h.text));
                 m.insert("confidence".into(), json!(label));
                 m.insert("label".into(), json!(label));
-                m.insert("call".into(), json!(call_at(&f.extra, h.ln)));
-                m.insert("at".into(), json!(f.hash));
-                out.push(Value::Object(m));
-            }
-        });
-        // Definitions' own files and importers first: a STABLE sort, ties keep file/line order.
-        let rank = |v: &Value| match v.get("label").and_then(Value::as_str) {
-            Some("local") => 0,
-            Some("imported") => 1,
-            _ => 2,
-        };
-        out.sort_by_key(rank);
-        let off = o.offset;
-        let n = pos(o.limit, 40);
-        let page: Vec<Value> = out.iter().skip(off).take(n).cloned().collect();
+                m.insert("call".into(), json!(call));
+                m.insert("at".into(), json!(at));
+                Value::Object(m)
+            })
+            .collect();
         if !retried && !page.is_empty() {
             let rels: Vec<String> = page.iter().filter_map(|h| str_of(h.get("file"))).collect();
             if self.changed(&rels)? {

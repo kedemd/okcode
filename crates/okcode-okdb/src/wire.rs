@@ -407,3 +407,299 @@ mod tests {
         assert_eq!(decode(&encode(&json!({ "$set": [1, 2] }))).unwrap(), json!([1, 2]));
     }
 }
+
+// ── pull reader (decode straight into the caller's own types) ──────────────
+
+/// A cursor over one MessagePack buffer that the caller drives: read a map or array header, a
+/// string (borrowed when it is valid UTF-8), a scalar, a whole subtree as a `Value`, or a subtree
+/// transcoded straight to JSON text. Same conventions as [`decode`]; nothing is built that the
+/// caller does not ask for.
+pub struct Pull<'a> {
+    rd: Rd<'a>,
+}
+
+impl<'a> Pull<'a> {
+    pub fn new(b: &'a [u8]) -> Pull<'a> {
+        Pull { rd: Rd { b, i: 0 } }
+    }
+    /// A cursor at byte `at` of the same buffer.
+    pub fn at(&self, at: usize) -> Pull<'a> {
+        Pull { rd: Rd { b: self.rd.b, i: at } }
+    }
+    pub fn pos(&self) -> usize {
+        self.rd.i
+    }
+    pub fn done(&self) -> bool {
+        self.rd.i >= self.rd.b.len()
+    }
+    fn peek(&self) -> Result<u8, String> {
+        self.rd.b.get(self.rd.i).copied().ok_or_else(|| "msgpack: truncated".to_string())
+    }
+    /// The next value is msgpackr's `undefined` (fixext1 type 0).
+    pub fn is_undefined(&self) -> bool {
+        self.rd.b.get(self.rd.i) == Some(&0xd4) && self.rd.b.get(self.rd.i + 2) == Some(&0)
+    }
+    /// A map header: its entry count (consumed), or None (nothing consumed) if the next value is not a map.
+    pub fn map_len(&mut self) -> Result<Option<usize>, String> {
+        let t = self.peek()?;
+        let n = match t {
+            0x80..=0x8f => {
+                self.rd.i += 1;
+                (t & 0x0f) as usize
+            }
+            0xde => {
+                self.rd.i += 1;
+                u16::from_be_bytes(self.rd.be()?) as usize
+            }
+            0xdf => {
+                self.rd.i += 1;
+                u32::from_be_bytes(self.rd.be()?) as usize
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(n))
+    }
+    /// An array header: its length (consumed), or None (nothing consumed).
+    pub fn arr_len(&mut self) -> Result<Option<usize>, String> {
+        let t = self.peek()?;
+        let n = match t {
+            0x90..=0x9f => {
+                self.rd.i += 1;
+                (t & 0x0f) as usize
+            }
+            0xdc => {
+                self.rd.i += 1;
+                u16::from_be_bytes(self.rd.be()?) as usize
+            }
+            0xdd => {
+                self.rd.i += 1;
+                u32::from_be_bytes(self.rd.be()?) as usize
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(n))
+    }
+    /// A string (consumed), or None (nothing consumed) if the next value is not a string.
+    pub fn str(&mut self) -> Result<Option<std::borrow::Cow<'a, str>>, String> {
+        let t = self.peek()?;
+        let n = match t {
+            0xa0..=0xbf => {
+                self.rd.i += 1;
+                (t & 0x1f) as usize
+            }
+            0xd9 => {
+                self.rd.i += 1;
+                self.rd.u8()? as usize
+            }
+            0xda => {
+                self.rd.i += 1;
+                u16::from_be_bytes(self.rd.be()?) as usize
+            }
+            0xdb => {
+                self.rd.i += 1;
+                u32::from_be_bytes(self.rd.be()?) as usize
+            }
+            _ => return Ok(None),
+        };
+        let b: &'a [u8] = self.rd.b;
+        let start = self.rd.i;
+        if start + n > b.len() {
+            return Err("msgpack: truncated".into());
+        }
+        self.rd.i += n;
+        Ok(Some(String::from_utf8_lossy(&b[start..start + n])))
+    }
+    /// The next value, decoded (None = undefined).
+    pub fn value(&mut self) -> Result<Option<Value>, String> {
+        self.rd.val()
+    }
+    /// Step over the next value without building it.
+    pub fn skip(&mut self) -> Result<(), String> {
+        if let Some(n) = self.map_len()? {
+            for _ in 0..n * 2 {
+                self.skip()?;
+            }
+            return Ok(());
+        }
+        if let Some(n) = self.arr_len()? {
+            for _ in 0..n {
+                self.skip()?;
+            }
+            return Ok(());
+        }
+        if self.str()?.is_some() {
+            return Ok(());
+        }
+        let t = self.rd.u8()?;
+        let n = match t {
+            0x00..=0x7f | 0xe0..=0xff | 0xc0 | 0xc2 | 0xc3 => 0,
+            0xc4 => self.rd.u8()? as usize,
+            0xc5 => u16::from_be_bytes(self.rd.be()?) as usize,
+            0xc6 => u32::from_be_bytes(self.rd.be()?) as usize,
+            0xc7 => self.rd.u8()? as usize + 1,
+            0xc8 => u16::from_be_bytes(self.rd.be()?) as usize + 1,
+            0xc9 => u32::from_be_bytes(self.rd.be()?) as usize + 1,
+            0xca => 4,
+            0xcb => 8,
+            0xcc | 0xd0 => 1,
+            0xcd | 0xd1 => 2,
+            0xce | 0xd2 => 4,
+            0xcf | 0xd3 => 8,
+            0xd4 => 2,
+            0xd5 => 3,
+            0xd6 => 5,
+            0xd7 => 9,
+            0xd8 => 17,
+            _ => return Err(format!("msgpack: unexpected byte {t:#x}")),
+        };
+        self.rd.take(n)?;
+        Ok(())
+    }
+    /// The next value written to `out` as JSON text, exactly as `serde_json::to_string(&decode(..))`
+    /// would write it, without building the value. false = it was `undefined` (nothing written).
+    pub fn json_text(&mut self, out: &mut String) -> Result<bool, String> {
+        let start = self.rd.i;
+        if self.is_undefined() {
+            self.skip()?;
+            return Ok(false);
+        }
+        if let Some(n) = self.map_len()? {
+            let mark = out.len();
+            out.push('{');
+            let mut first = true;
+            for _ in 0..n {
+                let Some(k) = self.str()? else {
+                    // a JS Map with non-string keys: the generic path renders it
+                    out.truncate(mark);
+                    return self.json_text_slow(start, out);
+                };
+                let before = out.len();
+                if !first {
+                    out.push(',');
+                }
+                push_json_str(out, &k);
+                out.push(':');
+                if self.json_text(out)? {
+                    first = false;
+                } else {
+                    out.truncate(before); // an undefined member is dropped
+                }
+            }
+            out.push('}');
+            return Ok(true);
+        }
+        if let Some(n) = self.arr_len()? {
+            out.push('[');
+            for i in 0..n {
+                if i > 0 {
+                    out.push(',');
+                }
+                if !self.json_text(out)? {
+                    out.push_str("null");
+                }
+            }
+            out.push(']');
+            return Ok(true);
+        }
+        if let Some(s) = self.str()? {
+            push_json_str(out, &s);
+            return Ok(true);
+        }
+        let t = self.peek()?;
+        match t {
+            0x00..=0x7f => {
+                self.rd.i += 1;
+                out.push_str(itoa(t as i64).as_str());
+            }
+            0xe0..=0xff => {
+                self.rd.i += 1;
+                out.push_str(itoa(t as i8 as i64).as_str());
+            }
+            0xc0 => {
+                self.rd.i += 1;
+                out.push_str("null");
+            }
+            0xc2 => {
+                self.rd.i += 1;
+                out.push_str("false");
+            }
+            0xc3 => {
+                self.rd.i += 1;
+                out.push_str("true");
+            }
+            _ => return self.json_text_slow(start, out),
+        }
+        Ok(true)
+    }
+    fn json_text_slow(&mut self, start: usize, out: &mut String) -> Result<bool, String> {
+        self.rd.i = start;
+        match self.rd.val()? {
+            Some(v) => {
+                out.push_str(&serde_json::to_string(&v).map_err(|e| e.to_string())?);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+}
+
+fn itoa(i: i64) -> String {
+    i.to_string()
+}
+
+/// A JSON string literal, as serde_json writes it.
+pub fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    let mut last = 0;
+    for (i, b) in s.bytes().enumerate() {
+        let esc: Option<&str> = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0x08 => Some("\\b"),
+            0x0c => Some("\\f"),
+            0x00..=0x1f => None,
+            _ => continue,
+        };
+        out.push_str(&s[last..i]);
+        match esc {
+            Some(e) => out.push_str(e),
+            None => out.push_str(&format!("\\u{:04x}", b)),
+        }
+        last = i + 1;
+    }
+    out.push_str(&s[last..]);
+    out.push('"');
+}
+
+#[cfg(test)]
+mod pull_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn json_text_matches_serde() {
+        for v in [
+            json!({"a": 1, "b": [1, -3, 200, 70000, -70000, 1.5, null, true, "x\"\n\u{1}é"], "c": {"d": {}}, "e": []}),
+            json!([{"from": "./b", "line": 3, "names": [{"local": "x", "imported": null}]}]),
+            json!(-9007199254740991i64),
+            json!(1e300),
+        ] {
+            let b = encode(&v);
+            let mut s = String::new();
+            assert!(Pull::new(&b).json_text(&mut s).unwrap());
+            assert_eq!(s, serde_json::to_string(&decode(&b).unwrap()).unwrap());
+            let mut p = Pull::new(&b);
+            p.skip().unwrap();
+            assert!(p.done());
+        }
+        // undefined member dropped, undefined element null
+        let b = [0x83, 0xa1, b'a', 0x01, 0xa1, b'u', 0xd4, 0x00, 0x00, 0xa1, b'l', 0x92, 0xd4, 0x00, 0x00, 0x02];
+        let mut s = String::new();
+        Pull::new(&b).json_text(&mut s).unwrap();
+        assert_eq!(s, r#"{"a":1,"l":[null,2]}"#);
+        assert_eq!(s, serde_json::to_string(&decode(&b).unwrap()).unwrap());
+    }
+}

@@ -38,3 +38,10 @@
   (var_declaration
     (var_spec
       name: (identifier) @name) @definition.constant))
+
+; Call receivers, for the caller index: `pkg.Fn()` / `x.Method()` — the same call node as upstream's
+; pattern (merged by treesitter.rs), with the operand when it is a plain name.
+(call_expression
+  function: (selector_expression
+    operand: (identifier) @recv
+    field: (field_identifier) @name)) @reference.call

@@ -9,7 +9,7 @@
 use super::library::ReadLibraryOpts;
 use super::{Workspace, MENTIONS_REASON_CAP, MIN_PIECE_LINES};
 use crate::error::{Error, Result};
-use crate::record::FileRecord;
+use crate::record::{FileRecord, JsObj, Sym};
 use crate::store::quote_lines;
 use indexmap::IndexMap;
 use regex::Regex;
@@ -223,20 +223,20 @@ fn js_string(v: &Value) -> String {
     }
 }
 
-fn vstr<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
-    v.get(k).and_then(Value::as_str)
+fn vstr<'a, O: JsObj + ?Sized>(v: &'a O, k: &str) -> Option<&'a str> {
+    v.field_str(k)
 }
 /// JS truthiness of a string-valued field.
-fn vstr_t<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+fn vstr_t<'a, O: JsObj + ?Sized>(v: &'a O, k: &str) -> Option<&'a str> {
     vstr(v, k).filter(|s| !s.is_empty())
 }
-fn vnum(v: &Value, k: &str) -> Option<i64> {
-    v.get(k).and_then(Value::as_f64).map(|f| f as i64)
+fn vnum<O: JsObj + ?Sized>(v: &O, k: &str) -> Option<i64> {
+    v.field_f64(k).map(|f| f as i64)
 }
-fn vfloat(v: &Value, k: &str) -> f64 {
-    v.get(k).and_then(Value::as_f64).unwrap_or(0.0)
+fn vfloat<O: JsObj + ?Sized>(v: &O, k: &str) -> f64 {
+    v.field_f64(k).unwrap_or(0.0)
 }
-fn sym_path(s: &Value) -> String {
+fn sym_path<O: JsObj + ?Sized>(s: &O) -> String {
     vstr_t(s, "path").or_else(|| vstr_t(s, "name")).unwrap_or("").to_string()
 }
 fn truthy(v: Option<&Value>) -> bool {
@@ -467,15 +467,15 @@ pub fn parse_range(query: &str) -> Option<Range> {
 }
 
 /// pathEndsWith(sym, hint)
-pub fn path_ends_with(sym: &Value, hint: &str) -> bool {
+pub fn path_ends_with<O: JsObj + ?Sized>(sym: &O, hint: &str) -> bool {
     let p = sym_path(sym);
     hint.contains('.') && jlen(&p) > jlen(hint) && p.ends_with(&format!(".{hint}"))
 }
 
 /// ownerOf(file, line): the innermost symbol containing the line.
-pub fn owner_of<'a>(file: &'a FileRecord, line: i64) -> Option<&'a Value> {
-    let mut best: Option<&Value> = None;
-    for s in &file.symbols {
+pub fn owner_of<'a>(file: &'a FileRecord, line: i64) -> Option<&'a Sym> {
+    let mut best: Option<&Sym> = None;
+    for s in file.symbols.iter() {
         let (Some(a), Some(b)) = (vnum(s, "lineStart"), vnum(s, "lineEnd")) else { continue };
         if line < a || line > b {
             continue;
@@ -492,8 +492,8 @@ pub fn owner_of<'a>(file: &'a FileRecord, line: i64) -> Option<&'a Value> {
 }
 
 /// symbolText(src, symbol): the exact bytes by the recorded offsets, else the line range.
-pub fn symbol_text(src: &str, symbol: &Value) -> String {
-    let int = |k: &str| symbol.get(k).and_then(Value::as_f64).filter(|f| f.fract() == 0.0);
+pub fn symbol_text<O: JsObj + ?Sized>(src: &str, symbol: &O) -> String {
+    let int = |k: &str| symbol.field_f64(k).filter(|f| f.fract() == 0.0);
     if let (Some(a), Some(b)) = (int("start"), int("end")) {
         let a = a.max(0.0) as usize;
         let b = b.max(0.0) as usize;
@@ -517,21 +517,43 @@ fn rel_base(rel: &str) -> &str {
     rel.rsplit('/').next().unwrap_or("")
 }
 
+/// `hay.toLowerCase().includes(q)` for an already lowercased `q`, without allocating for ASCII.
+fn contains_ci(hay: &str, q: &str) -> bool {
+    if hay.is_ascii() && q.is_ascii() {
+        let (h, n) = (hay.as_bytes(), q.as_bytes());
+        return n.is_empty() || (n.len() <= h.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n)));
+    }
+    hay.to_lowercase().contains(q)
+}
+
 fn name_score(q: &str, name: Option<&str>, sym_path: Option<&str>) -> i64 {
     let mut best = 0;
     for c in [name, sym_path].into_iter().flatten() {
         if c.is_empty() {
             continue;
         }
-        let n = c.to_lowercase();
-        let score = if n == q {
-            100
-        } else if n.starts_with(q) {
-            70
-        } else if n.contains(q) {
-            50
+        let score = if c.is_ascii() && q.is_ascii() {
+            let (h, n) = (c.as_bytes(), q.as_bytes());
+            if h.eq_ignore_ascii_case(n) {
+                100
+            } else if h.len() >= n.len() && h[..n.len()].eq_ignore_ascii_case(n) {
+                70
+            } else if contains_ci(c, q) {
+                50
+            } else {
+                0
+            }
         } else {
-            0
+            let n = c.to_lowercase();
+            if n == q {
+                100
+            } else if n.starts_with(q) {
+                70
+            } else if n.contains(q) {
+                50
+            } else {
+                0
+            }
         };
         if score > best {
             best = score;
@@ -541,12 +563,12 @@ fn name_score(q: &str, name: Option<&str>, sym_path: Option<&str>) -> i64 {
 }
 
 /// symbolHit(f, s, extra)
-fn symbol_hit(f: &FileRecord, s: &Value, extra: Vec<(&str, Value)>) -> Map<String, Value> {
+fn symbol_hit<O: JsObj + ?Sized>(f: &FileRecord, s: &O, extra: Vec<(&str, Value)>) -> Map<String, Value> {
     let ls = vnum(s, "lineStart").unwrap_or(0);
     let le = vnum(s, "lineEnd").unwrap_or(0);
     let mut m = Map::new();
-    m.insert(ikey("name"), s.get("name").cloned().unwrap_or(Value::Null));
-    m.insert(ikey("kind"), s.get("kind").cloned().unwrap_or(Value::Null));
+    m.insert(ikey("name"), s.field("name").map(|v| v.into_owned()).unwrap_or(Value::Null));
+    m.insert(ikey("kind"), s.field("kind").map(|v| v.into_owned()).unwrap_or(Value::Null));
     m.insert(ikey("file"), json!(f.rel));
     m.insert(ikey("path"), json!(sym_path(s)));
     m.insert(ikey("parent"), vstr_t(s, "parent").map(|p| json!(p)).unwrap_or(Value::Null));
@@ -555,7 +577,7 @@ fn symbol_hit(f: &FileRecord, s: &Value, extra: Vec<(&str, Value)>) -> Map<Strin
     m.insert(ikey("signature"), vstr_t(s, "signature").map(|p| json!(p)).unwrap_or(Value::Null));
     let doc = js_slice(vstr(s, "doc").unwrap_or(""), 0, 160);
     m.insert(ikey("doc"), if doc.is_empty() { Value::Null } else { json!(doc) });
-    m.insert(ikey("exported"), json!(truthy(s.get("exported"))));
+    m.insert(ikey("exported"), json!(s.field_truthy("exported")));
     m.insert(ikey("at"), f.hash.as_ref().map(|h| json!(h)).unwrap_or(Value::Null));
     for (k, v) in extra {
         m.insert(k.to_string(), v);
@@ -694,7 +716,7 @@ impl Workspace {
     }
 
     /// windowAt(file, line, owner, want) → `{ lineStart, lineEnd, text }` or null
-    pub fn window_at(&self, file: &FileRecord, line: i64, owner: Option<&Value>, want: Option<usize>) -> Option<Value> {
+    pub fn window_at(&self, file: &FileRecord, line: i64, owner: Option<&Sym>, want: Option<usize>) -> Option<Value> {
         let src = file.content.as_deref().unwrap_or("");
         if src.is_empty() {
             return None;
@@ -765,7 +787,7 @@ impl Workspace {
             (None, query)
         };
         let file_hint = file_hint.filter(|h| !h.is_empty());
-        let pick = |pred: &dyn Fn(&Value) -> bool| -> Vec<(String, Value)> {
+        let pick = |pred: &dyn Fn(&Sym) -> bool| -> Vec<(String, Sym)> {
             let ix = self.read_ix();
             let mut out = Vec::new();
             for (rel, f) in ix.files.iter() {
@@ -774,7 +796,7 @@ impl Workspace {
                         continue;
                     }
                 }
-                for s in &f.symbols {
+                for s in f.symbols.iter() {
                     if pred(s) {
                         out.push((rel.clone(), s.clone()));
                     }
@@ -899,7 +921,7 @@ impl Workspace {
         let fresh = self.lk_rec(rel);
         // verify() may just have re-ingested this file with NEW offsets: slice what the fresh record says.
         let want = sym_path(symbol);
-        let current = fresh.as_ref().and_then(|f| f.symbols.iter().find(|s| sym_path(s) == want).cloned()).unwrap_or_else(|| symbol.clone());
+        let current = fresh.as_ref().and_then(|f| f.symbols.iter().find(|s| sym_path(*s) == want).map(Sym::to_json)).unwrap_or_else(|| symbol.clone());
         let text = symbol_text(&src, &current);
         Ok(json!({"text": text, "src": &*src, "file": fresh.map(|f| f.to_json(false)).or(fallback).unwrap_or(Value::Null), "symbol": current}))
     }
@@ -907,16 +929,16 @@ impl Workspace {
     /// analysisOf(file): the dialect-specific envelope for an extension-owned file (cached on the record).
     pub fn analysis_of(&self, rel: &str) -> Result<Value> {
         let Some(file) = self.lk_rec(rel) else { return Ok(Value::Null) };
-        if let Some(a) = file.extra.get("okAnalysis").filter(|a| truthy(Some(a))) {
-            return Ok(a.clone());
+        if let Some(a) = file.extra_get("okAnalysis").filter(|a| truthy(Some(a))) {
+            return Ok(a);
         }
         if !okcode_analysis::okjs::matches(&file.rel) {
             return Ok(Value::Null);
         }
         self.verify(&[rel.to_string()], false)?;
         let Some(fresh) = self.lk_rec(rel) else { return Ok(Value::Null) };
-        if let Some(a) = fresh.extra.get("okAnalysis").filter(|a| truthy(Some(a))) {
-            return Ok(a.clone());
+        if let Some(a) = fresh.extra_get("okAnalysis").filter(|a| truthy(Some(a))) {
+            return Ok(a);
         }
         let src = self.text_of_fresh(rel)?.unwrap_or_else(|| Arc::from(""));
         // A checker that throws loses only the envelope, never the caller.
@@ -927,17 +949,11 @@ impl Workspace {
         if let Some(a) = result.get("okAnalysis").filter(|a| truthy(Some(a))) {
             let mut ix = self.write_ix();
             if let Some(f) = ix.files.get_mut(rel) {
-                f.extra.insert("okAnalysis".into(), a.clone());
+                let mut changes: Vec<(&str, Option<Value>)> = vec![("okAnalysis", Some(a.clone()))];
                 for k in ["diagnostics", "coverage", "regions"] {
-                    match result.get(k) {
-                        Some(v) => {
-                            f.extra.insert(k.into(), v.clone());
-                        }
-                        None => {
-                            f.extra.shift_remove(k);
-                        }
-                    }
+                    changes.push((k, result.get(k).cloned()));
                 }
+                f.extra_update(&changes);
             }
             return Ok(a.clone());
         }
@@ -978,10 +994,9 @@ impl Workspace {
         }
         self.ensure_open()?;
         let prefix = o.dir.as_deref().filter(|d| !d.is_empty()).map(|d| d.replace('\\', "/"));
-        let all: Vec<FileRecord> = {
-            let ix = self.read_ix();
-            ix.files.values().filter(|f| prefix.as_deref().map(|p| f.rel.starts_with(p)).unwrap_or(true)).cloned().collect()
-        };
+        // One pass under the read lock: nothing is copied but the figures themselves.
+        let ix = self.read_ix();
+        let all: Vec<&FileRecord> = ix.files.values().filter(|f| prefix.as_deref().map(|p| f.rel.starts_with(p)).unwrap_or(true)).collect();
         let mut by_dir: IndexMap<String, (u64, u64, u64)> = IndexMap::new();
         for f in &all {
             let d = match f.rel.rfind('/') {
@@ -1005,15 +1020,20 @@ impl Workspace {
             })
             .collect();
         // The biggest single symbols; top-level only (a nested one is contained by its parent).
-        let mut largest: Vec<(Value, String, i64)> = Vec::new();
+        // Borrowed while ranking (a stable sort: ties keep file order); only the dozen shown are copied.
+        let mut ranked: Vec<(&Sym, &str, i64)> = Vec::new();
         for f in &all {
-            for s in f.symbols.iter().filter(|s| !truthy(s.get("parent"))) {
+            for s in f.symbols.iter().filter(|s| !s.field_truthy("parent")) {
                 let lines = vnum(s, "lineEnd").unwrap_or(0) - vnum(s, "lineStart").unwrap_or(0) + 1;
-                largest.push((s.get("name").cloned().unwrap_or(Value::Null), f.rel.clone(), lines));
+                ranked.push((s, f.rel.as_str(), lines));
             }
         }
-        largest.sort_by(|a, b| b.2.cmp(&a.2));
-        largest.truncate(12);
+        ranked.sort_by(|a, b| b.2.cmp(&a.2));
+        let largest: Vec<(Value, String, i64)> =
+            ranked.into_iter().take(12).map(|(s, rel, n)| (s.field("name").map(|v| v.into_owned()).unwrap_or(Value::Null), rel.to_string(), n)).collect();
+        let (n_files, n_lines, n_symbols) = (all.len(), all.iter().map(|f| f.lines).sum::<u64>(), all.iter().map(|f| f.symbols.len()).sum::<usize>());
+        drop(all);
+        drop(ix);
         // RESULT-SET CHECK, bounded to the dozen files actually named here.
         let named: Vec<String> = largest.iter().map(|l| l.1.clone()).collect();
         self.result_set_check(&named)?;
@@ -1029,9 +1049,9 @@ impl Workspace {
         };
         Ok(json!({
             "id": self.id,
-            "files": all.len(),
-            "lines": all.iter().map(|f| f.lines).sum::<u64>(),
-            "symbols": all.iter().map(|f| f.symbols.len()).sum::<usize>(),
+            "files": n_files,
+            "lines": n_lines,
+            "symbols": n_symbols,
             "dirs": dirs,
             "unparsed": unparsed,
             "unsaved": unsaved,
@@ -1095,14 +1115,14 @@ impl Workspace {
         {
             let ix = self.read_ix();
             for f in ix.files.values() {
-                for s in &f.symbols {
+                for s in f.symbols.iter() {
                     if let Some(k) = kind {
                         if vstr(s, "kind") != Some(k) {
                             continue;
                         }
                     }
                     let mut score = name_score(&q, vstr(s, "name"), vstr(s, "path"));
-                    if score == 0 && vstr(s, "doc").unwrap_or("").to_lowercase().contains(&q) {
+                    if score == 0 && contains_ci(vstr(s, "doc").unwrap_or(""), &q) {
                         score = 25;
                     }
                     if score == 0 {
@@ -1125,10 +1145,10 @@ impl Workspace {
             let fallback = [crate::store::Quote { line: 1, n: 0, text: String::new() }];
             let used: &[crate::store::Quote] = if lines.is_empty() { &fallback } else { &lines };
             // Lines group by the symbol containing them, best citation wins.
-            let mut best: IndexMap<String, (Option<Value>, &crate::store::Quote)> = IndexMap::new();
+            let mut best: IndexMap<String, (Option<&Sym>, &crate::store::Quote)> = IndexMap::new();
             for ln in used {
-                let owner = owner_of(f, ln.line as i64).cloned();
-                let key = owner.as_ref().map(sym_path).unwrap_or_else(|| f.rel.clone());
+                let owner = owner_of(f, ln.line as i64);
+                let key = owner.map(sym_path).unwrap_or_else(|| f.rel.clone());
                 let replace = match best.get(&key) {
                     None => true,
                     Some((_, prior)) => ln.n > prior.n,
@@ -1138,7 +1158,7 @@ impl Workspace {
                 }
             }
             for (owner, ln) in best.values() {
-                let win = self.window_at(f, ln.line as i64, owner.as_ref(), None);
+                let win = self.window_at(f, ln.line as i64, *owner, None);
                 let common = vec![
                     ("score", json!(content)),
                     ("via", json!(if loose { "content~" } else { "content" })),
@@ -1209,7 +1229,7 @@ impl Workspace {
                             }
                         }
                         let mut score = name_score(&q, vstr(s, "name"), vstr(s, "path"));
-                        if score == 0 && vstr(s, "doc").unwrap_or("").to_lowercase().contains(&q) {
+                        if score == 0 && contains_ci(vstr(s, "doc").unwrap_or(""), &q) {
                             score = 25;
                         }
                         if score == 0 {
@@ -1228,7 +1248,7 @@ impl Workspace {
                         m.insert("signature".into(), vstr_t(s, "signature").map(|p| json!(p)).unwrap_or(Value::Null));
                         let doc = js_slice(vstr(s, "doc").unwrap_or(""), 0, 160);
                         m.insert("doc".into(), if doc.is_empty() { Value::Null } else { json!(doc) });
-                        m.insert("exported".into(), json!(truthy(s.get("exported"))));
+                        m.insert("exported".into(), json!(s.field_truthy("exported")));
                         m.insert("score".into(), json!(score));
                         m.insert("via".into(), json!("library"));
                         hits.push(m);
@@ -1344,32 +1364,29 @@ impl Workspace {
             }));
         }
         self.ensure_open()?;
-        let (mut all, as_of): (Vec<FileRecord>, f64) = {
+        // Borrowed under the read lock; only the page is turned into rows.
+        let (mut rows, total, as_of) = {
             let ix = self.read_ix();
-            (
-                ix.files
-                    .values()
-                    .filter(|f| prefix.as_deref().map(|p| f.rel.starts_with(p)).unwrap_or(true))
-                    .filter(|f| lang.map(|l| f.lang == l).unwrap_or(true))
-                    .cloned()
-                    .collect(),
-                ix.last_scan_at,
-            )
-        };
-        all.sort_by(|a, b| a.rel.cmp(&b.rel));
-        let total = all.len();
-        if limit > 0 || off > 0 {
+            let mut all: Vec<&FileRecord> = ix
+                .files
+                .values()
+                .filter(|f| prefix.as_deref().map(|p| f.rel.starts_with(p)).unwrap_or(true))
+                .filter(|f| lang.map(|l| f.lang == l).unwrap_or(true))
+                .collect();
+            all.sort_by(|a, b| a.rel.cmp(&b.rel));
+            let total = all.len();
             let end = if limit > 0 { off + limit } else { all.len() };
-            all = all.into_iter().skip(off).take(end.saturating_sub(off)).collect();
-        }
-        let mut rows = Value::Array(
-            all.iter()
+            let rows: Vec<Value> = all
+                .into_iter()
+                .skip(off)
+                .take(end.saturating_sub(off))
                 .map(|f| {
                     json!({"file": f.rel, "size": f.size, "lines": f.lines, "lang": if f.lang.is_empty() { Value::Null } else { json!(f.lang) }, "symbols": f.symbols.len(),
                            "indexed": f.indexed, "hash": f.hash})
                 })
-                .collect(),
-        );
+                .collect();
+            (Value::Array(rows), total, ix.last_scan_at)
+        };
         if o.stat {
             rows = self.flag_moved(rows)?;
         }
@@ -1413,7 +1430,7 @@ impl Workspace {
         let Some(f) = self.lk_rec(&rel) else {
             return Ok(json!({"ok": false, "reason": format!("no indexed file matching \"{file}\"")}));
         };
-        let mut syms: Vec<&Value> = f.symbols.iter().filter(|s| o.kind.as_deref().map(|k| vstr(s, "kind") == Some(k)).unwrap_or(true)).collect();
+        let mut syms: Vec<&Sym> = f.symbols.iter().filter(|s| o.kind.as_deref().map(|k| vstr(s, "kind") == Some(k)).unwrap_or(true)).collect();
         let total = syms.len();
         let off = o.offset;
         if o.limit > 0 || off > 0 {
@@ -1527,10 +1544,11 @@ impl Workspace {
         let regions: Vec<Value> = self
             .lk_rec(&rel)
             .unwrap_or_else(|| fresh.clone())
-            .extra
-            .get("regions")
-            .and_then(Value::as_array)
-            .cloned()
+            .extra_get("regions")
+            .and_then(|v| match v {
+                Value::Array(a) => Some(a),
+                _ => None,
+            })
             .unwrap_or_default();
         if !regions.is_empty() {
             let text = self.text_of_fresh(&rel)?.unwrap_or_else(|| Arc::from(""));
@@ -1591,7 +1609,7 @@ impl Workspace {
             let labelled = label_pieces(cut, &all);
             return Ok(pieces_out("chunk", &labelled, &|_| json!("chunk"), &fresh));
         }
-        let page: Vec<&Value> = fresh.symbols.iter().skip(off).take(limit).collect();
+        let page: Vec<&Sym> = fresh.symbols.iter().skip(off).take(limit).collect();
         let truncated = off + page.len() < fresh.symbols.len();
         Ok(json!({
             "ok": true,
@@ -1793,16 +1811,16 @@ impl Workspace {
 }
 
 /// One symbol-table row (symbols() and outline()).
-fn lk_symbol_row(s: &Value, _rel: &str, outline: bool) -> Value {
+fn lk_symbol_row<O: JsObj + ?Sized>(s: &O, _rel: &str, outline: bool) -> Value {
     let (a, b) = (vnum(s, "lineStart").unwrap_or(0), vnum(s, "lineEnd").unwrap_or(0));
     let doc = match vstr_t(s, "doc") {
         Some(d) => json!(js_slice(d, 0, 200)),
         None => Value::Null,
     };
     let mut row = json!({
-        "name": s.get("name").cloned().unwrap_or(Value::Null),
+        "name": s.field("name").map(|v| v.into_owned()).unwrap_or(Value::Null),
         "path": sym_path(s),
-        "kind": s.get("kind").cloned().unwrap_or(Value::Null),
+        "kind": s.field("kind").map(|v| v.into_owned()).unwrap_or(Value::Null),
         "parent": vstr_t(s, "parent").map(|p| json!(p)).unwrap_or(Value::Null),
         "lineStart": a,
         "lineEnd": b,
@@ -1815,7 +1833,7 @@ fn lk_symbol_row(s: &Value, _rel: &str, outline: bool) -> Value {
         let mut m = Map::new();
         for (k, v) in row.as_object().cloned().unwrap_or_default() {
             if k == "doc" {
-                m.insert("exported".into(), json!(truthy(s.get("exported"))));
+                m.insert("exported".into(), json!(s.field_truthy("exported")));
             }
             m.insert(k, v);
         }

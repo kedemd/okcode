@@ -58,3 +58,19 @@
 (variable_declarator
   name: (identifier) @name
   value: [(arrow_function) (function_expression)]) @definition.function
+
+; Call receivers, for the caller index: the SAME `arguments` node as upstream's member-call pattern
+; (treesitter.rs merges the two matches), now with the receiver when it is `this` or a plain name.
+(call_expression
+  function: (member_expression
+    object: [(identifier) (this)] @recv
+    property: (property_identifier) @name)
+  arguments: (_) @reference.call)
+
+; A local whose class is known: `const x = new Foo()` / `x = Foo()` → bind x of Foo.
+(variable_declarator
+  name: (identifier) @name
+  value: [(new_expression constructor: (identifier) @of) (call_expression function: (identifier) @of)]) @reference.bind
+(assignment_expression
+  left: (identifier) @name
+  right: [(new_expression constructor: (identifier) @of) (call_expression function: (identifier) @of)]) @reference.bind

@@ -20,6 +20,7 @@
 //!
 //! Each area keeps its own state in an `XState` struct (in its file) and its helpers in its file.
 pub mod api;
+pub mod calls;
 pub mod edit;
 pub mod graph;
 pub mod grep;
@@ -119,6 +120,9 @@ pub struct Workspace {
     pub library: library::LibraryState,
     pub edit: edit::EditState,
     pub graph: graph::GraphState,
+    pub calls: calls::CallsState,
+    /// serialises the one-time symbol load (`ensure_symbols`)
+    pub symbols_load: std::sync::Mutex<()>,
 }
 
 impl Workspace {
@@ -139,14 +143,16 @@ impl Workspace {
         let mut ix = state::Index { cache_max_bytes: opts.text_cache_max_bytes, has_store: store.is_some(), ..Default::default() };
         if let Some(st) = &store {
             let loaded = st.load()?;
-            for r in loaded.files {
-                ix.files.insert(r.rel.clone(), r);
-            }
+            ix.files = loaded.files;
+            ix.symbols_pending = !ix.files.is_empty();
             for p in loaded.packages {
-                if let Some(n) = p.get("name").and_then(Value::as_str) {
-                    ix.packages.insert(n.to_string(), p.clone());
+                if let Some(n) = p.get("name").and_then(Value::as_str).map(String::from) {
+                    ix.packages.insert(n, p);
                 }
             }
+            // The load decoded every stored row page by page and freed it: hand that memory back to
+            // the OS now rather than keep it reserved for the life of the workspace.
+            crate::release_free_memory();
         }
         let warm_at_start = !ix.files.is_empty();
         let ws = Arc::new(Workspace {
@@ -166,6 +172,8 @@ impl Workspace {
             library: Default::default(),
             edit: Default::default(),
             graph: Default::default(),
+            calls: Default::default(),
+            symbols_load: Default::default(),
         });
         if let Some(st) = &store {
             let weak = Arc::downgrade(&ws);

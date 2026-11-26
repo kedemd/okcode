@@ -359,8 +359,98 @@ impl Workspace {
         Ok(out)
     }
 
-    /// ensureTexts(list): make sure these records carry their text (re-ingest what moved, drop what vanished).
+    /// The byte budget of one text batch: half the text cache, so a whole batch stays cached while
+    /// it is used, and never more than that is read at once.
+    fn text_batch_bytes(&self) -> u64 {
+        ((self.opts.text_cache_max_bytes / 2) as u64).max(1 << 20)
+    }
+
+    /// `rels` cut into batches of at most `text_batch_bytes` by recorded size (at least one file each).
+    fn text_batches(&self, rels: &[String]) -> Vec<Vec<String>> {
+        let cap = self.text_batch_bytes();
+        let ix = self.read_ix();
+        let mut out: Vec<Vec<String>> = Vec::new();
+        let mut cur: Vec<String> = Vec::new();
+        let mut bytes = 0u64;
+        for rel in rels {
+            let size = ix.files.get(rel).map_or(0, |f| f.size);
+            if !cur.is_empty() && bytes + size > cap {
+                out.push(std::mem::take(&mut cur));
+                bytes = 0;
+            }
+            bytes += size;
+            cur.push(rel.clone());
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+        out
+    }
+
+    /// The current text of each of `rels`, handed to `f` with its record, batch by batch: a batch
+    /// is verified (`verify`) or brought into the cache (`ensure_texts`), visited while it is still
+    /// cached, and left to the LRU. Memory stays at the text cache plus one batch whatever the size
+    /// of the list, and no file is skipped because an earlier one pushed it out of the cache.
+    /// `f` runs under the index read lock: it must not touch the workspace. It returns false to stop.
+    pub fn each_text(&self, rels: &[String], verify: bool, f: &mut dyn FnMut(&FileRecord, &str) -> bool) -> Result<()> {
+        for batch in self.text_batches(rels) {
+            // What the batch already has in the cache becomes the most recent, so loading the rest
+            // of the batch evicts other files first.
+            {
+                let mut ix = self.write_ix();
+                for rel in &batch {
+                    ix.touch_content(rel);
+                }
+            }
+            if verify {
+                self.verify(&batch, false)?;
+            } else {
+                self.ensure_texts(&batch)?;
+            }
+            let mut missed: Vec<String> = Vec::new();
+            {
+                let ix = self.read_ix();
+                for rel in &batch {
+                    let Some(rec) = ix.files.get(rel) else { continue };
+                    match rec.content.as_deref() {
+                        Some(text) => {
+                            if !f(rec, text) {
+                                return Ok(());
+                            }
+                        }
+                        None if rec.indexed => missed.push(rel.clone()),
+                        None => {}
+                    }
+                }
+            }
+            // Pushed out anyway (a file bigger than the batch budget, a concurrent reader): one at a time.
+            for rel in missed {
+                self.ensure_texts(std::slice::from_ref(&rel))?;
+                let ix = self.read_ix();
+                if let Some((rec, text)) = ix.files.get(&rel).and_then(|r| r.content.as_deref().map(|t| (r, t))) {
+                    if !f(rec, text) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// ensureTexts(list): make sure these records carry their text (re-ingest what moved, drop what
+    /// vanished). Read in bounded batches: a long list never has all its bytes in memory at once.
     pub fn ensure_texts(&self, rels: &[String]) -> Result<()> {
+        let batches = self.text_batches(rels);
+        if batches.len() > 1 {
+            for b in batches {
+                self.ensure_texts_batch(&b)?;
+            }
+            return Ok(());
+        }
+        self.ensure_texts_batch(rels)
+    }
+
+    fn ensure_texts_batch(&self, rels: &[String]) -> Result<()> {
         let mut seen = HashSet::new();
         let mut need: Vec<String> = Vec::new();
         let mut sizes: HashMap<String, u64> = HashMap::new();
@@ -420,6 +510,23 @@ impl Workspace {
         if want.is_empty() {
             return Ok(VerifyOut::default());
         }
+        // A long list is verified in bounded batches: what moved is read a batch at a time.
+        let batches = self.text_batches(&want);
+        if batches.len() > 1 {
+            let mut all = VerifyOut::default();
+            for b in batches {
+                let r = self.verify_batch(b, strict)?;
+                all.checked += r.checked;
+                all.changed.extend(r.changed);
+                all.gone.extend(r.gone);
+                all.unverified |= r.unverified;
+            }
+            return Ok(all);
+        }
+        self.verify_batch(want, strict)
+    }
+
+    fn verify_batch(&self, want: Vec<String>, strict: bool) -> Result<VerifyOut> {
         self.settle_flushes();
         let fail = |err: String, partial: VerifyOut| -> Result<VerifyOut> {
             if strict {
@@ -763,17 +870,8 @@ impl Workspace {
                 self.flush()?;
             }
         }
-        let mut removed = 0usize;
-        let keys: Vec<String> = self.read_ix().files.keys().cloned().collect();
-        for key in keys {
-            if seen.contains(&key) {
-                continue;
-            }
-            if self.drop_file(&key) {
-                removed += 1;
-            }
-        }
         let mut ix = self.write_ix();
+        let removed = ix.drop_where(|rel| !seen.contains(rel));
         ix.last_scan_at = now_ms();
         let mut out = json!({
             "scanned": rows.len(),
@@ -787,10 +885,50 @@ impl Workspace {
         Ok(out)
     }
 
-    /// ensureOpen = refresh() (the first-use walk; later calls answer `cached`).
+    /// ensureOpen = refresh() (the first-use walk; later calls answer `cached`), with every record's
+    /// symbols in memory. Verbs that never read symbols (grep, glob, the file listing) use
+    /// [`ensure_open_files`](Self::ensure_open_files) and never pay for them.
     pub fn ensure_open(&self) -> Result<Value> {
+        let r = self.ensure_open_files()?;
+        self.ensure_symbols()?;
+        Ok(r)
+    }
+
+    /// ensureOpen without the symbols: the walk and the file records only.
+    pub fn ensure_open_files(&self) -> Result<Value> {
         self.settle_flushes();
         self.refresh(RefreshOpts::default())
+    }
+
+    /// Bring the stored symbols of every record still marked `syms_pending` into memory, once. A
+    /// record re-ingested meanwhile already has its fresh symbols and is left alone.
+    pub fn ensure_symbols(&self) -> Result<()> {
+        if !self.read_ix().symbols_pending {
+            return Ok(());
+        }
+        let _one = self.symbols_load.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.read_ix().symbols_pending {
+            return Ok(());
+        }
+        let Some(store) = self.store.clone() else {
+            self.write_ix().symbols_pending = false;
+            return Ok(());
+        };
+        // Which files still want theirs: decided now, re-checked when applying (no lock held across the read).
+        let want: std::collections::HashSet<String> = self.read_ix().files.values().filter(|f| f.syms_pending).map(|f| f.rel.clone()).collect();
+        let mut got = store.load_symbols(&|rel| want.contains(rel))?;
+        {
+            let mut ix = self.write_ix();
+            for f in ix.files.values_mut() {
+                if f.syms_pending {
+                    f.symbols = got.remove(&f.rel).unwrap_or_default().into();
+                    f.syms_pending = false;
+                }
+            }
+            ix.symbols_pending = false;
+        }
+        crate::release_free_memory();
+        Ok(())
     }
 
     /// indexReady(): warm at start, a walk finished, or opened and not scanning.
@@ -923,6 +1061,15 @@ impl Workspace {
     pub fn do_flush(&self) -> Result<Value> {
         if self.store.is_none() {
             return Ok(json!({"written": 0}));
+        }
+        // A record is only ever saved after a fresh ingest (its symbols are its own), but a save must
+        // never write a record whose stored symbols were not loaded: they would be deleted.
+        let risky = {
+            let ix = self.read_ix();
+            ix.symbols_pending && ix.pending.iter().any(|(r, op)| *op == PendingOp::Save && ix.files.get(r).is_some_and(|f| f.syms_pending))
+        };
+        if risky {
+            self.ensure_symbols()?;
         }
         self.settle_flushes();
         let (tx, rx) = mpsc::channel();

@@ -2,6 +2,36 @@
 
 ## [Unreleased]
 
+**Fixes**
+
+- `refs`, mentions (the "the text appears in N places" hint) and grep no longer miss files on a large repository.
+  They read every candidate file, then scanned only what was still in the 24 MB text cache, so on a repo with more
+  source than that most files were silently skipped (django: `refs models` missed 88 Python files). They now verify
+  and scan the files in cache-sized batches: every file is seen, and the batch is the most text held at once.
+
+**Changes**
+
+- Opening an indexed workspace costs a fraction of the memory it did. The in-memory index no longer holds JSON trees:
+  symbols are compact typed records shared between copies, and imports, exports, references and the other analyser
+  fields are kept as compact JSON text, parsed only by the verbs that read them. The store is read in pages of 256
+  rows, each converted as it arrives (no whole-table reads, no copies), and the freed memory is returned to the OS.
+  Nothing changes in okcode's API or output.
+- `okcode status` reads the store's counters without opening a workspace that is already registered (no index load,
+  no tree walk): it costs the same on any repository. A first run still opens, and so indexes, the workspace.
+- `refs` ranks compact tuples and builds JSON only for the page it returns; per-file facts (defines it, imports it,
+  call sites) are computed once per file instead of once per hit. `structure`, `files` and `find` no longer copy
+  records or allocate a lowercased copy of every symbol name.
+- The store's replies are decoded in place, straight into the in-memory records (no intermediate JSON values), and
+  symbols are loaded only when a verb first needs them: `grep` and `glob` never decode them.
+- grep, `refs` and mentions narrow their candidates on the local facade natively (a parallel, streaming byte search
+  that is always a superset) before any file is read into okcode, also when there is no content index.
+- The local tree walk runs its top-level directories in parallel and stats each file through its directory entry.
+- The edge index behind `refs`/`importers` re-resolves only the files that changed when that is provably the same
+  answer as a full rebuild (same files, no config or Rust source changed, no changed file's symbols moved).
+- A branch switch that removes many files drops them in one pass instead of one shift per file.
+- The store's resolver stash is bounded at 32 MB (was 96 MB).
+- `scripts/bench/memory.sh`: an opt-in check of peak heap per command on a pinned django checkout.
+
 ## [1.0.5] - 2026-11-26
 
 **Changes**

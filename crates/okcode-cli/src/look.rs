@@ -572,3 +572,115 @@ mod tests {
         assert_eq!(prop(&v, "total"), &json!(9));
     }
 }
+
+/// callers <symbol> [--depth N] [--include-ambiguous] [--limit N]
+pub fn callers(w: &Ws) -> R {
+    let q = need(w.a.positional.first().cloned(), "callers needs a symbol")?;
+    let mut o = json!({ "depth": num_or(w.a, "depth", 1.0), "limit": num_or(w.a, "limit", 500.0) });
+    if w.a.on("include-ambiguous") {
+        o["includeAmbiguous"] = json!(true);
+    }
+    let r = w.call("callers", vec![json!(q), o])?;
+    if w.json() {
+        j(&plain(&r));
+        return Ok(());
+    }
+    if !truthy(&r["ok"]) {
+        out(&u(&r, "reason"));
+        return Err(Exit { code: 1, message: String::new() });
+    }
+    let targets: Vec<String> = items(&r["targets"]).iter().map(|t| s(t)).collect();
+    let capped = if truthy(&r["capped"]) { format!(" (capped: at least {})", u(&r, "atLeast")) } else { String::new() };
+    out(&format!(
+        "\n{} caller(s) of {} within depth {} — {} direct, {} call site(s){capped}\n",
+        u(&r, "total"),
+        targets.join(", "),
+        u(&r, "depth"),
+        u(&r, "direct"),
+        u(&r, "sites")
+    ));
+    for c in items(&r["callers"]) {
+        let ind = "  ".repeat(c["depth"].as_u64().unwrap_or(1) as usize);
+        let n = c["sites"].as_u64().unwrap_or(1);
+        let sites = if n > 1 { format!("  ×{n}") } else { String::new() };
+        out(&format!("{ind}{}  {}:{}  [{}]{sites}", u(&c, "caller"), u(&c, "file"), u(&c, "line"), u(&c, "via")));
+    }
+    let amb = &r["ambiguous"];
+    let n = amb["sites"].as_u64().unwrap_or(0);
+    if n > 0 {
+        let more = if truthy(&amb["atLeast"]) { "+" } else { "" };
+        let cands = amb["candidates"].as_u64().unwrap_or(0);
+        out(&format!(
+            "\n{n}{more} more call site(s) by name only — not bound to this definition ({cands}{} definitions share the name):",
+            if truthy(&amb["candidatesAtLeast"]) { "+" } else { "" }
+        ));
+        for a in items(&amb["shown"]) {
+            let recv = if truthy(&a["recv"]) { format!("{}.", s(&a["recv"])) } else { String::new() };
+            out(&format!("  {}:{}  {recv}…  in {}", u(&a, "file"), u(&a, "line"), if a["caller"].is_null() { "(top level)".into() } else { s(&a["caller"]) }));
+        }
+    }
+    Ok(())
+}
+
+/// callees <symbol>
+pub fn callees(w: &Ws) -> R {
+    let q = need(w.a.positional.first().cloned(), "callees needs a symbol")?;
+    let r = w.call("callees", vec![json!(q)])?;
+    if w.json() {
+        j(&plain(&r));
+        return Ok(());
+    }
+    if !truthy(&r["ok"]) {
+        out(&u(&r, "reason"));
+        return Err(Exit { code: 1, message: String::new() });
+    }
+    let targets: Vec<String> = items(&r["targets"]).iter().map(|t| s(t)).collect();
+    out(&format!("\n{} call(s) from {} — {} resolved\n", u(&r, "total"), targets.join(", "), u(&r, "resolved")));
+    for c in items(&r["callees"]) {
+        let recv = if truthy(&c["recv"]) { format!("{}.", s(&c["recv"])) } else { String::new() };
+        let to = if truthy(&c["target"]) { s(&c["target"]) } else { format!("({})", s(&c["status"])) };
+        out(&format!("  {}  {recv}{}  → {to}  [{}]", u(&c, "line"), u(&c, "name"), u(&c, "via")));
+    }
+    Ok(())
+}
+
+/// impact [--since REF] [--depth N]
+pub fn impact(w: &Ws) -> R {
+    let mut o = json!({ "depth": num_or(w.a, "depth", 2.0), "limit": num_or(w.a, "limit", 500.0) });
+    if let Some(sn) = w.a.get("since").filter(|_| !w.a.on("since")) {
+        o["since"] = json!(sn);
+    }
+    let r = w.call("impact", vec![o])?;
+    if w.json() {
+        j(&plain(&r));
+        return Ok(());
+    }
+    if !truthy(&r["ok"]) {
+        out(&u(&r, "reason"));
+        return Err(Exit { code: 1, message: String::new() });
+    }
+    let changed = items(&r["changed"]);
+    let files = items(&r["files"]);
+    if files.is_empty() {
+        out(&format!("no changes since {}", u(&r, "since")));
+        return Ok(());
+    }
+    out(&format!("\nchanges since {}: {} file(s), {} symbol(s)\n", u(&r, "since"), files.len(), changed.len()));
+    for c in &changed {
+        out(&format!("  {}  {}  ({})", u(c, "symbol"), u(c, "lines"), u(c, "kind")));
+    }
+    let imp = items(&r["impacted"]);
+    let capped = if truthy(&r["capped"]) { format!(" (capped: at least {})", u(&r, "atLeast")) } else { String::new() };
+    out(&format!("\n{} caller(s) within depth {}{capped}\n", imp.len(), u(&r, "depth")));
+    for c in &imp {
+        let ind = "  ".repeat(c["depth"].as_u64().unwrap_or(1) as usize);
+        let t = if truthy(&c["test"]) { "  [test]" } else { "" };
+        out(&format!("{ind}{}  {}:{}{t}", u(c, "caller"), u(c, "file"), u(c, "line")));
+    }
+    let tests = items(&r["tests"]);
+    out(&format!("\n{} test file(s) to run{}", tests.len(), if tests.is_empty() { String::new() } else { ":".into() }));
+    for t in &tests {
+        out(&format!("  {}", s(t)));
+    }
+    Ok(())
+}

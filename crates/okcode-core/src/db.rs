@@ -290,6 +290,20 @@ impl DbHost {
         }
     }
 
+    /// A committed-data env read whose reply is handed back as raw MessagePack (the `{ok}`/`{err}`
+    /// envelope) for the caller to decode in place. None = this bridge cannot (no ABI 1.2 read, or
+    /// not a read): use [`call`](Self::call).
+    pub fn read_raw(&self, env: &str, method: &str, args: Vec<Value>) -> Result<Option<Vec<u8>>> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(closed_error());
+        }
+        let req = request("env", Some(env), method, args);
+        if !(readable(&req) && self.handle.bridge().has_read()) {
+            return Ok(None);
+        }
+        self.handle.read_bytes(&req).map(Some).map_err(berr)
+    }
+
     /// One request in okdb's JS shapes (`scope` ∈ db, env, fts, embeddings, engines, pipelines, licenses, …).
     pub fn call(&self, scope: &str, env: Option<&str>, method: &str, args: Vec<Value>) -> Result<Value> {
         if scope == "db" {

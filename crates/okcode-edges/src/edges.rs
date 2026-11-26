@@ -170,6 +170,17 @@ fn resolve_js_path(norm: &str, index: &HashSet<String>) -> Option<String> {
             return Some(cand);
         }
     }
+    // TypeScript ESM: a specifier names the EMITTED file (`./x.js`), the source is `./x.ts` (TS's own rule).
+    for (js, ts) in [(".js", &[".ts", ".tsx", ".d.ts"][..]), (".mjs", &[".mts", ".d.mts"][..]), (".cjs", &[".cts", ".d.cts"][..]), (".jsx", &[".tsx"][..])] {
+        if let Some(stem) = norm.strip_suffix(js) {
+            for t in ts {
+                let c = format!("{stem}{t}");
+                if index.contains(&c) {
+                    return Some(c);
+                }
+            }
+        }
+    }
     None
 }
 
@@ -917,17 +928,86 @@ fn resolve_file(
 
 // ── the index ───────────────────────────────────────────────────────────
 
+/// What a full build resolved against, kept so a later change to a few ordinary files can be
+/// re-resolved alone (`update`).
+struct Ctx {
+    index: HashSet<String>,
+    cfg: Configs,
+    tags: HashMap<String, String>,
+    /// per file: a digest of its (kind, name, parent) symbols — the part of a row other files' resolution reads
+    sigs: HashMap<String, u64>,
+    order: Vec<String>,
+}
+
+fn sym_sig(f: &FileRow) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for s in &f.symbols {
+        s.kind.hash(&mut h);
+        s.name.hash(&mut h);
+        s.parent.hash(&mut h);
+    }
+    h.finish()
+}
+
+#[derive(Clone)]
 pub struct EdgeIndex<A: Access> {
     access: A,
     gen: i64,
     forward: HashMap<String, Vec<Edge>>,
     reverse: HashMap<String, Vec<Importer>>,
     built: bool,
+    ctx: Option<std::sync::Arc<Ctx>>,
 }
 
 impl<A: Access> EdgeIndex<A> {
     pub fn new(access: A) -> Self {
-        EdgeIndex { access, gen: -1, forward: HashMap::new(), reverse: HashMap::new(), built: false }
+        EdgeIndex { access, gen: -1, forward: HashMap::new(), reverse: HashMap::new(), built: false, ctx: None }
+    }
+
+    /// Bring the index to `current_gen` when only the rows named in `changed` moved since it was built.
+    /// Only those files' own edges are resolved again — when that is provably the same answer as a
+    /// full build: the set of files is the same, no changed file is a config or Rust source (module
+    /// trees and configs feed every file's resolution), and no changed file's symbols moved (other
+    /// files resolve against them). Anything else is a full `ensure`. Returns true if incremental.
+    pub fn update(&mut self, files: &[FileRow], changed: &[String], current_gen: i64) -> bool {
+        if self.built && self.gen == current_gen {
+            return true;
+        }
+        let ok = (|| {
+            let ctx = self.ctx.as_ref()?;
+            if !self.built || files.len() != ctx.index.len() || files.iter().any(|f| !ctx.index.contains(&f.rel)) {
+                return None;
+            }
+            let by_rel: HashMap<&str, &FileRow> = files.iter().map(|f| (f.rel.as_str(), f)).collect();
+            for rel in changed {
+                let f = by_rel.get(rel.as_str())?;
+                if CONFIG_BASENAMES.contains(&basename(rel)) || f.lang.as_deref() == Some("rust") || ctx.sigs.get(rel) != Some(&sym_sig(f)) {
+                    return None;
+                }
+            }
+            let none: HashMap<String, Rc<RustTree>> = HashMap::new();
+            let mut forward = std::mem::take(&mut self.forward);
+            for rel in changed {
+                let f = by_rel[rel.as_str()];
+                forward.insert(rel.clone(), resolve_file(f, &ctx.index, &ctx.cfg, files, &ctx.tags, &none));
+            }
+            Some(forward)
+        })();
+        match ok {
+            Some(forward) => {
+                let order = self.ctx.as_ref().map(|c| c.order.clone()).unwrap_or_default();
+                self.reverse = build_reverse(&forward, &order);
+                self.forward = forward;
+                self.gen = current_gen;
+                true
+            }
+            None => {
+                self.built = false;
+                self.ensure(files, current_gen);
+                false
+            }
+        }
     }
 
     pub fn ensure(&mut self, files: &[FileRow], current_gen: i64) {
@@ -969,6 +1049,28 @@ impl<A: Access> EdgeIndex<A> {
             }
             forward.insert(f.rel.clone(), resolve_file(f, &index, &cfg, files, &tags, &rust_trees));
         }
+        let reverse = build_reverse(&forward, &order);
+        self.forward = forward;
+        self.reverse = reverse;
+        self.gen = current_gen;
+        self.built = true;
+        let sigs = files.iter().map(|f| (f.rel.clone(), sym_sig(f))).collect();
+        self.ctx = Some(std::sync::Arc::new(Ctx { index, cfg, tags, sigs, order }));
+    }
+
+    pub fn imports_of(&self, rel: &str) -> &[Edge] {
+        self.forward.get(rel).map(Vec::as_slice).unwrap_or(&[])
+    }
+    pub fn importers_of(&self, rel: &str) -> &[Importer] {
+        self.reverse.get(rel).map(Vec::as_slice).unwrap_or(&[])
+    }
+    pub fn invalidate(&mut self) {
+        self.gen = -1;
+    }
+}
+
+/// The reverse edges (importers) from the forward ones, files in `order`.
+fn build_reverse(forward: &HashMap<String, Vec<Edge>>, order: &[String]) -> HashMap<String, Vec<Importer>> {
         let mut reverse: HashMap<String, Vec<Importer>> = HashMap::new();
         // One row per (target, importing file, line, hop): a multi-name import pushes several forward edges.
         fn add(reverse: &mut HashMap<String, Vec<Importer>>, target: &str, e: Importer) {
@@ -978,14 +1080,16 @@ impl<A: Access> EdgeIndex<A> {
             }
             arr.push(e);
         }
-        for rel in &order {
-            for e in &forward[rel] {
+        for rel in order {
+            let Some(fw) = forward.get(rel) else { continue };
+            for e in fw {
                 add(&mut reverse, &e.to, Importer { file: rel.clone(), line: e.line, kind: e.kind.clone(), names: e.names.clone(), via: None });
             }
         }
         // A re-export edge A -> B: every importer of A (for that name) is also an importer of B, one hop.
-        for rel in &order {
-            for e in &forward[rel] {
+        for rel in order {
+            let Some(fw) = forward.get(rel) else { continue };
+            for e in fw {
                 if !e.reexport {
                     continue;
                 }
@@ -1000,19 +1104,5 @@ impl<A: Access> EdgeIndex<A> {
                 }
             }
         }
-        self.forward = forward;
-        self.reverse = reverse;
-        self.gen = current_gen;
-        self.built = true;
-    }
-
-    pub fn imports_of(&self, rel: &str) -> &[Edge] {
-        self.forward.get(rel).map(Vec::as_slice).unwrap_or(&[])
-    }
-    pub fn importers_of(&self, rel: &str) -> &[Importer] {
-        self.reverse.get(rel).map(Vec::as_slice).unwrap_or(&[])
-    }
-    pub fn invalidate(&mut self) {
-        self.gen = -1;
-    }
+    reverse
 }

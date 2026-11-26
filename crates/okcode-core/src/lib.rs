@@ -30,3 +30,18 @@ pub use workspace::{Options, Workspace};
 /// Re-export so the binding and tests see one analysis layer.
 pub use okcode_analysis as analysis;
 pub use okcode_analysis::access::Access;
+
+/// Return freed heap pages to the OS (glibc keeps them reserved otherwise). Called after the bulk,
+/// short-lived allocations of a load, so a long-lived host's resident memory is what it holds.
+pub fn release_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: malloc_trim only releases free memory held by the allocator; it has no preconditions.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}

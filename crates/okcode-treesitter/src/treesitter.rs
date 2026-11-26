@@ -46,7 +46,7 @@ static LANGUAGES: &[Cfg] = &[
         id: "typescript",
         exts: &[".ts", ".mts", ".cts"],
         tsx_exts: &[".tsx"],
-        query_version: 6,
+        query_version: 8,
         import_query_version: 1,
         comment: C_STYLE,
         widen: Some((&["lexical_declaration", "variable_declaration", "export_statement"], true)),
@@ -56,13 +56,13 @@ static LANGUAGES: &[Cfg] = &[
         id: "python",
         exts: &[".py"],
         tsx_exts: &[],
-        query_version: 4,
+        query_version: 5,
         import_query_version: 1,
         comment: HASH,
         widen: None,
         decorators: Some(Decorators { wrapper: &["decorated_definition"], sibling: &[], leading: &[] }),
     },
-    Cfg { id: "go", exts: &[".go"], tsx_exts: &[], query_version: 4, import_query_version: 1, comment: SLASH, widen: None, decorators: None },
+    Cfg { id: "go", exts: &[".go"], tsx_exts: &[], query_version: 5, import_query_version: 1, comment: SLASH, widen: None, decorators: None },
     Cfg {
         id: "rust",
         exts: &[".rs"],
@@ -280,7 +280,7 @@ fn language_for(id: &str, tsx: bool) -> Language {
 }
 
 // upstream tags.scm + (typescript) tags.upstream-js.scm + tags.local.scm, in that order.
-fn query_text_for(id: &str) -> String {
+fn query_text_for(id: &str, tsx: bool) -> String {
     let (up, extra, local): (&str, &str, &str) = match id {
         "typescript" => (
             include_str!("../queries/typescript/tags.scm"),
@@ -296,7 +296,10 @@ fn query_text_for(id: &str) -> String {
         "c" => (include_str!("../queries/c/tags.scm"), "", include_str!("../queries/c/tags.local.scm")),
         _ => (include_str!("../queries/cpp/tags.scm"), "", include_str!("../queries/cpp/tags.local.scm")),
     };
-    format!("{up}\n{extra}\n{local}")
+    // JSX: a capitalised element (`<Panel />`) renders a component — a call for the caller index.
+    // Only the tsx grammar has these node types.
+    let jsx = if tsx { include_str!("../queries/typescript/tags.tsx.scm") } else { "" };
+    format!("{up}\n{extra}\n{local}\n{jsx}")
 }
 
 fn import_query_text_for(id: &str) -> &'static str {
@@ -323,7 +326,7 @@ fn grammar_for(id: &str, path: &str) -> Result<Rc<Grammar>, String> {
     let lang = language_for(id, tsx);
     let mut parser = Parser::new();
     parser.set_language(&lang).map_err(|e| e.to_string())?;
-    let query = Query::new(&lang, &query_text_for(id)).map_err(|e| format!("{id} tags query: {e}"))?;
+    let query = Query::new(&lang, &query_text_for(id, tsx)).map_err(|e| format!("{id} tags query: {e}"))?;
     let import_query = Some(Query::new(&lang, import_query_text_for(id)).map_err(|e| format!("{id} imports query: {e}"))?);
     let g = Rc::new(Grammar { parser: RefCell::new(parser), query, import_query });
     GRAMMARS.with(|m| m.borrow_mut().insert(key, g.clone()));
@@ -724,6 +727,10 @@ struct Ref {
     name: String,
     kind: String,
     line: usize,
+    /// a call's receiver when it is a plain name (`this`, `self`, an identifier)
+    recv: Option<String>,
+    /// a `bind`'s class (`x = new Foo()` → Foo)
+    of: Option<String>,
 }
 
 fn build_symbols(cfg: &Cfg, src: &Src, root: Node, query: &Query) -> (Vec<Value>, Vec<Ref>) {
@@ -737,11 +744,14 @@ fn build_symbols(cfg: &Cfg, src: &Src, root: Node, query: &Query) -> (Vec<Value>
     let mut standalone: Vec<(usize, usize, String)> = Vec::new();
     let mut refs: Vec<Ref> = Vec::new();
 
+    let mut ref_at: HashMap<(usize, usize, String), usize> = HashMap::new();
     while let Some(m) = matches.next() {
         let mut def: Option<(&str, Node)> = None;
         let mut name: Option<Node> = None;
         let mut parent: Option<Node> = None;
         let mut rf: Option<(&str, Node)> = None;
+        let mut recv: Option<Node> = None;
+        let mut of: Option<Node> = None;
         let mut docs: Vec<Node> = Vec::new();
         for c in m.captures {
             let cn = names[c.index as usize];
@@ -755,6 +765,10 @@ fn build_symbols(cfg: &Cfg, src: &Src, root: Node, query: &Query) -> (Vec<Value>
                 parent = Some(c.node);
             } else if cn.starts_with("reference.") {
                 rf = Some((cn, c.node));
+            } else if cn == "recv" {
+                recv = Some(c.node);
+            } else if cn == "of" {
+                of = Some(c.node);
             }
         }
         let doc_texts = |docs: &[Node]| -> Vec<String> { docs.iter().map(|n| text_of(*n, src.b).into_owned()).collect() };
@@ -767,10 +781,25 @@ fn build_symbols(cfg: &Cfg, src: &Src, root: Node, query: &Query) -> (Vec<Value>
                 parent: parent.map(|n| text_of(n, src.b).into_owned()),
             });
         } else if let Some((cn, node)) = rf {
+            let kind = cn["reference.".len()..].to_string();
+            let recv = recv.map(|n| text_of(n, src.b).into_owned());
+            // Two patterns over the same node (upstream's and the local one with a receiver) are one
+            // reference: keep the first, add the receiver the other one saw.
+            let key = (node.start_byte(), node.end_byte(), kind.clone());
+            if let Some(&i) = ref_at.get(&key) {
+                let r: &mut Ref = &mut refs[i];
+                if r.recv.is_none() {
+                    r.recv = recv;
+                }
+                continue;
+            }
+            ref_at.insert(key, refs.len());
             refs.push(Ref {
                 name: name.map(|n| text_of(n, src.b).into_owned()).unwrap_or_else(|| text_of(node, src.b).into_owned()),
-                kind: cn["reference.".len()..].to_string(),
+                kind,
                 line: src.line_of(node.start_byte()),
+                recv,
+                of: of.map(|n| text_of(n, src.b).into_owned()),
             });
         } else if !docs.is_empty() && name.is_none() {
             let start = docs.iter().map(|n| n.start_byte()).min().unwrap();
@@ -1027,6 +1056,20 @@ fn build_imports(src: &Src, root: Node, query: &Option<Query>) -> Vec<Value> {
         .collect()
 }
 
+fn ref_json(r: &Ref) -> Value {
+    let mut m = serde_json::Map::new();
+    m.insert("name".into(), json!(r.name));
+    m.insert("kind".into(), json!(r.kind));
+    m.insert("line".into(), json!(r.line));
+    if let Some(v) = &r.recv {
+        m.insert("recv".into(), json!(v));
+    }
+    if let Some(v) = &r.of {
+        m.insert("of".into(), json!(v));
+    }
+    Value::Object(m)
+}
+
 // ── public entry points ────────────────────────────────────────────────────
 
 /// `extractFor`: the symbols/imports/exports/references/analyzerVersion object.
@@ -1039,7 +1082,7 @@ pub fn extract_for(id: &str, path: &str, text: &str) -> Result<Value, String> {
     let (symbols, refs) = build_symbols(cfg, &src, root, &g.query);
     let imports = build_imports(&src, root, &g.import_query);
     let exports: Vec<Value> = symbols.iter().filter(|s| s.get("exported").is_some() && s.get("parent").is_none()).map(|s| s["name"].clone()).collect();
-    let references: Vec<Value> = refs.iter().map(|r| json!({"name": r.name, "kind": r.kind, "line": r.line})).collect();
+    let references: Vec<Value> = refs.iter().map(ref_json).collect();
     Ok(json!({
         "symbols": symbols,
         "imports": imports,
@@ -1095,7 +1138,7 @@ pub fn extract_jsx_fallback(text: &str) -> Result<Value, String> {
     let (symbols, refs) = build_symbols(cfg, &src, root, &g.query);
     let imports = build_imports(&src, root, &g.import_query);
     let exports: Vec<Value> = symbols.iter().filter(|s| s.get("exported").is_some() && s.get("parent").is_none()).map(|s| s["name"].clone()).collect();
-    let references: Vec<Value> = refs.iter().map(|r| json!({"name": r.name, "kind": r.kind, "line": r.line})).collect();
+    let references: Vec<Value> = refs.iter().map(ref_json).collect();
     Ok(json!({
         "symbols": symbols, "imports": imports, "exports": exports, "references": references,
         "analyzerVersion": format!("{}:q{}.{}", manifest_version("typescript"), cfg.query_version, cfg.import_query_version),

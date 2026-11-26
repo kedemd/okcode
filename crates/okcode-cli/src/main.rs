@@ -46,7 +46,7 @@ pub fn need(v: Option<String>, usage: &str) -> Result<String, Exit> {
 }
 
 const WS_COMMANDS: &[&str] = &[
-    "structure", "find", "refs", "importers", "grep", "glob", "outline", "ask", "packages", "read", "read-at", "edit",
+    "structure", "find", "refs", "callers", "callees", "impact", "importers", "grep", "glob", "outline", "ask", "packages", "read", "read-at", "edit",
     "edit-batch", "write", "check", "stats",
 ];
 
@@ -101,6 +101,9 @@ fn run(a: &Args, no_args: bool) -> Result<(), Exit> {
             "structure" => look::structure(&w)?,
             "find" => look::find(&w)?,
             "refs" => look::refs(&w)?,
+            "callers" => look::callers(&w)?,
+            "callees" => look::callees(&w)?,
+            "impact" => look::impact(&w)?,
             "importers" => look::importers(&w)?,
             "grep" => look::grep(&w)?,
             "glob" => look::glob(&w)?,

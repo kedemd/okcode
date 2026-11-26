@@ -20,7 +20,17 @@ fn with<T>(s: Session, f: impl FnOnce(&Session) -> Result<T, Exit>) -> Result<T,
 }
 
 pub fn status(b: &Boot, a: &Args) -> R {
-    let (s, _ws) = open_ws(b, a)?;
+    // status reads the store's counters: a workspace that is already registered is NOT opened (no
+    // index load, no tree walk), so it costs the same on any repository. Only a first run, with
+    // nothing registered yet, opens (and so indexes) the workspace.
+    let s = open_okcode(b, a)?;
+    let known = s.oc.workspaces().ok().and_then(|v| v.as_array().map(|l| l.iter().any(|w| w["id"].as_str() == Some(b.ws_id.as_str())))).unwrap_or(false);
+    let s = if known {
+        s
+    } else {
+        s.close();
+        open_ws(b, a)?.0
+    };
     with(s, |s| {
         let id = if a.on("all") { None } else { Some(b.ws_id.as_str()) };
         let st = s.oc.status(id).map_err(Exit::from_core)?;

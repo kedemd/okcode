@@ -96,7 +96,7 @@ const HELP = {
 };
 
 // ── argv ────────────────────────────────────────────────────────────────
-const BOOL = new Set(['json', 'refresh', 'force', 'create', 'all', 'help', 'h', 'regex', 'case-sensitive', 'smart-case']);
+const BOOL = new Set(['json', 'refresh', 'force', 'create', 'all', 'help', 'h', 'regex', 'case-sensitive', 'smart-case', 'no-wait', 'include-ambiguous']);
 // Flags that may be given more than once; the values join as a comma list.
 const REPEAT = new Set(['glob', 'path']);
 
@@ -236,6 +236,7 @@ let oc = null;
 let db = null;
 async function openOkcode() {
     const okcode = require('../lib/okcode');
+    if (oc) return { okcode, oc }; // once per process (status may open the workspace after it)
     fs.mkdirSync(storeDir, { recursive: true });
     ignoreLocalStore();
     const { embedders, active } = embedderConfig();
@@ -538,7 +539,10 @@ async function stats(ws) {
 }
 
 async function status() {
-    await openWs();
+    // status reads the store's counters: an already registered workspace is not opened (no index
+    // load, no tree walk). Only a first run, with nothing registered yet, opens (indexes) it.
+    await openOkcode();
+    if (!oc.workspaces().some((w) => w.id === wsId)) await openWs();
     const s = await oc.status(flags.all ? undefined : wsId);
     if (JSON_OUT) return j(s);
     out(tree(s));

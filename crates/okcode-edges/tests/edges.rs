@@ -215,3 +215,43 @@ fn jsonc_strips_comments_not_strings() {
     let v: serde_json::Value = serde_json::from_str(&s).unwrap();
     assert_eq!(v["u"], "http://x/*y*/");
 }
+
+/// `update` after a change to a few ordinary files answers exactly what a full rebuild does; a change
+/// it cannot prove equivalent (symbols moved, a config, a Rust file, a file added) falls back.
+#[test]
+fn incremental_update_equals_full_build() {
+    let mut barrel = file("barrel.mjs", "javascript", vec![imp("./util.mjs", "import", 1, None)]);
+    barrel.imports[0].reexport = true;
+    let v1 = vec![
+        file("util.mjs", "javascript", vec![]),
+        file("other.mjs", "javascript", vec![]),
+        barrel,
+        file("index.mjs", "javascript", vec![imp("./barrel.mjs", "import", 1, Some(vec![nm(Some("helper"), Some("helper"))]))]),
+    ];
+    let mut ix = build(&v1, &[]);
+    let all = |ix: &EdgeIndex<Mem>| -> Vec<(String, Vec<Edge>, Vec<Importer>)> {
+        ["util.mjs", "other.mjs", "barrel.mjs", "index.mjs"].iter().map(|r| (r.to_string(), ix.imports_of(r).to_vec(), ix.importers_of(r).to_vec())).collect()
+    };
+    // index.mjs now imports other.mjs too (same symbols): incremental
+    let mut v2 = v1.clone();
+    v2[3].imports.push(imp("./other.mjs", "import", 2, None));
+    assert!(ix.update(&v2, &["index.mjs".to_string()], 2));
+    assert_eq!(all(&ix), all(&build(&v2, &[])));
+    // its symbols move: a full rebuild, still the same answer
+    let mut v3 = v2.clone();
+    v3[3].symbols.push(sym("function", "f", None));
+    assert!(!ix.update(&v3, &["index.mjs".to_string()], 3));
+    assert_eq!(all(&ix), all(&build(&v3, &[])));
+    // a file added: full
+    let mut v4 = v3.clone();
+    v4.push(file("new.mjs", "javascript", vec![imp("./util.mjs", "import", 1, None)]));
+    assert!(!ix.update(&v4, &["new.mjs".to_string()], 4));
+    assert_eq!(importers(&ix, "util.mjs"), importers(&build(&v4, &[]), "util.mjs"));
+}
+
+/// TypeScript ESM imports name the emitted `.js`; the source is the `.ts` beside it.
+#[test]
+fn ts_esm_js_specifier_resolves_to_ts_source() {
+    let ix = build(&[file("lib/x.ts", "typescript", vec![]), file("app.ts", "typescript", vec![imp("./lib/x.js", "import", 1, None)])], &[]);
+    assert_eq!(importers(&ix, "lib/x.ts"), ["app.ts"]);
+}

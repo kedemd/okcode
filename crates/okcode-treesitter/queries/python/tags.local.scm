@@ -14,3 +14,15 @@
 
 (function_definition
   body: (block . (expression_statement (string) @doc)))
+
+; Call receivers, for the caller index: the same `call` node as upstream's pattern (merged by
+; treesitter.rs), with the receiver when it is a plain name (`self`, a module alias, a local).
+(call
+  function: (attribute
+    object: (identifier) @recv
+    attribute: (identifier) @name)) @reference.call
+
+; A local whose class is known: `x = Foo(...)` → bind x of Foo.
+(assignment
+  left: (identifier) @name
+  right: (call function: (identifier) @of)) @reference.bind

@@ -1210,6 +1210,27 @@ impl Store {
         Ok(out)
     }
 
+    /// The lines where each of `rels` calls `name` (its stored call sites, reduced as they are read:
+    /// only the numbers are kept, never the reference lists).
+    pub fn call_lines_of(&self, rels: &[String], name: &str) -> Result<HashMap<String, HashSet<i64>>> {
+        let mut out = HashMap::new();
+        for chunk in rels.chunks(256) {
+            let reqs: Vec<BatchCall> = chunk.iter().map(|r| self.env_req("get", vec![json!(FILES), json!(r)])).collect();
+            for (rel, got) in chunk.iter().zip(self.db.call_batch(false, reqs)?) {
+                let Ok(row) = got else { continue };
+                let Some(refs) = row.get("references").and_then(Value::as_array) else { continue };
+                let lines: HashSet<i64> = refs
+                    .iter()
+                    .filter(|r| r.get("name").and_then(Value::as_str) == Some(name))
+                    .filter(|r| r.get("kind").and_then(Value::as_str).map_or(true, |k| k == "call"))
+                    .filter_map(|r| r.get("line").and_then(Value::as_i64))
+                    .collect();
+                out.insert(rel.clone(), lines);
+            }
+        }
+        Ok(out)
+    }
+
     // ── the caller index (see workspace/calls.rs) ─────────────────────────
 
     /// Every `callfiles` row: rel → (hash, symbol signature) the file's call rows were resolved from.

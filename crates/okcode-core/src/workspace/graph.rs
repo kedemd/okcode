@@ -763,14 +763,14 @@ impl Workspace {
         let mut out: Vec<(&'static str, bool, Option<String>, usize)> = Vec::with_capacity(raw.len());
         // labels per file are the expensive part: memoise the file-level facts.
         // Call sites of the files with hits, for the `call` flag: from the store (records keep none).
-        let stored_refs: HashMap<String, Vec<Value>> = match &self.store {
+        let stored_lines: HashMap<String, HashSet<i64>> = match &self.store {
             Some(st) => {
                 let mut rels: Vec<String> = raw.iter().map(|h| h.rel.clone()).collect();
                 rels.dedup();
                 let ix = self.read_ix();
                 let rels: Vec<String> = rels.into_iter().filter(|r| ix.files.get(r).is_some_and(|f| f.extra_get("references").is_none())).collect();
                 drop(ix);
-                st.references_of(&rels)?
+                st.call_lines_of(&rels, &q)?
             }
             None => HashMap::new(),
         };
@@ -856,7 +856,7 @@ impl Workspace {
             let call_lines_of = |f: &crate::record::FileRecord| -> HashSet<i64> {
                 let rs = match f.extra_get("references") {
                     Some(Value::Array(a)) => a,
-                    _ => stored_refs.get(&f.rel).cloned().unwrap_or_default(),
+                    _ => return stored_lines.get(&f.rel).cloned().unwrap_or_default(),
                 };
                 rs.iter()
                     .filter(|r| {

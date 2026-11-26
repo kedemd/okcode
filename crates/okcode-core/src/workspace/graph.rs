@@ -918,16 +918,25 @@ impl Workspace {
                 self.calls_sync()?;
                 let mut rels: Vec<String> = raw.iter().map(|h| h.rel.clone()).collect();
                 rels.dedup();
+                // The hit files' own imports (one batched read). Beyond them the labels follow only
+                // imports that BIND `q` (to see whether the target defines it, or re-exports it one hop).
                 let mut map = self.imports_from_links(&st, &rels)?;
-                for _hop in 0..2 {
-                    let next: Vec<String> = map.values().flatten().map(|e| e.to.clone()).filter(|t| !t.is_empty() && !map.contains_key(t)).collect();
-                    if next.is_empty() {
-                        break;
-                    }
-                    map.extend(self.imports_from_links(&st, &next)?);
-                }
-                let mut need: Vec<String> = map.keys().cloned().collect();
-                need.extend(map.values().flatten().map(|e| e.to.clone()).filter(|t| !t.is_empty()));
+                let binds_q = |e: &okcode_analysis::edges::edges::Edge| {
+                    !e.to.is_empty() && (e.name.as_deref() == Some(q.as_str()) || e.names.iter().flatten().any(|n| n.local.as_deref() == Some(q.as_str())))
+                };
+                let targets: Vec<String> = map.values().flatten().filter(|e| binds_q(e)).map(|e| e.to.clone()).filter(|t| !map.contains_key(t)).collect();
+                map.extend(self.imports_from_links(&st, &targets)?);
+                let mut need: Vec<String> = rels.clone();
+                need.extend(targets.iter().cloned());
+                need.extend(targets.iter().filter_map(|t| map.get(t)).flatten().filter(|e| e.reexport && !e.to.is_empty()).map(|e| e.to.clone()));
+                // Go `pkg.Fn()` / Python `mod.fn()`: a module import's target is checked for `q` too.
+                need.extend(
+                    rels.iter()
+                        .filter_map(|r| map.get(r))
+                        .flatten()
+                        .filter(|e| !e.to.is_empty() && matches!(e.kind.as_deref(), Some("import") | Some("modimport")) && e.names.as_ref().map_or(true, |n| n.len() <= 1))
+                        .map(|e| e.to.clone()),
+                );
                 self.ensure_file_symbols(&need)?;
                 label_with(&map);
             }

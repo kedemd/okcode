@@ -426,8 +426,11 @@ fn expand_calls(rows: Vec<Value>) -> Vec<Value> {
 /// A file's resolved imports as `import` rows of the link table (`target` = the imported FILE), so
 /// importers and import-based labels are index lookups, never a whole-workspace edge build.
 fn import_rows(rel: &str, edges: &[Edge]) -> Vec<Value> {
+    // An import that resolved to no file (a package, an unresolved module) feeds neither importers
+    // nor labels: not stored.
     edges
         .iter()
+        .filter(|e| !e.to.is_empty())
         .map(|e| {
             let mut m = Map::new();
             m.insert("kind".into(), json!("import"));
@@ -474,15 +477,14 @@ pub(crate) fn edge_of_row(r: &Value) -> Edge {
 impl Workspace {
     /// The resolved imports of `rels` from the link table (rows kept current by `calls_sync`).
     pub(crate) fn imports_from_links(&self, store: &crate::store::Store, rels: &[String]) -> Result<HashMap<String, Vec<Edge>>> {
-        let mut out: HashMap<String, Vec<Edge>> = HashMap::new();
-        for rel in rels {
-            if out.contains_key(rel) {
-                continue;
-            }
-            let (rows, _) = store.calls_where("file", rel, None)?;
-            out.insert(rel.clone(), rows.iter().filter(|r| is_kind(r, "import")).map(edge_of_row).collect());
-        }
-        Ok(out)
+        let mut want: Vec<String> = rels.to_vec();
+        want.sort();
+        want.dedup();
+        Ok(store
+            .links_of_files(&want)?
+            .into_iter()
+            .map(|(rel, rows)| (rel, rows.iter().filter(|r| is_kind(r, "import")).map(edge_of_row).collect()))
+            .collect())
     }
 
     /// importers(rel) from the link table: (file, line, kind, names, via) — direct importers, then one
@@ -528,7 +530,7 @@ impl Workspace {
 
 /// What a file's rows were resolved FROM: its bytes and the analyser that read them (an analyser
 /// upgrade re-parses without changing the hash, and must re-resolve), plus this resolver's version.
-const RESOLVER_VERSION: &str = "r10";
+const RESOLVER_VERSION: &str = "r11";
 
 /// A doc → code row (docs_links.rs), kept in the same table as the call rows.
 pub(crate) fn is_mention(r: &Value) -> bool {
@@ -768,8 +770,13 @@ impl Workspace {
         let lite: Vec<FileRow> = self.read_ix().files.values().map(super::graph::file_row_lite).collect();
         let resolver = EdgeResolver::new(&lite, &EdgeAccess(self.access.clone()));
         // "Does anything here define this name?" — the store's symbol-name index, each name asked once.
+        // A large build reads every name once (a set of names, no symbols); a small one asks per name.
+        let all_names: Option<HashSet<String>> = if dirty.len() > 1000 { Some(store.symbol_names()?) } else { None };
         let known: std::cell::RefCell<HashMap<String, bool>> = std::cell::RefCell::new(HashMap::new());
         let defined = |name: &str| -> bool {
+            if let Some(all) = &all_names {
+                return all.contains(name);
+            }
             if let Some(&k) = known.borrow().get(name) {
                 return k;
             }

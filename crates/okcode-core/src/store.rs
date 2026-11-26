@@ -1348,6 +1348,55 @@ impl Store {
         Ok(out)
     }
 
+    /// Every link row of each of `rels` (the `file` index), in batches.
+    pub fn links_of_files(&self, rels: &[String]) -> Result<HashMap<String, Vec<Value>>> {
+        let mut out: HashMap<String, Vec<Value>> = HashMap::new();
+        for chunk in rels.chunks(256) {
+            let reqs: Vec<BatchCall> =
+                chunk.iter().map(|r| self.env_req("query", vec![json!(CALLS), json!({ "file": r }), json!({ "index": ["file"], "prefix": [r] })])).collect();
+            for (rel, got) in chunk.iter().zip(self.db.call_batch(false, reqs)?) {
+                let Ok(Value::Array(hits)) = got else { continue };
+                let rows: Vec<Value> = hits
+                    .into_iter()
+                    .filter_map(|mut h| h.get_mut("value").map(Value::take))
+                    .filter(|v| v.get("file").and_then(Value::as_str) == Some(rel.as_str()))
+                    .collect();
+                out.insert(rel.clone(), rows);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every distinct symbol name in the store, read in place (only the names are kept).
+    pub fn symbol_names(&self) -> Result<HashSet<String>> {
+        let mut out: HashSet<String> = HashSet::new();
+        let bad = |e: String| Error::msg(format!("okdb reply: {e}"));
+        let in_place = self.scan_rows_raw(SYMBOLS, &mut |_, p| {
+            let Some(n) = p.map_len().map_err(bad)? else { return Ok(()) };
+            for _ in 0..n {
+                let k = p.str().map_err(bad)?.map(|k| k.into_owned());
+                if k.as_deref() == Some("name") {
+                    if let Some(v) = p.str().map_err(bad)? {
+                        if !out.contains(v.as_ref()) {
+                            out.insert(v.into_owned());
+                        }
+                        continue;
+                    }
+                }
+                p.skip().map_err(bad)?;
+            }
+            Ok(())
+        })?;
+        if !in_place {
+            self.scan_rows(SYMBOLS, |_, v| {
+                if let Some(n) = v.get("name").and_then(Value::as_str) {
+                    out.insert(n.to_string());
+                }
+            })?;
+        }
+        Ok(out)
+    }
+
     /// The stored symbols named `name` (the okdb `name` index), at most `limit`.
     pub fn symbols_named(&self, name: &str, limit: usize) -> Result<(Vec<Value>, bool)> {
         let hits = self.env_call("query", vec![json!(SYMBOLS), json!({ "name": name }), json!({ "index": ["name"], "prefix": [name], "limit": limit + 1 })])?;

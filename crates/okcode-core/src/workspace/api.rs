@@ -22,7 +22,7 @@ pub const METHODS: &[&str] = &[
 ];
 pub const SYNC_METHODS: &[&str] = &["isLibraryPath", "scanWarnings"];
 /// The methods that never read a symbol: they run without loading them.
-const SYMBOL_FREE: &[&str] = &["refresh", "scanWarnings", "sync", "flush", "grep", "isLibraryPath", "glob", "close", "callers", "callees", "coverage", "docs", "subtypes", "supertypes"];
+const SYMBOL_FREE: &[&str] = &["refresh", "scanWarnings", "sync", "flush", "grep", "isLibraryPath", "glob", "close", "callers", "callees", "coverage", "docs", "subtypes", "supertypes", "symbols", "outline", "readFile", "readAt", "impact", "importers", "refs"];
 
 fn arg(args: &[Value], i: usize) -> Value {
     args.get(i).cloned().unwrap_or(Value::Null)
@@ -50,6 +50,7 @@ impl Workspace {
         // Symbols are loaded on first need (see `ensure_symbols`). Every verb gets them except the few
         // that only ever look at files, so a verb that reads symbols can never see an unloaded record.
         if !SYMBOL_FREE.contains(&method) && !self.unindexed {
+            if std::env::var("OKCODE_TRACE_SYMBOLS").is_ok() { eprintln!("TRACE gate {method}"); }
             self.ensure_symbols()?;
         }
         match method {

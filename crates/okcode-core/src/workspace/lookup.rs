@@ -700,7 +700,9 @@ impl Workspace {
         Some(check(&raw))
     }
 
+    /// One record, its symbols loaded (just this file's, if the table is not in memory).
     fn lk_rec(&self, rel: &str) -> Option<FileRecord> {
+        let _ = self.ensure_file_symbols(&[rel.to_string()]);
         self.read_ix().files.get(rel).cloned()
     }
 
@@ -1408,7 +1410,7 @@ impl Workspace {
         if self.unindexed {
             return Ok(json!({"ok": false, "code": "OKCODE_NOT_INDEXED", "reason": self.lk_not_indexed("symbols()").message}));
         }
-        self.ensure_open()?;
+        self.ensure_open_files()?;
         let Some(rel) = self.file_of(file) else {
             // Not explainTarget(): its miss path greps the workspace text.
             let base = base_name(file);
@@ -1478,7 +1480,7 @@ impl Workspace {
             };
             return self.outline_library(&lib, limit, off);
         }
-        self.ensure_open()?;
+        self.ensure_open_files()?;
         let Some(rel) = self.file_of(file) else {
             return Ok(json!({"ok": false, "reason": self.explain_target(file)?}));
         };
@@ -1724,7 +1726,7 @@ impl Workspace {
             };
             return self.read_library(&lib, ReadLibraryOpts { max_lines: Some(max_lines), ..Default::default() });
         }
-        self.ensure_open()?;
+        self.ensure_open_files()?;
         let Some(rel) = self.file_of(file) else { return Ok(json!({"ok": false, "reason": self.explain_target(file)?})) };
         let Some(f) = self.lk_rec(&rel) else { return Ok(json!({"ok": false, "reason": self.explain_target(file)?})) };
         if !f.indexed {
@@ -1782,7 +1784,7 @@ impl Workspace {
             }
             return Ok(got);
         }
-        self.ensure_open()?;
+        self.ensure_open_files()?;
         let Some(rel) = self.file_of(file) else { return Ok(json!({"ok": false, "reason": self.explain_target(file)?})) };
         // Verify BEFORE judging the caller's `at`.
         self.verify(&[rel.clone()], false)?;

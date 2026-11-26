@@ -1323,6 +1323,31 @@ impl Store {
         Ok((rows, false))
     }
 
+    /// The stored symbols of each of `rels` (the `file` index), grouped and in line order — for
+    /// loading a few files' symbols without the whole table.
+    pub fn symbols_of_files(&self, rels: &[String]) -> Result<HashMap<String, Vec<crate::record::Sym>>> {
+        let mut out: HashMap<String, Vec<crate::record::Sym>> = HashMap::new();
+        for chunk in rels.chunks(256) {
+            let reqs: Vec<BatchCall> =
+                chunk.iter().map(|r| self.env_req("query", vec![json!(SYMBOLS), json!({ "file": r }), json!({ "index": ["file"], "prefix": [r] })])).collect();
+            for (rel, got) in chunk.iter().zip(self.db.call_batch(false, reqs)?) {
+                let Ok(Value::Array(hits)) = got else { continue };
+                let mut list: Vec<crate::record::Sym> = hits
+                    .into_iter()
+                    .filter_map(|mut h| h.get_mut("value").map(Value::take))
+                    .filter(|v| v.get("file").and_then(Value::as_str) == Some(rel.as_str()))
+                    .map(|v| crate::record::Sym::from_value(v, Some(rel)))
+                    .collect();
+                list.sort_by(|x, y| match (x.line_start(), y.line_start()) {
+                    (Some(p), Some(q)) => p.partial_cmp(&q).unwrap_or(std::cmp::Ordering::Equal),
+                    _ => std::cmp::Ordering::Equal,
+                });
+                out.insert(rel.clone(), list);
+            }
+        }
+        Ok(out)
+    }
+
     /// The stored symbols named `name` (the okdb `name` index), at most `limit`.
     pub fn symbols_named(&self, name: &str, limit: usize) -> Result<(Vec<Value>, bool)> {
         let hits = self.env_call("query", vec![json!(SYMBOLS), json!({ "name": name }), json!({ "index": ["name"], "prefix": [name], "limit": limit + 1 })])?;

@@ -416,9 +416,112 @@ fn expand_calls(rows: Vec<Value>) -> Vec<Value> {
     rows.iter().filter(|r| is_kind(r, "call")).flat_map(expand).collect()
 }
 
+/// A file's resolved imports as `import` rows of the link table (`target` = the imported FILE), so
+/// importers and import-based labels are index lookups, never a whole-workspace edge build.
+fn import_rows(rel: &str, edges: &[Edge]) -> Vec<Value> {
+    edges
+        .iter()
+        .map(|e| {
+            let mut m = Map::new();
+            m.insert("kind".into(), json!("import"));
+            m.insert("file".into(), json!(rel));
+            m.insert("line".into(), json!(e.line));
+            m.insert("name".into(), json!(e.name.clone().unwrap_or_default()));
+            if !e.to.is_empty() {
+                m.insert("target".into(), json!(e.to));
+            }
+            m.insert("status".into(), json!(if e.to.is_empty() { "external" } else { "resolved" }));
+            m.insert("via".into(), json!(e.kind));
+            if let Some(f) = &e.from {
+                m.insert("from".into(), json!(f));
+            }
+            if e.reexport {
+                m.insert("reexport".into(), json!(true));
+            }
+            if let Some(ns) = &e.names {
+                m.insert("names".into(), Value::Array(ns.iter().map(|n| json!([n.local, n.imported])).collect()));
+            }
+            Value::Object(m)
+        })
+        .collect()
+}
+
+/// An `import` row back as the edge it was written from.
+pub(crate) fn edge_of_row(r: &Value) -> Edge {
+    let s = |k: &str| r.get(k).and_then(Value::as_str).map(String::from);
+    Edge {
+        from: s("from"),
+        to: s("target").unwrap_or_default(),
+        name: s("name").filter(|n| !n.is_empty()),
+        line: r.get("line").and_then(Value::as_i64),
+        kind: s("via"),
+        reexport: r.get("reexport").and_then(Value::as_bool).unwrap_or(false),
+        names: r.get("names").and_then(Value::as_array).map(|a| {
+            a.iter()
+                .map(|p| okcode_analysis::edges::edges::Name { local: p[0].as_str().map(String::from), imported: p[1].as_str().map(String::from) })
+                .collect()
+        }),
+    }
+}
+
+impl Workspace {
+    /// The resolved imports of `rels` from the link table (rows kept current by `calls_sync`).
+    pub(crate) fn imports_from_links(&self, store: &crate::store::Store, rels: &[String]) -> Result<HashMap<String, Vec<Edge>>> {
+        let mut out: HashMap<String, Vec<Edge>> = HashMap::new();
+        for rel in rels {
+            if out.contains_key(rel) {
+                continue;
+            }
+            let (rows, _) = store.calls_where("file", rel, None)?;
+            out.insert(rel.clone(), rows.iter().filter(|r| is_kind(r, "import")).map(edge_of_row).collect());
+        }
+        Ok(out)
+    }
+
+    /// importers(rel) from the link table: (file, line, kind, names, via) — direct importers, then one
+    /// re-export hop (an importer of a file that re-exports `rel`, for that name), as the edge index does.
+    pub(crate) fn importers_from_links(&self, store: &crate::store::Store, rel: &str) -> Result<Vec<(String, Option<i64>, Option<String>, Option<Vec<okcode_analysis::edges::edges::Name>>, Option<String>)>> {
+        let order: HashMap<String, usize> = self.read_ix().files.keys().enumerate().map(|(i, k)| (k.clone(), i)).collect();
+        let direct = |target: &str| -> Result<Vec<(String, Edge)>> {
+            let (rows, _) = store.calls_where("target", target, None)?;
+            let mut v: Vec<(String, Edge)> = rows
+                .iter()
+                .filter(|r| is_kind(r, "import"))
+                .map(|r| (r.get("file").and_then(Value::as_str).unwrap_or("").to_string(), edge_of_row(r)))
+                .collect();
+            v.sort_by_key(|(f, e)| (order.get(f).copied().unwrap_or(usize::MAX), e.line.unwrap_or(0)));
+            Ok(v)
+        };
+        let mut out = Vec::new();
+        let mut seen: HashSet<(String, Option<i64>, Option<String>)> = HashSet::new();
+        let first = direct(rel)?;
+        for (f, e) in &first {
+            if seen.insert((f.clone(), e.line, None)) {
+                out.push((f.clone(), e.line, e.kind.clone(), e.names.clone(), None));
+            }
+        }
+        for (f, e) in &first {
+            if !e.reexport {
+                continue;
+            }
+            for (g, imp) in direct(f)? {
+                if let (Some(en), Some(names)) = (&e.name, &imp.names) {
+                    if !en.is_empty() && !names.iter().any(|n| n.imported.as_deref() == Some(en)) {
+                        continue;
+                    }
+                }
+                if seen.insert((g.clone(), imp.line, Some(f.clone()))) {
+                    out.push((g, imp.line, imp.kind.clone(), imp.names.clone(), Some(f.clone())));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// What a file's rows were resolved FROM: its bytes and the analyser that read them (an analyser
 /// upgrade re-parses without changing the hash, and must re-resolve), plus this resolver's version.
-const RESOLVER_VERSION: &str = "r8";
+const RESOLVER_VERSION: &str = "r9";
 
 /// A doc → code row (docs_links.rs), kept in the same table as the call rows.
 pub(crate) fn is_mention(r: &Value) -> bool {
@@ -558,69 +661,103 @@ impl Workspace {
         let Some(store) = self.store.clone() else { return Ok(json!({ "resolved": 0 })) };
         let _one = self.calls.sync.lock().unwrap_or_else(|e| e.into_inner());
         let done = store.callfiles()?;
-        let (cur, mut dirty, removed, moved): (HashMap<String, (String, String)>, Vec<String>, Vec<String>, Vec<String>) = {
+        // What needs resolving is decided by VERSION alone (bytes, analyser, resolver): no symbols are
+        // needed for that, and a store whose rows were written before its symbols were loaded is not
+        // mistaken for a store whose every file moved.
+        let (mut dirty, removed): (Vec<String>, Vec<String>) = {
             let ix = self.read_ix();
-            // A record whose symbols are not loaded is as it was stored: its signature is the stored one.
-            let cur: HashMap<String, (String, String)> = ix
+            let dirty: Vec<String> = ix
                 .files
                 .values()
-                .filter(|f| f.indexed)
-                .map(|f| {
-                    let sig = if f.syms_pending { done.get(&f.rel).map(|d| d.1.clone()).unwrap_or_default() } else { sig_of(f) };
-                    (f.rel.clone(), (version_of(f), sig))
-                })
+                .filter(|f| f.indexed && done.get(&f.rel).map_or(true, |d| d.0 != version_of(f)))
+                .map(|f| f.rel.clone())
                 .collect();
-            let mut dirty = Vec::new();
-            let mut moved = Vec::new();
-            for f in ix.files.values().filter(|f| f.indexed) {
-                let now = &cur[&f.rel];
-                match done.get(&f.rel) {
-                    Some(was) if was == now => {}
-                    Some(was) => {
-                        dirty.push(f.rel.clone());
-                        if was.1 != now.1 {
-                            moved.push(f.rel.clone());
-                        }
-                    }
-                    None => {
-                        dirty.push(f.rel.clone());
-                        moved.push(f.rel.clone());
-                    }
-                }
-            }
-            let removed: Vec<String> = done.keys().filter(|r| !cur.contains_key(*r)).cloned().collect();
-            (cur, dirty, removed, moved)
+            let removed: Vec<String> = done.keys().filter(|r| !ix.files.get(*r).is_some_and(|f| f.indexed)).cloned().collect();
+            (dirty, removed)
         };
         if dirty.is_empty() && removed.is_empty() {
             return Ok(json!({ "resolved": 0 }));
         }
-        // Files whose resolution may read what moved: those that called into it, and its importers.
-        // A first build (nothing done yet) resolves everything anyway.
-        if !done.is_empty() {
+        // The files being resolved need their symbols (signatures, definitions): just theirs.
+        self.ensure_file_symbols(&dirty)?;
+        // The signature of each file being resolved, now that its symbols are here. A file "moved" when
+        // its symbols differ from what its rows were resolved against (new files too; an unknown stored
+        // signature — rows written by an older okcode — counts as unchanged: the version decides those).
+        let mut cur: HashMap<String, (String, String)> = HashMap::new();
+        let mut moved: Vec<String> = Vec::new();
+        {
+            let ix = self.read_ix();
+            for rel in &dirty {
+                let Some(f) = ix.files.get(rel) else { continue };
+                let sig = sig_of(f);
+                match done.get(rel) {
+                    None => moved.push(rel.clone()),
+                    Some(d) if !d.1.is_empty() && d.1 != sig => moved.push(rel.clone()),
+                    _ => {}
+                }
+                cur.insert(rel.clone(), (version_of(f), sig));
+            }
+        }
+        // Files whose resolution may read what moved, found through the link table's indexes (no edge
+        // index is built): rows that resolved INTO it (target), rows that could not bind one of its
+        // names before (name: a new definition makes them resolvable), docs linking to it.
+        if !done.is_empty() && (!moved.is_empty() || !removed.is_empty()) {
             let mut extra: HashSet<String> = HashSet::new();
+            let names_of: HashMap<String, Vec<String>> = {
+                let ix = self.read_ix();
+                moved
+                    .iter()
+                    .filter_map(|r| {
+                        let f = ix.files.get(r)?;
+                        let mut n: Vec<String> = f.symbols.iter().filter_map(|s| s.name().map(String::from)).collect();
+                        n.sort();
+                        n.dedup();
+                        n.truncate(500);
+                        Some((r.clone(), n))
+                    })
+                    .collect()
+            };
             for rel in moved.iter().chain(removed.iter()) {
                 let (rows, _) = store.calls_where_prefix("target", &format!("{rel}#"))?;
                 extra.extend(rows.iter().filter_map(|r| r.get("file").and_then(Value::as_str).map(String::from)));
-                // docs linking to the file itself (resolved: target; broken until it appeared: name)
                 for field in ["target", "name"] {
                     let (rows, _) = store.calls_where(field, rel, None)?;
                     extra.extend(rows.iter().filter(|r| is_mention(r)).filter_map(|r| r.get("file").and_then(Value::as_str).map(String::from)));
                 }
-            }
-            if !moved.is_empty() || !removed.is_empty() {
-                self.with_edges(|edges| {
-                    for rel in moved.iter().chain(removed.iter()) {
-                        extra.extend(edges.importers_of(rel).iter().map(|i| i.file.clone()));
-                    }
-                });
+                for n in names_of.get(rel).into_iter().flatten() {
+                    let (rows, _) = store.calls_where("name", n, None)?;
+                    extra.extend(
+                        rows.iter()
+                            .filter(|r| r.get("status").and_then(Value::as_str) != Some("resolved"))
+                            .filter_map(|r| r.get("file").and_then(Value::as_str).map(String::from)),
+                    );
+                }
             }
             let have: HashSet<String> = dirty.iter().cloned().collect();
-            dirty.extend(extra.into_iter().filter(|r| !have.contains(r) && cur.contains_key(r)));
+            let extra: Vec<String> = extra.into_iter().filter(|r| !have.contains(r)).collect();
+            self.ensure_file_symbols(&extra)?;
+            let ix = self.read_ix();
+            for r in extra {
+                if have.contains(&r) {
+                    continue;
+                }
+                if let Some(f) = ix.files.get(&r).filter(|f| f.indexed) {
+                    cur.insert(r.clone(), (version_of(f), sig_of(f)));
+                    dirty.push(r);
+                }
+            }
         }
         let total = dirty.len();
-        // Resolving reads every file's symbols (definitions, classes, re-exports): only now are they needed.
-        self.ensure_symbols()?;
         // The workspace's resolution context, once; edges are then resolved per chunk (never all held).
+        // Edge resolution reads symbols only for Java/C# type indexes and okjs components: load just those.
+        let typed: Vec<String> = self
+            .read_ix()
+            .files
+            .values()
+            .filter(|f| f.lang == "java" || f.lang == "csharp" || okcode_analysis::okjs::matches(&f.rel))
+            .map(|f| f.rel.clone())
+            .collect();
+        self.ensure_file_symbols(&typed)?;
         let lite: Vec<FileRow> = self.read_ix().files.values().map(super::graph::file_row_lite).collect();
         let resolver = EdgeResolver::new(&lite, &EdgeAccess(self.access.clone()));
         for chunk in dirty.chunks(SYNC_CHUNK) {
@@ -650,6 +787,12 @@ impl Workspace {
                         edges.insert(t, e);
                     }
                 }
+                // Resolution reads the symbols of these files and the files they import from.
+                let mut need: Vec<String> = edges.keys().cloned().collect();
+                need.extend(edges.values().flatten().map(|e| e.to.clone()).filter(|t| !t.is_empty()));
+                drop(ix);
+                self.ensure_file_symbols(&need)?;
+                let ix = self.read_ix();
                 let ctx = Ctx { files: &ix.files, edges: &edges };
                 chunk
                     .iter()
@@ -660,7 +803,9 @@ impl Workspace {
                             Some(Value::Array(a)) => a,
                             _ => stored.remove(rel).unwrap_or_default(),
                         };
-                        Some((rel.clone(), ctx.rows_of(f, refs), cur.get(rel).cloned().unwrap_or_default()))
+                        let mut rows = ctx.rows_of(f, refs);
+                        rows.extend(import_rows(rel, edges.get(rel).map(Vec::as_slice).unwrap_or(&[])));
+                        Some((rel.clone(), rows, cur.get(rel).cloned().unwrap_or_default()))
                     })
                     .collect()
             };
@@ -984,7 +1129,7 @@ impl Workspace {
         if self.unindexed {
             return Err(Error::code("OKCODE_NOT_INDEXED", format!("workspace \"{}\" is not indexed — impact needs an index", self.id)));
         }
-        self.ensure_open()?;
+        self.ensure_open_files()?;
         let store = self.store.clone().ok_or_else(|| Error::msg("impact needs a store"))?;
         let since = o.since.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| "HEAD".to_string());
         let diff = match &o.diff {
@@ -1008,6 +1153,7 @@ impl Workspace {
         // The changed files as they are now (re-ingested if they moved), then their call rows.
         let rels: Vec<String> = ranges.keys().cloned().collect();
         self.verify(&rels, false)?;
+        self.ensure_file_symbols(&rels)?;
         self.calls_sync()?;
         let mut changed: Vec<Value> = Vec::new();
         let mut seeds: Vec<(String, String)> = Vec::new();

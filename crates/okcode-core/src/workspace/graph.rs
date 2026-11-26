@@ -254,6 +254,21 @@ pub(crate) fn file_row(f: &crate::record::FileRecord) -> FileRow {
     }
 }
 
+/// The forward edges a label reads: the whole edge index, or the link-table rows of the files at hand.
+pub(crate) trait ImportsOf {
+    fn imports_of(&self, rel: &str) -> &[okcode_analysis::edges::edges::Edge];
+}
+impl ImportsOf for EdgeIndex<EdgeAccess> {
+    fn imports_of(&self, rel: &str) -> &[okcode_analysis::edges::edges::Edge] {
+        EdgeIndex::imports_of(self, rel)
+    }
+}
+impl ImportsOf for HashMap<String, Vec<okcode_analysis::edges::edges::Edge>> {
+    fn imports_of(&self, rel: &str) -> &[okcode_analysis::edges::edges::Edge] {
+        self.get(rel).map(Vec::as_slice).unwrap_or(&[])
+    }
+}
+
 /// `file_row` for an `EdgeResolver`'s context: imports only where module trees need them (Rust).
 pub(crate) fn file_row_lite(f: &crate::record::FileRecord) -> FileRow {
     let mut r = file_row(f);
@@ -696,7 +711,7 @@ impl Workspace {
         if self.unindexed {
             return Err(not_indexed(self, "finding uses"));
         }
-        self.ensure_open()?;
+        self.ensure_open_files()?;
         // isSecret as well as the flag: a store written under older rules can still hold `indexed: true`.
         let want: Vec<String> =
             self.read_ix().files.values().filter(|f| f.indexed && !okcode_analysis::is_secret(&f.rel)).map(|f| f.rel.clone()).collect();
@@ -718,6 +733,13 @@ impl Workspace {
         let mut scan_capped = false;
         // Only files that can contain `q` are read (a facade-side superset), then batch by batch.
         let (want, narrowed) = self.prefilter(want, &q, false);
+        // The scan attributes each hit to its enclosing symbol: those files' symbols, or all when no
+        // prefilter narrowed the universe.
+        if narrowed {
+            self.ensure_file_symbols(&want)?;
+        } else {
+            self.ensure_symbols()?;
+        }
         self.each_text(&want, narrowed, &mut |f, content| {
             if !content.contains(q.as_str()) {
                 return true;
@@ -774,7 +796,9 @@ impl Workspace {
             }
             None => HashMap::new(),
         };
-        self.with_edges(|edges| {
+        // The labels read imports and definitions of the hit files and what they import: with a store,
+        // those come from the link table for just those files; without one, from the edge index.
+        let mut label_with = |edges: &dyn ImportsOf| {
             let ix = self.read_ix();
             let file_defines = |rel: &str, name: &str| ix.files.get(rel).map(|t| t.symbols.iter().any(|s| s.name() == Some(name))).unwrap_or(false);
             // `imported`: some resolved edge out of this file binds `q` to a name the TARGET defines;
@@ -888,7 +912,27 @@ impl Workspace {
                 };
                 out.push((label, ff.call_lines.contains(&(h.ln as i64)), at, hi));
             }
-        });
+        };
+        match self.store.clone() {
+            Some(st) => {
+                self.calls_sync()?;
+                let mut rels: Vec<String> = raw.iter().map(|h| h.rel.clone()).collect();
+                rels.dedup();
+                let mut map = self.imports_from_links(&st, &rels)?;
+                for _hop in 0..2 {
+                    let next: Vec<String> = map.values().flatten().map(|e| e.to.clone()).filter(|t| !t.is_empty() && !map.contains_key(t)).collect();
+                    if next.is_empty() {
+                        break;
+                    }
+                    map.extend(self.imports_from_links(&st, &next)?);
+                }
+                let mut need: Vec<String> = map.keys().cloned().collect();
+                need.extend(map.values().flatten().map(|e| e.to.clone()).filter(|t| !t.is_empty()));
+                self.ensure_file_symbols(&need)?;
+                label_with(&map);
+            }
+            None => self.with_edges(|e| label_with(e)),
+        }
         // Definitions' own files and importers first: a STABLE sort, ties keep file/line order.
         let rank = |v: &(&'static str, bool, Option<String>, usize)| match v.0 {
             "local" => 0,
@@ -947,10 +991,35 @@ impl Workspace {
         if self.unindexed {
             return Err(not_indexed(self, "finding importers"));
         }
-        self.ensure_open()?;
+        self.ensure_open_files()?;
         let Some(rel) = self.file_of(file) else {
             return Ok(json!({ "ok": false, "reason": self.graph_explain_target(file)? }));
         };
+        // With a store, importers are rows of the link table (an index lookup); without one, the edge index.
+        if let Some(st) = self.store.clone() {
+            self.calls_sync()?;
+            let hits: Vec<Value> = self
+                .importers_from_links(&st, &rel)?
+                .into_iter()
+                .map(|(f, line, kind, names, via)| {
+                    let mut m = Map::new();
+                    m.insert("file".into(), json!(f));
+                    m.insert("line".into(), json!(line));
+                    m.insert("kind".into(), json!(kind));
+                    if let Some(n) = names_json(&names) {
+                        m.insert("names".into(), n);
+                    }
+                    m.insert("via".into(), json!(via));
+                    Value::Object(m)
+                })
+                .collect();
+            let off = o.offset;
+            let n = pos(o.limit, 40);
+            let page: Vec<Value> = hits.iter().skip(off).take(n).cloned().collect();
+            let (truncated, next) = paging(hits.len(), off, page.len());
+            return Ok(json!({ "ok": true, "file": rel, "total": hits.len(), "offset": off, "truncated": truncated, "next": next, "importers": page }));
+        }
+        self.ensure_symbols()?;
         let hits: Vec<Value> = self.with_edges(|edges| {
             edges
                 .importers_of(&rel)

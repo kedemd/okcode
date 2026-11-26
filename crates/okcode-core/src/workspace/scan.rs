@@ -900,12 +900,38 @@ impl Workspace {
         self.refresh(RefreshOpts::default())
     }
 
+    /// Bring the stored symbols of just these records into memory (those still `syms_pending`): a verb
+    /// about a few files never loads the whole symbol table.
+    pub fn ensure_file_symbols(&self, rels: &[String]) -> Result<()> {
+        let want: Vec<String> = {
+            let ix = self.read_ix();
+            if !ix.symbols_pending {
+                return Ok(());
+            }
+            rels.iter().filter(|r| ix.files.get(*r).is_some_and(|f| f.syms_pending)).cloned().collect()
+        };
+        if want.is_empty() {
+            return Ok(());
+        }
+        let Some(store) = self.store.clone() else { return Ok(()) };
+        let mut got = store.symbols_of_files(&want)?;
+        let mut ix = self.write_ix();
+        for rel in &want {
+            if let Some(f) = ix.files.get_mut(rel).filter(|f| f.syms_pending) {
+                f.symbols = got.remove(rel).unwrap_or_default().into();
+                f.syms_pending = false;
+            }
+        }
+        Ok(())
+    }
+
     /// Bring the stored symbols of every record still marked `syms_pending` into memory, once. A
     /// record re-ingested meanwhile already has its fresh symbols and is left alone.
     pub fn ensure_symbols(&self) -> Result<()> {
         if !self.read_ix().symbols_pending {
             return Ok(());
         }
+        if std::env::var("OKCODE_TRACE_SYMBOLS").is_ok() { eprintln!("TRACE ensure_symbols\n{}", std::backtrace::Backtrace::force_capture()); }
         let _one = self.symbols_load.lock().unwrap_or_else(|e| e.into_inner());
         if !self.read_ix().symbols_pending {
             return Ok(());

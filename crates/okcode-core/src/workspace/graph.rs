@@ -225,7 +225,7 @@ fn names_json(n: &Option<Vec<Name>>) -> Option<Value> {
 }
 
 /// The edges crate's input row for a record.
-fn file_row(f: &crate::record::FileRecord) -> FileRow {
+pub(crate) fn file_row(f: &crate::record::FileRecord) -> FileRow {
     FileRow {
         rel: f.rel.clone(),
         lang: Some(f.lang.clone()),
@@ -244,6 +244,7 @@ fn file_row(f: &crate::record::FileRecord) -> FileRow {
         symbols: f
             .symbols
             .iter()
+            .filter(|s| okcode_analysis::edges::edges::symbol_feeds_edges(s.kind().unwrap_or("")))
             .map(|s| Symbol {
                 kind: s.kind().unwrap_or_default().to_string(),
                 name: s.name().unwrap_or_default().to_string(),
@@ -251,6 +252,15 @@ fn file_row(f: &crate::record::FileRecord) -> FileRow {
             })
             .collect(),
     }
+}
+
+/// `file_row` for an `EdgeResolver`'s context: imports only where module trees need them (Rust).
+pub(crate) fn file_row_lite(f: &crate::record::FileRecord) -> FileRow {
+    let mut r = file_row(f);
+    if f.lang != "rust" {
+        r.imports = Vec::new();
+    }
+    r
 }
 
 fn truthy(v: &Value) -> bool {
@@ -357,6 +367,8 @@ impl Workspace {
     /// bridge); the edges mutex is only taken briefly to read or install the finished index.
     /// Two racing callers may both build; the newest generation wins.
     pub(crate) fn with_edges<R>(&self, f: impl FnOnce(&EdgeIndex<EdgeAccess>) -> R) -> R {
+        // The rows read symbols (types, packages, components): never build from unloaded records.
+        let _ = self.ensure_symbols();
         let gen = self.read_ix().generation;
         let prior = self.graph.edges.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(c) = prior.as_ref().filter(|c| c.gen == gen) {

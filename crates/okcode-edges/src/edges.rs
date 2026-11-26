@@ -673,6 +673,12 @@ struct JavaIndex {
     by_package: HashMap<String, Vec<String>>,
 }
 
+/// A symbol kind the edge index reads (type indexes, packages/namespaces, JSX tags): a file row only
+/// needs these (functions and methods, the bulk, never feed resolution).
+pub fn symbol_feeds_edges(kind: &str) -> bool {
+    kind == "module" || kind == "component" || is_type_kind(kind)
+}
+
 fn is_type_kind(k: &str) -> bool {
     matches!(k, "class" | "interface" | "enum")
 }
@@ -948,6 +954,56 @@ fn sym_sig(f: &FileRow) -> u64 {
         s.parent.hash(&mut h);
     }
     h.finish()
+}
+
+/// The resolution context of a whole workspace WITHOUT its edges: the set of paths, the configs, the
+/// JSX component tags and the Rust module trees. Edges are then resolved one file at a time, on
+/// demand (`resolve`), so a caller that needs the edges of a few files at a time (the call graph's
+/// bulk build) never holds every file's edges. The rows it is built from need imports only for Rust
+/// files (module trees) and only the symbols `symbol_feeds_edges` keeps.
+pub struct EdgeResolver {
+    index: HashSet<String>,
+    cfg: Configs,
+    tags: HashMap<String, String>,
+    rust_trees: HashMap<String, Rc<RustTree>>,
+}
+
+impl EdgeResolver {
+    pub fn new(files: &[FileRow], access: &dyn Access) -> EdgeResolver {
+        let index: HashSet<String> = files.iter().map(|f| f.rel.clone()).collect();
+        let by_rel: HashMap<&str, &FileRow> = files.iter().map(|f| (f.rel.as_str(), f)).collect();
+        let (tsconfigs, go_modules, py_roots, php_roots) = read_configs(files, access);
+        let mut tags = HashMap::new();
+        for f in files {
+            for s in &f.symbols {
+                if s.kind == "component" && no_parent(s) {
+                    tags.insert(s.name.clone(), f.rel.clone());
+                }
+            }
+        }
+        let mut rust_trees: HashMap<String, Rc<RustTree>> = HashMap::new();
+        for c in find_rust_crates(files, &index) {
+            let tree = Rc::new(build_rust_module_tree(&c, &by_rel, &index));
+            for file in tree.file_to_path.keys() {
+                rust_trees.insert(file.clone(), tree.clone());
+            }
+        }
+        let cfg = Configs {
+            tsconfigs,
+            go_modules,
+            py_roots,
+            php_roots,
+            java: build_java_index(files),
+            csharp: build_csharp_index(files),
+            c_roots: compute_c_include_roots(files, &index),
+        };
+        EdgeResolver { index, cfg, tags, rust_trees }
+    }
+
+    /// One file's forward edges (`f` with its full imports; `files` = the rows the resolver was built from).
+    pub fn resolve(&self, f: &FileRow, files: &[FileRow]) -> Vec<Edge> {
+        resolve_file(f, &self.index, &self.cfg, files, &self.tags, &self.rust_trees)
+    }
 }
 
 #[derive(Clone)]

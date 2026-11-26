@@ -24,7 +24,7 @@ use super::Workspace;
 use crate::error::{Error, Result};
 use crate::record::{FileRecord, JsObj, Sym};
 use crate::workspace::graph::EdgeAccess;
-use okcode_analysis::edges::edges::EdgeIndex;
+use okcode_analysis::edges::edges::{Edge, EdgeIndex, EdgeResolver, FileRow};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -81,9 +81,24 @@ impl Default for CallersOpts {
 /// A call's resolution: (status, via, target `rel#path`).
 type Resolved = (&'static str, &'static str, Option<String>);
 
+/// The forward edges a resolution reads: the whole index (`EdgeIndex`) or just the files at hand.
+trait Imports {
+    fn imports_of(&self, rel: &str) -> &[Edge];
+}
+impl Imports for EdgeIndex<EdgeAccess> {
+    fn imports_of(&self, rel: &str) -> &[Edge] {
+        EdgeIndex::imports_of(self, rel)
+    }
+}
+impl Imports for HashMap<String, Vec<Edge>> {
+    fn imports_of(&self, rel: &str) -> &[Edge] {
+        self.get(rel).map(Vec::as_slice).unwrap_or(&[])
+    }
+}
+
 struct Ctx<'a> {
     files: &'a indexmap::IndexMap<String, FileRecord>,
-    edges: &'a EdgeIndex<EdgeAccess>,
+    edges: &'a dyn Imports,
 }
 
 fn is_top(s: &Sym) -> bool {
@@ -234,7 +249,7 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn binding_is(&self, e: &okcode_analysis::edges::edges::Edge, local: &str) -> bool {
+    fn binding_is(&self, e: &Edge, local: &str) -> bool {
         if let Some(n) = e.names.as_ref().and_then(|n| n.first()) {
             if n.local.as_deref() == Some(local) {
                 return true;
@@ -349,7 +364,7 @@ fn expand_all(rows: Vec<Value>) -> Vec<Value> {
 
 /// What a file's rows were resolved FROM: its bytes and the analyser that read them (an analyser
 /// upgrade re-parses without changing the hash, and must re-resolve), plus this resolver's version.
-const RESOLVER_VERSION: &str = "r2";
+const RESOLVER_VERSION: &str = "r6";
 fn version_of(f: &FileRecord) -> String {
     format!("{}|{}|{RESOLVER_VERSION}", f.hash.as_deref().unwrap_or(""), f.analyzer_version.as_deref().unwrap_or(""))
 }
@@ -500,17 +515,22 @@ impl Workspace {
                 let (rows, _) = store.calls_where_prefix("target", &format!("{rel}#"))?;
                 extra.extend(rows.iter().filter_map(|r| r.get("file").and_then(Value::as_str).map(String::from)));
             }
-            self.with_edges(|edges| {
-                for rel in moved.iter().chain(removed.iter()) {
-                    extra.extend(edges.importers_of(rel).iter().map(|i| i.file.clone()));
-                }
-            });
+            if !moved.is_empty() || !removed.is_empty() {
+                self.with_edges(|edges| {
+                    for rel in moved.iter().chain(removed.iter()) {
+                        extra.extend(edges.importers_of(rel).iter().map(|i| i.file.clone()));
+                    }
+                });
+            }
             let have: HashSet<String> = dirty.iter().cloned().collect();
             dirty.extend(extra.into_iter().filter(|r| !have.contains(r) && cur.contains_key(r)));
         }
         let total = dirty.len();
         // Resolving reads every file's symbols (definitions, classes, re-exports): only now are they needed.
         self.ensure_symbols()?;
+        // The workspace's resolution context, once; edges are then resolved per chunk (never all held).
+        let lite: Vec<FileRow> = self.read_ix().files.values().map(super::graph::file_row_lite).collect();
+        let resolver = EdgeResolver::new(&lite, &EdgeAccess(self.access.clone()));
         for chunk in dirty.chunks(SYNC_CHUNK) {
             // Call sites: a freshly parsed record carries its own; the rest are read from the store.
             let need: Vec<String> = {
@@ -518,9 +538,26 @@ impl Workspace {
                 chunk.iter().filter(|r| ix.files.get(*r).is_some_and(|f| f.extra_get("references").is_none())).cloned().collect()
             };
             let mut stored = store.references_of(&need)?;
-            let batch: Vec<(String, Vec<Value>, (String, String))> = self.with_edges(|edges| {
+            let batch: Vec<(String, Vec<Value>, (String, String))> = {
                 let ix = self.read_ix();
-                let ctx = Ctx { files: &ix.files, edges };
+                // This chunk's edges, plus one hop of their targets (re-exports are followed one hop).
+                let mut edges: HashMap<String, Vec<Edge>> = HashMap::new();
+                for rel in chunk {
+                    if let Some(f) = ix.files.get(rel) {
+                        edges.insert(rel.clone(), resolver.resolve(&super::graph::file_row(f), &lite));
+                    }
+                }
+                let hop: Vec<String> = edges.values().flatten().map(|e| e.to.clone()).filter(|t| !t.is_empty() && !edges.contains_key(t)).collect();
+                for t in hop {
+                    if edges.contains_key(&t) {
+                        continue;
+                    }
+                    if let Some(f) = ix.files.get(&t) {
+                        let e = resolver.resolve(&super::graph::file_row(f), &lite);
+                        edges.insert(t, e);
+                    }
+                }
+                let ctx = Ctx { files: &ix.files, edges: &edges };
                 chunk
                     .iter()
                     .filter_map(|rel| {
@@ -532,7 +569,7 @@ impl Workspace {
                         Some((rel.clone(), ctx.rows_of(f, refs), cur.get(rel).cloned().unwrap_or_default()))
                     })
                     .collect()
-            });
+            };
             store.calls_replace(&batch, &[])?;
         }
         store.calls_replace(&[], &removed)?;

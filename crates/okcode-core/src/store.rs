@@ -2668,6 +2668,57 @@ impl Store {
         Ok(Value::Null)
     }
 
+    /// Wait until every profile's indexer has embedded everything written so far, however long that
+    /// takes while it makes progress. Each wait is one okdb flush (`timeoutMs`); on its timeout the
+    /// error's cursor/head tell whether the indexer advanced: it did → wait again; it did not → stop,
+    /// with okdb's own reason (`waiting`: an embedder not running, a missing registration, …).
+    /// Ok: per profile `{ name, done: true }`; Err: the stall, with `details` { profile, cursor, head, waiting }.
+    /// `stall_ms`: how long without the cursor advancing counts as stalled (one embed request may
+    /// outlast a single wait, so a single wait is not enough to say so).
+    pub fn settle_all(&self, each_ms: u64, stall_ms: u64, progress: &dyn Fn(&str, u64, u64)) -> Result<Value> {
+        let mut out = Vec::new();
+        for p in self.snapshot_profiles() {
+            let Some(scoped) = &p.scoped else { continue };
+            let mut last: Option<u64> = None;
+            let mut since = std::time::Instant::now();
+            loop {
+                match self.api_call("indexer", scoped, "flush", vec![json!({ "timeoutMs": each_ms })]) {
+                    Ok(_) => {
+                        out.push(json!({ "name": p.name, "done": true }));
+                        break;
+                    }
+                    Err(e) if e.code.as_deref() == Some("INDEXER_FLUSH_TIMEOUT") => {
+                        let d = e.extra.get("details").cloned().unwrap_or(Value::Null);
+                        let cursor = d.get("cursor").and_then(Value::as_u64).unwrap_or(0);
+                        let head = d.get("head").and_then(Value::as_u64).unwrap_or(0);
+                        progress(&p.name, cursor, head);
+                        if last.map_or(true, |l| cursor > l) {
+                            since = std::time::Instant::now();
+                        } else if since.elapsed().as_millis() as u64 >= stall_ms {
+                            let why = d.get("waiting").filter(|w| !w.is_null()).map(|w| {
+                                let r = w.get("reason").and_then(Value::as_str).unwrap_or("");
+                                let m = w.get("error").and_then(Value::as_str).unwrap_or("");
+                                if m.is_empty() { r.to_string() } else { format!("{r}: {m}") }
+                            });
+                            return Err(Error::code(
+                                "OKCODE_EMBEDDING_STALLED",
+                                format!(
+                                    "embedding profile \"{}\" stopped making progress at {cursor} of {head}{}",
+                                    p.name,
+                                    why.map(|w| format!(" — {w}")).unwrap_or_default()
+                                ),
+                            )
+                            .with("details", json!({ "profile": p.name, "cursor": cursor, "head": head, "waiting": d.get("waiting").cloned().unwrap_or(Value::Null) })));
+                        }
+                        last = Some(cursor);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(Value::Array(out))
+    }
+
     /// Semantic search in one profile's pipeline. Returns FILE locations
     /// `[{ file, hash, score, chunkHash, start, end }]` with start/end as offsets into the file's text
     /// as it was when embedded (the chunk manifest's offsets, minus the path stamp). With `text`,
@@ -2848,6 +2899,11 @@ impl Store {
             "addProfile" => self.add_profile(a(0).clone()),
             "profiles" => Ok(Value::Array(self.profiles()?)),
             "settle" => self.settle(a(0).get("profile").and_then(Value::as_str).filter(|p| !p.is_empty())),
+            "settleAll" => self.settle_all(
+                a(0).get("eachMs").and_then(Value::as_u64).unwrap_or(60_000),
+                a(0).get("stallMs").and_then(Value::as_u64).unwrap_or(300_000),
+                &|_, _, _| {},
+            ),
             "ask" => {
                 let q = as_query(a(0))?;
                 let o = a(1);

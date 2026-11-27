@@ -25,8 +25,11 @@
 - `refs` matches whole identifiers by default (`URI` no longer matches `toURI` or `URITemplate`); `--substring` /
   `{ substring: true }` restores matching inside longer names. Hit counts drop for names that are part of others.
 - `mentions` no longer loads every symbol.
-- `okcode sync` keeps waiting while embeddings make progress (one internal wait could return early, leaving files
-  unembedded), and says plainly when embedding stops progressing and how many files are left.
+- `okcode sync` no longer exits with embeddings unfinished and no message. It waited on one okdb flush (30 s
+  default) and discarded its timeout. It now waits as long as the indexer advances, judged by okdb's own
+  cursor/head, and only stops after 5 minutes without progress — printing where it stopped and okdb's reason
+  (e.g. an embedder that is not running). New `store.settleAll({ eachMs, stallMs })` does the same for hosts;
+  it rejects with `OKCODE_EMBEDDING_STALLED` and `details` { profile, cursor, head, waiting }.
 - Every query opens faster and lighter on large repositories: a file row now holds only what every file needs (hash,
   size, mtime, language, flags). Imports/exports and raw call sites moved to their own tables, read per file where
   resolution or `refs` needs them, so an open reads about 4.5 MB instead of 130 MB on vscode (django: 0.25 → 0.08 s

@@ -50,6 +50,8 @@ pub struct Index {
     pub has_store: bool,
     /// some records still have `syms_pending` (their symbols are in the store, not here yet)
     pub symbols_pending: bool,
+    /// the in-memory trigram filter (`Options::trigram`), kept in step with every text installed/cached
+    pub tri: Option<super::trigram::Trigrams>,
 }
 
 pub fn sha1_upper(buf: &[u8]) -> String {
@@ -70,6 +72,11 @@ impl Index {
         }
         let bytes = text.len();
         let Some(rec) = self.files.get_mut(rel) else { return };
+        if let Some(t) = self.tri.as_mut() {
+            if !t.vouched(rel) {
+                t.add(rel, &text);
+            }
+        }
         rec.content = Some(text);
         self.content_lru.insert(rel.to_string(), bytes);
         self.cached_bytes += bytes;
@@ -119,6 +126,12 @@ impl Index {
             self.forget_content(&rel);
         }
         self.files.insert(rel.clone(), rec);
+        if let Some(tr) = self.tri.as_mut() {
+            match (&text, indexed) {
+                (Some(t), true) => tr.add(&rel, t),
+                _ => tr.remove(&rel),
+            }
+        }
         if let (Some(t), true) = (text, indexed) {
             self.cache_content(&rel, t);
         }
@@ -143,6 +156,9 @@ impl Index {
         });
         for rel in &dropped {
             self.forget_content(rel);
+            if let Some(t) = self.tri.as_mut() {
+                t.remove(rel);
+            }
             if self.has_store {
                 self.pending.insert(rel.clone(), PendingOp::Remove);
             }
@@ -159,6 +175,9 @@ impl Index {
             return false;
         }
         self.forget_content(rel);
+        if let Some(t) = self.tri.as_mut() {
+            t.remove(rel);
+        }
         self.files.shift_remove(rel);
         self.generation += 1;
         if self.has_store {

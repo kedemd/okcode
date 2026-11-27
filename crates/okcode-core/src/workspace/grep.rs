@@ -14,16 +14,26 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
-pub struct GrepState {}
+pub struct GrepState {
+    /// the sorted ready universe at an index generation (re-sorting 20k paths per grep is not free)
+    universe: std::sync::Mutex<Option<(u64, std::sync::Arc<Vec<String>>)>>,
+}
 
 /// JS string order (UTF-16 code units).
 fn cmp_js(a: &str, b: &str) -> Ordering {
-    a.encode_utf16().cmp(b.encode_utf16())
+    // UTF-8 byte order is code point order; it differs from UTF-16 order only past a non-ASCII byte
+    // (U+E000..U+FFFF vs astral). Decide on bytes when the first difference is ASCII on both sides.
+    let (x, y) = (a.as_bytes(), b.as_bytes());
+    match x.iter().zip(y).position(|(p, q)| p != q) {
+        None => x.len().cmp(&y.len()),
+        Some(i) if x[i] < 0x80 && y[i] < 0x80 => x[i].cmp(&y[i]),
+        Some(_) => a.encode_utf16().cmp(b.encode_utf16()),
+    }
 }
 
 /// A file's text as grep sees it: the text and the hash it was read at.
 struct Got {
-    text: String,
+    text: std::sync::Arc<str>,
     at: Option<String>,
 }
 
@@ -133,9 +143,27 @@ impl Workspace {
     pub fn grep_universe(&self, ready: bool) -> Result<Vec<String>> {
         let mut out: Vec<String>;
         if ready {
+            let t = std::time::Instant::now();
             self.ensure_open_files()?;
+            let t_open = t.elapsed();
             let ix = self.read_ix();
+            let gen = ix.generation;
+            let mut cache = self.grep.universe.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((g, u)) = cache.as_ref() {
+                if *g == gen {
+                    let u = u.clone();
+                    drop(cache);
+                    drop(ix);
+                    if std::env::var("OKCODE_TRACE_GREP").is_ok() {
+                        eprintln!("TRACE universe open {:?} cached total {:?}", t_open, t.elapsed());
+                    }
+                    return Ok((*u).clone());
+                }
+            }
             out = ix.files.values().filter(|f| f.indexed && !is_secret(&f.rel)).map(|f| f.rel.clone()).collect();
+            out.sort_by(|a, b| cmp_js(a, b));
+            *cache = Some((gen, std::sync::Arc::new(out.clone())));
+            return Ok(out);
         } else {
             self.warm_up();
             let rows = self.list_tree(&|_: &str| {})?;
@@ -145,27 +173,55 @@ impl Workspace {
         Ok(out)
     }
 
-    /// narrow(rels, matcher, ready) → (the superset to read, `via`). Every accelerator returns a
-    /// superset of the matching files or nothing at all.
-    fn narrow(&self, rels: Vec<String>, matcher: &Matcher, ready: bool) -> (Vec<String>, &'static str) {
-        let fallback = if ready { "scan" } else { "direct" };
-        let Some(literal) = matcher.literal.as_deref() else { return (rels, fallback) };
-        if rels.is_empty() {
-            return (rels, fallback);
+    /// The rels that moved since they were recorded (one stat of `rels`), or nothing when the
+    /// workspace is trusted fresh (`trust_fresh`). None = the facade could not be reached.
+    fn moved_set(&self, rels: &[String]) -> Option<HashSet<String>> {
+        if self.opts.trust_fresh {
+            return Some(HashSet::new());
         }
+        self.moved_of_list(rels).map(|v| v.into_iter().collect())
+    }
+
+    /// narrow(rels, matcher, ready) → (the superset to read, `via`, the moved set when it was
+    /// established here: those are the only candidates that still need verifying). Every
+    /// accelerator returns a superset of the matching files or nothing at all.
+    fn narrow(&self, rels: Vec<String>, matcher: &Matcher, ready: bool) -> (Vec<String>, &'static str, Option<HashSet<String>>) {
+        let fallback = if ready { "scan" } else { "direct" };
+        if rels.is_empty() {
+            return (rels, fallback, None);
+        }
+        // The in-memory trigram filter: vouched files must hold every required needle; files it has
+        // not seen (or that moved) stay candidates.
+        if ready && self.opts.trigram {
+            if let Some(needles) = super::trigram::required_needles(matcher.literal.as_deref(), &matcher.source, matcher.ignore_case) {
+                if let Some(moved) = self.moved_set(&rels) {
+                    let ix = self.read_ix();
+                    let found = ix.tri.as_ref().and_then(|t| {
+                        let mut all: HashSet<String> = HashSet::new();
+                        for alt in &needles {
+                            all.extend(t.query(alt)?);
+                        }
+                        Some((all, t))
+                    });
+                    if let Some((hit, t)) = found {
+                        let kept: Vec<String> =
+                            rels.into_iter().filter(|r| hit.contains(r) || !t.vouched(r) || moved.contains(r)).collect();
+                        drop(ix);
+                        return (kept, "trigram", Some(moved));
+                    }
+                }
+            }
+        }
+        let Some(literal) = matcher.literal.as_deref() else { return (rels, fallback, None) };
         // A ready index narrows HERE, for free; the target's pre-filter would re-grep every file over the
         // transport on every call. The target is the fallback for what the index cannot answer.
         if ready {
             if let Some(store) = &self.store {
                 // Deliberately lenient: a store error falls back to a plain scan (JS would reject).
                 if let Ok(Some(fts)) = store.content_candidates(literal) {
-                    let moved = match self.moved_of(&rels) {
-                        Ok(Value::Array(a)) => Some(a),
-                        _ => None,
-                    };
-                    if let Some(moved) = moved {
+                    if let Some(moved) = self.moved_set(&rels) {
                         let mut keep: HashSet<String> = fts.into_iter().collect();
-                        keep.extend(moved.iter().filter_map(|v| v.as_str().map(String::from)));
+                        keep.extend(moved.iter().cloned());
                         {
                             let ix = self.read_ix();
                             keep.extend(ix.pending.keys().cloned());
@@ -173,7 +229,7 @@ impl Workspace {
                             keep.extend(ix.store_errors.keys().cloned());
                         }
                         let kept = rels.into_iter().filter(|r| keep.contains(r)).collect();
-                        return (kept, "index");
+                        return (kept, "index", Some(moved));
                     }
                 }
             }
@@ -184,29 +240,41 @@ impl Workspace {
         {
             if let Ok(Some(hit)) = self.access.files_containing(&rels, literal, matcher.ignore_case) {
                 let kept = rels.into_iter().filter(|r| hit.contains(r)).collect();
-                return (kept, "target");
+                return (kept, "target", None);
             }
         }
-        (rels, fallback)
+        (rels, fallback, None)
     }
 
     /// grepTexts(rels, ready) → the text of each readable rel. Ready: verified first, then served
     /// from the records. Direct: read as-is, nothing recorded.
-    fn grep_texts(&self, rels: &[String], ready: bool) -> Result<HashMap<String, Got>> {
+    fn grep_texts(&self, rels: &[String], ready: bool, moved: Option<&HashSet<String>>) -> Result<HashMap<String, Got>> {
         let mut out = HashMap::new();
         if ready {
-            // Verified and collected batch by batch, so nothing in `rels` is lost to the text cache's eviction.
-            self.each_text(rels, true, &mut |f, c| {
-                out.insert(f.rel.clone(), Got { text: c.to_string(), at: f.hash.clone() });
+            let mut put = |f: &crate::record::FileRecord, _: &str| {
+                if let Some(t) = &f.content {
+                    out.insert(f.rel.clone(), Got { text: t.clone(), at: f.hash.clone() });
+                }
                 true
-            })?;
+            };
+            // Verified and collected batch by batch, so nothing in `rels` is lost to the text cache's eviction.
+            // A moved set from narrow() (one stat already made) leaves only those to verify; trusted
+            // fresh: none.
+            match moved {
+                Some(m) => {
+                    let (stale, fresh): (Vec<String>, Vec<String>) = rels.iter().cloned().partition(|r| m.contains(r));
+                    self.each_text(&stale, true, &mut put)?;
+                    self.each_text(&fresh, false, &mut put)?;
+                }
+                None => self.each_text(rels, !self.opts.trust_fresh, &mut put)?,
+            }
             return Ok(out);
         }
         let noop = |_: &str, _: &str| {};
         let got = self.read_many(rels, &|_: &str| 0, Some(&noop))?;
         for (rel, buf) in got {
             let (text, _) = okcode_analysis::text::text::decode(&buf);
-            out.insert(rel, Got { text, at: Some(super::state::sha1_upper(&buf)) });
+            out.insert(rel, Got { text: std::sync::Arc::from(text), at: Some(super::state::sha1_upper(&buf)) });
         }
         Ok(out)
     }
@@ -244,6 +312,7 @@ impl Workspace {
         let offset = int(g("offset"), 0, 0, 9007199254740991);
         let page = int(g("page"), 1, 1, 9007199254740991);
         let ready = self.index_ready();
+        let timing = truthy(g("timing"));
 
         let given: Vec<String> = as_list(g("paths")).iter().map(path_string).collect();
         // `paths` entries are strings in practice; keep the raw JS list for the matcher
@@ -262,6 +331,9 @@ impl Workspace {
         let mut universe_n: usize;
         let mut rels: Vec<String>;
         let mut via: &'static str;
+        let moved: Option<HashSet<String>>;
+        let t_narrow = std::time::Instant::now();
+        let mut universe_ns = 0u64;
         let mut lib_set: Option<HashSet<String>> = None;
         let mut lib_list: Option<Value> = None;
         let mut lib_files = 0usize;
@@ -269,8 +341,9 @@ impl Workspace {
         if lib_roots.is_empty() {
             let in_path = path_matcher(&globs, &given).map_err(Error::msg)?;
             let uni: Vec<String> = self.grep_universe(ready)?.into_iter().filter(|r| in_path.as_ref().map_or(true, |m| m.matches(r))).collect();
+            universe_ns = t_narrow.elapsed().as_nanos() as u64;
             universe_n = uni.len();
-            (rels, via) = self.narrow(uni, &matcher, ready);
+            (rels, via, moved) = self.narrow(uni, &matcher, ready);
         } else {
             let own: Vec<String> = named.iter().filter(|(_, l)| l.is_none()).map(|(p, _)| p.clone()).collect();
             let in_path = if own.is_empty() { None } else { path_matcher(&globs, &own).map_err(Error::msg)? };
@@ -280,14 +353,14 @@ impl Workspace {
                 self.grep_universe(ready)?.into_iter().filter(|r| in_path.as_ref().map_or(true, |m| m.matches(r))).collect()
             };
             universe_n = uni.len();
-            (rels, via) = self.narrow(uni, &matcher, ready);
+            (rels, via, moved) = self.narrow(uni, &matcher, ready);
             let roots: Vec<String> = lib_roots.iter().map(|(_, l)| l.clone()).collect();
             let listed = self.list_library(&roots, self.opts.library_files.max(1))?;
             let in_glob = path_matcher(&globs, &[]).map_err(Error::msg)?;
             let lib_universe: Vec<String> =
                 lib_rows(&listed).into_iter().map(|(r, _)| r).filter(|r| in_glob.as_ref().map_or(true, |m| m.matches(r))).collect();
             lib_files = lib_universe.len();
-            let (lib_rels, lib_via) = self.narrow(lib_universe, &matcher, false);
+            let (lib_rels, lib_via, _) = self.narrow(lib_universe, &matcher, false);
             lib_set = Some(lib_rels.iter().cloned().collect());
             rels.extend(lib_rels);
             rels.sort_by(|a, b| cmp_js(a, b));
@@ -307,6 +380,8 @@ impl Workspace {
             lib_list = Some(listed);
         }
 
+        let narrow_ns = t_narrow.elapsed().as_nanos() as u64;
+        let (mut read_ns, mut match_ns, mut bytes_matched) = (0u64, 0u64, 0usize);
         // Every candidate is read to the end: the counts are exact whatever is shown. Only the
         // lines of the requested page are materialized (the pager: see `grep_all`).
         struct Count {
@@ -330,17 +405,25 @@ impl Workspace {
         for chunk in rels.chunks(b) {
             let mut texts;
             match &lib_set {
-                None => texts = self.grep_texts(chunk, ready)?,
+                None => {
+                    let t = std::time::Instant::now();
+                    texts = self.grep_texts(chunk, ready, moved.as_ref())?;
+                    read_ns += t.elapsed().as_nanos() as u64;
+                }
                 Some(ls) => {
                     // Library files are always read directly: never verified into the working
                     // set, never recorded.
                     let (lib, own): (Vec<String>, Vec<String>) = chunk.iter().cloned().partition(|r| ls.contains(r));
-                    texts = self.grep_texts(&own, ready)?;
-                    texts.extend(self.grep_texts(&lib, false)?);
+                    let t = std::time::Instant::now();
+                    texts = self.grep_texts(&own, ready, moved.as_ref())?;
+                    texts.extend(self.grep_texts(&lib, false, None)?);
+                    read_ns += t.elapsed().as_nanos() as u64;
                 }
             }
             for rel in chunk {
                 let Some(got) = texts.get(rel) else { continue };
+                let t_match = std::time::Instant::now();
+                bytes_matched += got.text.len();
                 let c = if let Some(t) = tally.as_mut() {
                     // tally this file alone, then fold it in (same order and counts as one Map)
                     let mut local: Vec<(String, Tally)> = vec![];
@@ -363,6 +446,7 @@ impl Workspace {
                 } else {
                     match_text(&got.text, &matcher, &MatchOpts { max_per_file: 0, ..Default::default() }).1
                 };
+                match_ns += t_match.elapsed().as_nanos() as u64;
                 if c == 0 {
                     continue;
                 }
@@ -474,6 +558,13 @@ impl Workspace {
                 out.insert("library".into(), Value::Object(lib));
             }
             out.insert("elapsedMs".into(), json!(t0.elapsed().as_millis() as u64));
+            if timing {
+                let tri = self.read_ix().tri.as_ref().map(|t| t.stats());
+                out.insert("timing".into(), json!({
+                    "universeMs": universe_ns as f64 / 1e6, "narrowMs": narrow_ns as f64 / 1e6, "readMs": read_ns as f64 / 1e6, "countMatchMs": match_ns as f64 / 1e6,
+                    "bytesMatched": bytes_matched, "totalMs": t0.elapsed().as_secs_f64() * 1e3, "trigram": tri,
+                }));
+            }
         };
         // starts of each counted file (the stream index its first line has)
         let mut starts = Vec::with_capacity(counts.len());

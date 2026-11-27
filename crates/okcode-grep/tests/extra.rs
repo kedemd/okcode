@@ -80,3 +80,66 @@ fn tally_map() {
 fn empty_match_before_astral_terminates() {
     assert!(m("a|").all("😀").is_empty());
 }
+
+// ── the whole-buffer (memmem) literal matcher must equal the line matcher ──
+
+fn flat(r: (Vec<Match>, usize)) -> (Vec<(usize, usize, String, Vec<String>, Vec<String>, usize)>, usize) {
+    (r.0.into_iter().map(|m| (m.line, m.col, m.text, m.before, m.after, m.n)).collect(), r.1)
+}
+
+fn same(text: &str, pat: &str, sensitive: bool) {
+    let m = compile_matcher(pat, false, &CaseMode::Sensitive(sensitive)).unwrap();
+    for (before, after, skip, max) in [(0, 0, 0, usize::MAX), (2, 1, 0, usize::MAX), (1, 3, 1, 2), (0, 0, 0, 0), (5, 5, 3, 1)] {
+        let o = || MatchOpts { before, after, skip, max_per_file: max };
+        assert_eq!(flat(match_text(text, &m, &o())), flat(match_text_lines(text, &m, &o())), "{pat:?} in {text:?} ({before},{after},{skip},{max})");
+    }
+}
+
+#[test]
+fn memmem_matcher_equals_line_matcher() {
+    let texts = [
+        "",
+        "foo",
+        "foo\n",
+        "\nfoo\n\n",
+        "a foo b foo c\nno\nfoofoo\n",
+        "x\r\nfoo\r\nbar foo\r\n\r\n",
+        "FOO Foo fOo\nfoo\r\nnothing\nlast fOO",
+        "é foo ü\n日本 foo 語\r\nfoo",
+        "foo\rmid\nfoo",
+        &"line foo\n".repeat(300),
+        &format!("{}foo{}", "x".repeat(20000), "y".repeat(500)),
+    ];
+    for t in texts {
+        for (p, s) in [("foo", true), ("foo", false), ("FOO", false), ("Foo", true), ("o f", false), ("oo", true), ("日本", true), ("ü", false), ("é f", true)] {
+            if p.contains('\n') {
+                continue;
+            }
+            same(t, p, s);
+        }
+    }
+    // multiple hits on one line count once, column of the first
+    let m = compile_matcher("ab", false, &CaseMode::Sensitive(false)).unwrap();
+    let (ms, n) = match_text("xAB ab ab\nab", &m, &MatchOpts::default());
+    assert_eq!(n, 2);
+    assert_eq!((ms[0].line, ms[0].col, ms[1].line, ms[1].col), (1, 2, 2, 1));
+}
+
+#[test]
+fn memmem_matcher_random() {
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    let mut rnd = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let alphabet = ['a', 'b', 'A', 'B', '\n', '\r', ' ', 'é', 'K'];
+    for _ in 0..3000 {
+        let len = rnd(60) as usize;
+        let t: String = (0..len).map(|_| alphabet[rnd(alphabet.len() as u64) as usize]).collect();
+        let plen = 1 + rnd(3) as usize;
+        let p: String = (0..plen).map(|_| ['a', 'b', 'A', 'B', ' ', 'k'][rnd(6) as usize]).collect();
+        same(&t, &p, rnd(2) == 0);
+    }
+}

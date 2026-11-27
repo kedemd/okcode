@@ -111,6 +111,27 @@ describe('grep helpers', () => {
         assert.deepEqual(last.matches[0].after, [], 'no phantom line after a trailing newline');
     });
 
+    it('the whole-buffer literal matcher equals the line matcher (context, CRLF, several hits, ignore-case)', () => {
+        const texts = [
+            'x\nfoo\ny\nfoo\n',
+            'a\r\nFoo bar foo\r\n\r\nfOO\r\nend',
+            'foo foo foo\nfoofoo\n\nfoo',
+            'é foo\n日本 FOO 語\r\nno\n',
+            'no match here\n',
+            '',
+        ];
+        const opts = [{}, { context: 2 }, { before: 1, after: 3, skip: 1, maxPerFile: 2 }, { maxPerFile: 0 }];
+        for (const text of texts)
+            for (const [lit, caseSensitive] of [['foo', true], ['foo', false], ['FOO', false], ['o f', false], ['oo', true]])
+                for (const o of opts) {
+                    const fast = compileMatcher(lit, { caseSensitive });
+                    // a meta-carrying regex goes line by line: the reference
+                    const lines = compileMatcher(`(?:${lit})`, { regex: true, caseSensitive });
+                    assert.ok(fast.literal && !lines.literal);
+                    assert.deepEqual(matchText(text, fast, o), matchText(text, lines, o), `${JSON.stringify(text)} ${lit} ${caseSensitive} ${JSON.stringify(o)}`);
+                }
+    });
+
     it('index terms: only what every containing file must hold', () => {
         const sw = ['the', 'then', 'there', 'this'];
         assert.deepEqual(indexTerms('twice', { stopwords: sw }), [], 'one open word: an infix, no term');
@@ -131,11 +152,15 @@ for (const fac of FACADES) {
             for (const c of cleanups) await c().catch(() => {});
         });
 
-        async function setup({ store = true, open = true } = {}) {
+        async function setup({ store = true, open = true, options = undefined, stats = null } = {}) {
             const { base, root } = tmpRoot('grep');
             writeFixture(root);
             writeExtra(root);
             const access = fac.make(root);
+            if (stats) {
+                const stat = access.stat.bind(access);
+                access.stat = (...a) => (stats.calls++, stat(...a));
+            }
             const id = `grep-${++n}`;
             let db = null;
             if (store) {
@@ -143,7 +168,7 @@ for (const fac of FACADES) {
                 await db.open();
             }
             const st = store ? await openStore({ db, id, access }) : null;
-            const ws = await openWorkspace({ id, access, store: st });
+            const ws = await openWorkspace({ id, access, store: st, options });
             if (open) {
                 await ws.refresh();
                 await ws.flush();
@@ -171,6 +196,81 @@ for (const fac of FACADES) {
                 assert.deepEqual(key(r), key(s), lit);
                 assert.ok(lit === 'ultipl' || r.matches.length > 0, lit);
             }
+        });
+
+        it('trustFresh: no per-grep stat; the index is taken as fresh until a refresh', async () => {
+            const stats = { calls: 0 };
+            const { ws, write } = await setup({ options: { trustFresh: true }, stats });
+            const { ws: checked } = await setup();
+            stats.calls = 0;
+            const before = await ws.grep('hello');
+            assert.equal(stats.calls, 0, 'a trusted-fresh grep stats nothing');
+            assert.ok(before.total.lines > 0);
+            write('src/app.js', `${APP}// zebraQuux here\n`);
+            const stale = await ws.grep('zebraQuux');
+            assert.equal(stale.total.lines, 0, 'trusted: the change is not seen before a refresh');
+            assert.equal(stats.calls, 0);
+            await ws.refresh({ sync: true });
+            const fresh = await ws.grep('zebraQuux');
+            assert.deepEqual(key(fresh), ['src/app.js:12:4']);
+            // the default verifies: the same kind of change is seen at once
+            const r0 = await checked.grep('zebraQuux');
+            assert.equal(r0.total.lines, 0);
+        });
+
+        it('trustFresh off (default) still verifies: an external change is seen without a refresh', async () => {
+            const { ws, write } = await setup();
+            write('src/app.js', `${APP}// zebraQuux here\n`);
+            assert.deepEqual(key(await ws.grep('zebraQuux')), ['src/app.js:12:4']);
+            assert.deepEqual(key(await ws.grep('ebraQu')), ['src/app.js:12:5']);
+        });
+
+        it('trigram filter: same answer as a scan (literals, regexes, after changes)', async () => {
+            const { ws, root, write } = await setup({ options: { trustFresh: true, trigram: true } });
+            const { ws: plain, write: writePlain } = await setup({ store: false });
+            const texts = [];
+            const walk = (d) => {
+                for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+                    if (e.name.startsWith('.') || e.name === 'dist' || e.name === 'node_modules') continue;
+                    const p = path.join(d, e.name);
+                    if (e.isDirectory()) walk(p);
+                    else texts.push(fs.readFileSync(p, 'utf8'));
+                }
+            };
+            walk(root);
+            let seed = 777;
+            const rnd = (n) => ((seed = (seed * 1103515245 + 12345) % 2147483648) % n);
+            const full = { maxMatches: 100000, maxPerFile: 100000 };
+            let viaTrigram = 0;
+            const check = async (pat, o) => {
+                const r = await ws.grep(pat, { ...full, ...o });
+                const s = await plain.grep(pat, { ...full, ...o });
+                if (r.via === 'trigram') viaTrigram++;
+                assert.deepEqual(key(r), key(s), `${JSON.stringify(pat)} ${JSON.stringify(o)}`);
+            };
+            for (let i = 0; i < 120; i++) {
+                const t = texts[rnd(texts.length)];
+                if (t.length < 4) continue;
+                const len = 2 + rnd(14);
+                const at = rnd(Math.max(1, t.length - len));
+                const lit = t.slice(at, at + len);
+                if (!lit.trim() || /[\r\n]/.test(lit)) continue;
+                await check(lit, { caseSensitive: rnd(2) === 0 });
+            }
+            for (const [re, cs] of [['hel+o', false], ['HELLO|world', false], ['function\\s+\\w+', true], ['h(e)?llo', false],
+                ['ask|kelvin', false], ['ret[u]rn', true], ['\\.map\\(', false], ['Hello W.rld', true]])
+                await check(re, { regex: true, caseSensitive: cs });
+            for (const lit of ['Héllo', 'ÉCOLE', 'école', 'ﬃ']) await check(lit, {});
+            for (const w of [write, writePlain]) {
+                w('docs/notes.md', '# Notes\n\nSay Hello World to everyone.\nÉcole kelvin \u212Aelvin\n');
+                w('src/fresh.js', 'const brandNewIdentifier = 1;\r\n');
+            }
+            await ws.refresh({ sync: true });
+            await plain.refresh({ sync: true });
+            for (const lit of ['brandNewIdent', 'cole', 'École', 'elvin', 'KELVIN']) await check(lit, {});
+            await check('\u212Aelvin', { caseSensitive: true });
+            await check('kelvin', { regex: true });
+            assert.ok(viaTrigram > 40, `trigram path taken ${viaTrigram} times`);
         });
 
         it('soundness: the index path finds exactly what a scan finds, for random substrings', async () => {

@@ -705,6 +705,7 @@ name = "okcode-grep"
 version = "0.0.1"
 dependencies = [
  "fancy-regex",
+ "memchr",
  "serde_json",
 ]
 

@@ -32,6 +32,7 @@ pub mod library;
 pub mod lookup;
 pub mod scan;
 pub mod state;
+pub mod trigram;
 
 use crate::error::{Error, Result};
 use crate::store::Store;
@@ -61,6 +62,11 @@ pub struct Options {
     pub index: String,
     /// null = TEXT_MAX (indexed) / NONE_TEXT_MAX (unindexed)
     pub text_max: Option<u64>,
+    /// Trust that the index is fresh (a file watcher keeps it so): grep skips the per-call freshness
+    /// stat of the universe and of its candidates. Default false.
+    pub trust_fresh: bool,
+    /// Keep an in-memory document-level trigram filter for grep (experiment). Default false.
+    pub trigram: bool,
 }
 
 impl Default for Options {
@@ -80,6 +86,8 @@ impl Default for Options {
             library_scans: 4,
             index: "full".into(),
             text_max: None,
+            trust_fresh: false,
+            trigram: false,
         }
     }
 }
@@ -144,7 +152,7 @@ impl Workspace {
         let store = if unindexed { None } else { store };
         let read_only = unindexed || !caps.commit;
         let text_max = opts.text_max.unwrap_or(if unindexed { NONE_TEXT_MAX } else { okcode_analysis::TEXT_MAX });
-        let mut ix = state::Index { cache_max_bytes: opts.text_cache_max_bytes, has_store: store.is_some(), ..Default::default() };
+        let mut ix = state::Index { cache_max_bytes: opts.text_cache_max_bytes, has_store: store.is_some(), tri: opts.trigram.then(Default::default), ..Default::default() };
         if let Some(st) = &store {
             let __t = std::time::Instant::now();
             let loaded = st.load()?;

@@ -648,7 +648,82 @@ fn strip(l: &str) -> &str {
 }
 
 /// Every matching line of one text, with context: (matches, count of matching lines).
+/// A plain literal (case-sensitive, or ignore-case ASCII) is searched over the whole buffer with
+/// memmem and only the hit lines are cut out; everything else goes line by line. Same output.
 pub fn match_text(text: &str, matcher: &Matcher, o: &MatchOpts) -> (Vec<Match>, usize) {
+    if let Some(r) = match_text_buffer(text, matcher, o) {
+        return r;
+    }
+    match_text_lines(text, matcher, o)
+}
+
+/// The literal a whole-buffer search can use, and whether the haystack is ASCII-lowered first.
+fn buffer_literal(matcher: &Matcher) -> Option<(&str, bool)> {
+    let l = matcher.literal.as_deref()?;
+    // A '\r' in the needle could meet the stripped CR of a CRLF line: leave that to the line matcher.
+    if l.is_empty() || l.contains('\r') || l.contains('\n') {
+        return None;
+    }
+    if !matcher.ignore_case {
+        return Some((l, false));
+    }
+    if l.is_ascii() {
+        return Some((l, true));
+    }
+    None
+}
+
+fn match_text_buffer(text: &str, matcher: &Matcher, o: &MatchOpts) -> Option<(Vec<Match>, usize)> {
+    let (lit, fold) = buffer_literal(matcher)?;
+    let lowered;
+    let needle_owned;
+    let (hay, needle): (&[u8], &[u8]) = if fold {
+        lowered = text.as_bytes().to_ascii_lowercase();
+        needle_owned = lit.as_bytes().to_ascii_lowercase();
+        (&lowered, &needle_owned)
+    } else {
+        (text.as_bytes(), lit.as_bytes())
+    };
+    let bytes = text.as_bytes();
+    let finder = memchr::memmem::Finder::new(needle);
+    let mut out = vec![];
+    let mut count = 0usize;
+    let mut pos = 0usize; // search from here (always a line start)
+    let mut line_no = 0usize; // 0-based number of the line starting at `counted_to`
+    let mut counted_to = 0usize;
+    let mut lines: Option<Vec<&str>> = None;
+    while pos < hay.len() {
+        let Some(rel) = finder.find(&hay[pos..]) else { break };
+        let hit = pos + rel;
+        let ls = memchr::memrchr(b'\n', &bytes[..hit]).map_or(0, |i| i + 1);
+        let le = memchr::memchr(b'\n', &bytes[hit..]).map_or(bytes.len(), |i| hit + i);
+        line_no += memchr::memchr_iter(b'\n', &bytes[counted_to..ls]).count();
+        counted_to = ls;
+        pos = le + 1;
+        let n = count;
+        count += 1;
+        if n < o.skip || out.len() >= o.max_per_file {
+            continue;
+        }
+        let line = strip(&text[ls..le]);
+        let col = utf16_col(line, hit - ls);
+        let (b, a) = if o.before == 0 && o.after == 0 {
+            (vec![], vec![])
+        } else {
+            let lines = lines.get_or_insert_with(|| split_lines(text));
+            let i = line_no;
+            let b = (i.saturating_sub(o.before)..i).map(|j| clip(strip(lines[j]), 0)).collect();
+            let hi = (lines.len() - 1).min(i.saturating_add(o.after));
+            let a = (i + 1..=hi).map(|j| clip(strip(lines[j]), 0)).collect();
+            (b, a)
+        };
+        out.push(Match { line: line_no + 1, col: col + 1, text: clip(line, col), before: b, after: a, n });
+    }
+    Some((out, count))
+}
+
+/// The line-by-line matcher (any pattern).
+pub fn match_text_lines(text: &str, matcher: &Matcher, o: &MatchOpts) -> (Vec<Match>, usize) {
     let lines = split_lines(text);
     let mut out = vec![];
     let mut count = 0;

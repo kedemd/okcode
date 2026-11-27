@@ -1,0 +1,41 @@
+{
+  "brain": [
+    ["rare", "plantMove", {}], ["rare", "qLower", {}], ["rare", "batchLead", {}], ["rare", "askAboutList", {}],
+    ["rare", "scrollIntoViewIfNeeded", {"caseSensitive": true}], ["rare", "genFacts", {}],
+    ["mid", "thoughtView", {}], ["mid", "cachedTokens", {"caseSensitive": true}], ["mid", "onTopicEvent", {}], ["mid", "composerTarget", {}],
+    ["substr", "oughtVie", {}], ["substr", "chedToke", {}], ["substr", "ownerAddr", {}],
+    ["common", "return", {}], ["common", "error", {}], ["common", "import", {}], ["common", "require(", {}],
+    ["common", "deepEqual", {}], ["common", "isArray", {"caseSensitive": true}],
+    ["phrase", "fs.readFileSync(", {}], ["phrase", "Object.fromEntries(", {}], ["phrase", "assert.deepEqual(", {}], ["phrase", "async function", {}],
+    ["case", "READFILESYNC", {}], ["case", "SetTimeout", {"caseSensitive": "smart"}],
+    ["regex", "function\\s+\\w+Thought", {"regex": true}], ["regex", "schema[A-Z]\\w+", {"regex": true, "caseSensitive": true}],
+    ["regex", "await\\s+db\\.", {"regex": true}], ["regex", "TODO|FIXME", {"regex": true}],
+    ["nonascii", "ליאור", {}]
+  ],
+  "django": [
+    ["rare", "test_csp_nonce_length", {}], ["rare", "SetUnusablePasswordMixin", {}], ["rare", "_remove_content_type_name", {}], ["rare", "url_converter", {}],
+    ["rare", "test_html_output_tabs", {"caseSensitive": true}], ["rare", "age_display", {}],
+    ["mid", "GDALRaster", {"caseSensitive": true}], ["mid", "db_constraint", {}], ["mid", "AbstractBaseUser", {}], ["mid", "to_field_name", {}],
+    ["substr", "DALRast", {}], ["substr", "ractBaseUs", {}], ["substr", "_constrain", {}],
+    ["common", "return", {}], ["common", "error", {}], ["common", "import", {}], ["common", "self", {"caseSensitive": true}],
+    ["common", "assertEqual", {}], ["common", "max_length", {}],
+    ["phrase", "def __init__", {}], ["phrase", "self.assertEqual(", {}], ["phrase", "models.CharField(", {}], ["phrase", "from django.db import", {}],
+    ["case", "VALUEERROR", {}], ["case", "ValueError", {"caseSensitive": "smart"}],
+    ["regex", "def test_\\w+_tabs", {"regex": true}], ["regex", "class \\w+Mixin\\b", {"regex": true, "caseSensitive": true}],
+    ["regex", "raise\\s+CommandError\\(", {"regex": true}], ["regex", "TODO|FIXME", {"regex": true}],
+    ["nonascii", "你好", {}]
+  ],
+  "vscode": [
+    ["rare", "getModuleSpecifierForImportOrExport", {}], ["rare", "lineWouldFit", {}], ["rare", "updatedSecretValue1", {}], ["rare", "PhaseData", {}],
+    ["rare", "toSatisfy", {"caseSensitive": true}], ["rare", "numfmt_parse", {}],
+    ["mid", "leakWarningName", {"caseSensitive": true}], ["mid", "RenameProvider", {}], ["mid", "toolInvocationToken", {}], ["mid", "activeForeground", {}],
+    ["substr", "akWarningNa", {}], ["substr", "InvocationTok", {}], ["substr", "nameProvid", {}],
+    ["common", "return", {}], ["common", "error", {}], ["common", "import", {}], ["common", "const", {"caseSensitive": true}],
+    ["common", "getValue", {}], ["common", "IContextKeyService", {}],
+    ["phrase", "this._register(", {}], ["phrase", "new Emitter<", {}], ["phrase", "export class", {}], ["phrase", "constObservable(", {}],
+    ["case", "MARKDOWNSTRING", {}], ["case", "MarkdownString", {"caseSensitive": "smart"}],
+    ["regex", "function\\s+\\w+Provider", {"regex": true}], ["regex", "I[A-Z]\\w+Service\\b", {"regex": true, "caseSensitive": true}],
+    ["regex", "await\\s+this\\._\\w+\\(", {"regex": true}], ["regex", "TODO|FIXME", {"regex": true}],
+    ["nonascii", "├──", {}]
+  ]
+}

@@ -19,6 +19,8 @@
   `file` field, the row keys and link targets. Ids come from a store-wide counter that each process reserves in
   blocks under a version check, so concurrent processes never share one; a removed file's id is never reused. Paths
   are translated inside the store: okcode's API and output still speak paths. Existing stores re-index once.
+- `find` ranks, among top hits tied on score, the definition more files import first (a vendored or copied twin
+  no longer outranks the original). The counts come from the link table's import rows, when it exists.
 - `find` no longer loads every symbol: its substring match streams the stored symbols and decodes only the hits.
 - The call-graph build caches resolved imports across chunks and skips the stale-row lookup on a first build.
   `OKCODE_TRACE_SYNC=1` prints where a build spends its time.

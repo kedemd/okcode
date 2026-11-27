@@ -98,6 +98,21 @@ describe('file ids', () => {
         assert.ok(o.ok, JSON.stringify(o));
     });
 
+    it('find: of two equal definitions, the one other files import ranks first', async () => {
+        const { state, write } = await setup();
+        const body = 'export function createThing(n: number) { return { n }; }\n';
+        // The vendored twin is the SMALLER symbol, so without the importer tie-break it would rank first.
+        write('extensions/copilot/src/util/thing.ts', body);
+        write('src/thing.ts', 'export function createThing(n: number) {\n  const v = { n };\n  return v;\n}\n');
+        for (const u of ['src/u1.ts', 'src/u2.ts', 'src/u3.ts']) write(u, "import { createThing } from './thing';\nexport const x = createThing(1);\n");
+        await state.ws.sync();
+        await state.ws.flush();
+        await state.ws.callers('createThing'); // the link table exists
+        const hits = (await state.ws.find('createThing', { limit: 5 })).results ?? (await state.ws.find('createThing', { limit: 5 }));
+        const files = (Array.isArray(hits) ? hits : hits.results).filter((h) => h.name === 'createThing').map((h) => h.file);
+        assert.deepEqual(files.slice(0, 2), ['src/thing.ts', 'extensions/copilot/src/util/thing.ts'], JSON.stringify(files));
+    });
+
     it('a removed file gives its id up; the id is never handed to another file', async () => {
         const { env, state, write, root } = await setup();
         await state.ws.callers('helper');

@@ -651,6 +651,49 @@ fn sort_ranked(v: &mut [Map<String, Value>]) {
 impl Workspace {
     // ── private helpers (prefixed lk_ so they never collide with another file's) ──
 
+    /// Among the top hits, those tied on score in DIFFERENT files are ordered by how many files import
+    /// theirs (the definition the codebase uses beats a vendored or copied twin), read from the link
+    /// table's import rows when it exists (never built for this). Stable: equal counts keep their order.
+    fn lk_importer_tiebreak(&self, ranked: &mut [Map<String, Value>]) {
+        const TOP: usize = 50;
+        const CAP: usize = 500;
+        let Some(st) = self.store.clone() else { return };
+        let top = ranked.len().min(TOP);
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        let mut i = 0;
+        while i < top {
+            let s = hit_score(&ranked[i]);
+            let mut j = i + 1;
+            while j < top && hit_score(&ranked[j]) == s {
+                j += 1;
+            }
+            let files: HashSet<String> = ranked[i..j].iter().filter_map(|m| m.get("file").and_then(Value::as_str).map(String::from)).collect();
+            if files.len() > 1 {
+                for f in files {
+                    if counts.contains_key(&f) {
+                        continue;
+                    }
+                    let n = st
+                        .calls_where("target", &f, Some(CAP))
+                        .map(|(rows, _)| {
+                            let mut by: HashSet<String> = HashSet::new();
+                            for r in rows.iter().filter(|r| super::calls::is_kind(r, "import")) {
+                                if let Some(x) = r.get("file").and_then(Value::as_str) {
+                                    by.insert(x.to_string());
+                                }
+                            }
+                            by.len()
+                        })
+                        .unwrap_or(0);
+                    counts.insert(f, n);
+                }
+                let c = |m: &Map<String, Value>| m.get("file").and_then(Value::as_str).and_then(|f| counts.get(f)).copied().unwrap_or(0);
+                ranked[i..j].sort_by(|a, b| c(b).cmp(&c(a)));
+            }
+            i = j;
+        }
+    }
+
     /// libraryPath(p) with the error branch: None = not library; Some(Ok(rel)) addressable;
     /// Some(Err(msg)) a library path the facade refuses. A deliberate local twin (library.rs's
     /// `library_path` cannot carry the error).
@@ -1229,6 +1272,7 @@ impl Workspace {
         // Tier first, then full-text relevance inside the tier, then the smaller symbol.
         let mut ranked: Vec<Map<String, Value>> = out.into_values().collect();
         sort_ranked(&mut ranked);
+        self.lk_importer_tiebreak(&mut ranked);
         let capped = symbol_hits.len() >= fts_limit || content_hits.len() >= content_limit;
         Ok((ranked, capped))
     }

@@ -4,6 +4,9 @@
 
 **Fixes**
 
+- Embeddings could stall forever with no error (often seen as `ask` never finishing). When the indexer asked for
+  a batch of file contents and only part of it had been read, the finished reads were handed out and dropped on
+  every retry, so the batch never completed. A batch's reads are now handed out only once all of them are in.
 - `refs`, mentions (the "the text appears in N places" hint) and grep no longer miss files on a large repository.
   They read every candidate file, then scanned only what was still in the 24 MB text cache, so on a repo with more
   source than that most files were silently skipped (django: `refs models` missed 88 Python files). They now verify
@@ -11,6 +14,14 @@
 
 **Changes**
 
+- The store is about half the size on large repositories (vscode 3.07 → ~1.7 GB, django 291 → ~200 MB), and the
+  call-graph build writes less. Symbol and link rows carry a short integer per file instead of its path, in the
+  `file` field, the row keys and link targets. Ids come from a store-wide counter that each process reserves in
+  blocks under a version check, so concurrent processes never share one; a removed file's id is never reused. Paths
+  are translated inside the store: okcode's API and output still speak paths. Existing stores re-index once.
+- `find` no longer loads every symbol: its substring match streams the stored symbols and decodes only the hits.
+- The call-graph build caches resolved imports across chunks and skips the stale-row lookup on a first build.
+  `OKCODE_TRACE_SYNC=1` prints where a build spends its time.
 - New `coverage` verb (`ws.coverage({ dir, lang, limit, offset })`, `okcode coverage [--dir D] [--lang L]`): what the
   index did not parse and why — totals, per language, then each file as failed / partial (syntax errors at given
   lines) / searchable-only / opaque / skipped, with a concrete reason. code_map shows a one-line summary. Tree-sitter

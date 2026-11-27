@@ -29,6 +29,13 @@ pub const PACKAGES: &str = "packages";
 pub const CALLS: &str = "links";
 /// Per file: the hash and symbol signature its `links` rows were resolved from.
 pub const CALLFILES: &str = "linkfiles";
+/// path → `{ id }`: the short integer id symbol and link rows carry instead of the path.
+pub const FILEIDS: &str = "fileids";
+/// small store-wide state (the file-id counter).
+pub const META: &str = "okmeta";
+const ID_COUNTER: &str = "fileids.next";
+/// ids a process reserves at once (one guarded counter write per block)
+const ID_BLOCK: u64 = 1024;
 pub const FTS_NAME: &str = "text";
 pub const CONTENT: &str = "content";
 pub const PREPARED: &str = "prepared";
@@ -214,16 +221,7 @@ pub fn sym_key(rel: &str, sym_path: &str, line: &str) -> String {
     format!("{rel}::{sym_path}::{line}")
 }
 
-/// A file's id in symbol and link rows: a 53-bit hash of its path (exact as a JS number). Derived,
-/// never allocated, so concurrent processes agree on it without a shared counter, and nothing has
-/// to be stored or garbage-collected: the id lives exactly as long as the path.
-pub fn fid(rel: &str) -> u64 {
-    use sha1::{Digest, Sha1};
-    let d = Sha1::digest(rel.as_bytes());
-    u64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]) & ((1u64 << 53) - 1)
-}
-
-/// `fid` as a short key/target prefix (base 36).
+/// An id as a short key prefix (base 36).
 pub fn fid36(id: u64) -> String {
     const D: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
     let mut n = id;
@@ -255,13 +253,17 @@ fn unfid36(s: &str) -> Option<u64> {
     Some(n)
 }
 
-/// The path ↔ id map of a store: every file path the store knows, by id. Built from the file keys
-/// (at load, or on first need) and extended by every write; never shrinks during a process (a removed
-/// file's leftover rows still decode until they are deleted).
+/// The path ↔ id map of a store (the `fileids` table, read once at open, extended as ids are
+/// assigned or seen). Ids come from a store-wide counter, reserved in blocks under a version check,
+/// so concurrent processes never hand out the same one; an id is never reused.
 #[derive(Default)]
 pub struct Ids {
+    by_rel: HashMap<String, u64>,
     by_id: HashMap<u64, Arc<str>>,
     loaded: bool,
+    /// this process's reserved, still unused ids: [next, end)
+    next: u64,
+    end: u64,
 }
 
 /// indexedText(v): the SYMBOLS index fields are written as strings whatever an analyser handed over.
@@ -593,10 +595,15 @@ fn owner_read(acc: &Arc<dyn Access>, rels: Vec<String>) -> Vec<Option<Vec<u8>>> 
     {
         let mut g = READS.lock().unwrap_or_else(|e| e.into_inner());
         let m = g.get_or_insert_with(HashMap::new);
+        // A batch is retried until EVERY item resolves: delivered reads are handed out (and dropped)
+        // only once the whole batch is here, or a half-done batch would discard its finished reads on
+        // each retry and never complete.
+        let complete = rels.iter().all(|r| matches!(m.get(&key(r)), Some(Some(_))));
         for r in &rels {
             let k = key(r);
             match m.get(&k) {
-                Some(Some(_)) => out.push(m.remove(&k).flatten()),
+                Some(Some(_)) if complete => out.push(m.remove(&k).flatten()),
+                Some(Some(_)) => out.push(None),
                 Some(None) => out.push(None),
                 None => {
                     if !sync_pending {
@@ -744,7 +751,13 @@ impl Store {
                 // A store written before file ids (symbol rows carry their path as a string) is rebuilt:
                 // dropped here, re-indexed by the first sync.
                 let first = db.call("env", Some(&env_name), "getRange", vec![json!(SYMBOLS), json!({ "limit": 1 })]).unwrap_or(Value::Null);
-                let old = first.as_array().and_then(|a| a.first()).and_then(|h| h.get("value")).and_then(|v| v.get("file")).is_some_and(Value::is_string);
+                let file = first.as_array().and_then(|a| a.first()).and_then(|h| h.get("value")).and_then(|v| v.get("file")).cloned();
+                let has_ids = db
+                    .call("env", Some(&env_name), "getRange", vec![json!(FILEIDS), json!({ "limit": 1 })])
+                    .ok()
+                    .and_then(|v| v.as_array().map(|a| !a.is_empty()))
+                    .unwrap_or(false);
+                let old = file.as_ref().is_some_and(Value::is_string) || (file.is_some() && !has_ids);
                 if old {
                     if let Some(l) = &opts.log {
                         l(&format!("[okcode] {env_name}: store format changed — rebuilding the index"));
@@ -775,6 +788,8 @@ impl Store {
                 BatchCall { scope: "env".into(), env: Some(env_name.clone()), method: "ensureType".into(), args: vec![json!(PACKAGES)] },
                 BatchCall { scope: "env".into(), env: Some(env_name.clone()), method: "ensureType".into(), args: vec![json!(CALLS), json!({ "indexes": [["target"], ["file"], ["name"]] })] },
                 BatchCall { scope: "env".into(), env: Some(env_name.clone()), method: "ensureType".into(), args: vec![json!(CALLFILES)] },
+                BatchCall { scope: "env".into(), env: Some(env_name.clone()), method: "ensureType".into(), args: vec![json!(FILEIDS), json!({ "indexes": [["id"]] })] },
+                BatchCall { scope: "env".into(), env: Some(env_name.clone()), method: "ensureType".into(), args: vec![json!(META)] },
             ],
         )?;
         for r in setup {
@@ -909,64 +924,236 @@ impl Store {
     }
 
     /// One request against this store's env.
-    // ── file ids (see `fid`) ──────────────────────────────────────────────
+    // ── file ids (see `Ids`) ──────────────────────────────────────────────
 
-    /// The id map, filled from the store's file and linkfile keys on first need (a load fills it too).
+    /// The id map, read from the `fileids` table on first need.
     fn ids_ensure(&self) {
         if self.ids.read().map_or(true, |g| g.loaded) {
             return;
         }
-        let mut rels: Vec<String> = Vec::new();
-        for ty in [FILES, CALLFILES] {
-            let _ = self.scan_rows_raw(ty, &mut |rel, p| {
-                rels.push(rel.to_string());
-                p.skip().map_err(|e| Error::msg(e))
-            });
-        }
-        self.ids_note_all(rels.iter().map(String::as_str), true);
-    }
-
-    fn ids_note_all<'a>(&self, rels: impl Iterator<Item = &'a str>, loaded: bool) {
-        let Ok(mut g) = self.ids.write() else { return };
-        for rel in rels {
-            let id = fid(rel);
-            match g.by_id.get(&id) {
-                Some(have) if have.as_ref() != rel => (self.log)(&format!("[okcode] file id collision: {have} / {rel}")),
-                Some(_) => {}
-                None => {
-                    g.by_id.insert(id, Arc::from(rel));
+        let mut pairs: Vec<(String, u64)> = Vec::new();
+        let _ = self.scan_rows(FILEIDS, |rel, v| {
+            if let Some(id) = v.get("id").and_then(Value::as_u64) {
+                pairs.push((rel, id));
+            }
+        });
+        if let Ok(mut g) = self.ids.write() {
+            if !g.loaded {
+                for (rel, id) in pairs {
+                    g.by_id.insert(id, Arc::from(rel.as_str()));
+                    g.by_rel.insert(rel, id);
                 }
+                g.loaded = true;
             }
         }
-        if loaded {
-            g.loaded = true;
+    }
+
+    /// Every primary key of `ty` (keys only: no values are read).
+    fn keys_of(&self, ty: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let mut opts = Map::new();
+            opts.insert("limit".into(), json!(LOAD_PAGE_RAW * 8));
+            if let Some(k) = after.take() {
+                opts.insert("start".into(), Value::String(k));
+                opts.insert("exclusiveStart".into(), Value::Bool(true));
+            }
+            let Ok(Value::Array(page)) = self.env_call("getKeys", vec![json!(ty), Value::Object(opts)]) else { break };
+            let n = page.len();
+            out.extend(page.into_iter().filter_map(|k| k.as_str().map(String::from)));
+            if n < LOAD_PAGE_RAW * 8 {
+                break;
+            }
+            after = out.last().cloned();
+            if after.is_none() {
+                break;
+            }
+        }
+        out
+    }
+
+    fn id_of(&self, rel: &str) -> Option<u64> {
+        self.ids_ensure();
+        self.ids.read().ok()?.by_rel.get(rel).copied()
+    }
+
+    /// Reserve the next block of ids: read the counter, write it forward under its version (a
+    /// concurrent reservation makes the write fail, and it is retried).
+    fn reserve_ids(&self, at_least: u64) -> Result<(u64, u64)> {
+        let n = at_least.max(ID_BLOCK);
+        for _ in 0..64 {
+            let entry = self.env_call("getEntry", vec![json!(META), json!(ID_COUNTER)]).unwrap_or(Value::Null);
+            let start = entry.get("value").and_then(|v| v.get("next")).and_then(Value::as_u64).unwrap_or(1);
+            let act = match entry.get("version").and_then(Value::as_u64) {
+                Some(ver) => json!({ "action": "put", "args": [META, ID_COUNTER, { "next": start + n }, { "ifVersion": ver }] }),
+                None => json!({ "action": "create", "args": [META, ID_COUNTER, { "next": start + n }] }),
+            };
+            if self.env_call("commit", vec![json!([act])]).is_ok() {
+                return Ok((start, start + n));
+            }
+        }
+        Err(Error::msg("could not reserve file ids (the counter kept changing)"))
+    }
+
+    /// `rel`'s id, assigned now if it has none. A path another process registered first keeps that
+    /// process's id (the row is created only if absent; on a clash the stored one is adopted).
+    fn id_or_assign(&self, rel: &str) -> Result<u64> {
+        if let Some(id) = self.id_of(rel) {
+            return Ok(id);
+        }
+        let mut g = self.ids.write().map_err(|_| Error::msg("file ids poisoned"))?;
+        if let Some(&id) = g.by_rel.get(rel) {
+            return Ok(id);
+        }
+        if g.next >= g.end {
+            drop(g);
+            let (a, b) = self.reserve_ids(1)?;
+            g = self.ids.write().map_err(|_| Error::msg("file ids poisoned"))?;
+            if g.next >= g.end {
+                g.next = a;
+                g.end = b;
+            }
+            if let Some(&id) = g.by_rel.get(rel) {
+                return Ok(id);
+            }
+        }
+        let mine = g.next;
+        g.next += 1;
+        // Never hold the map across an okdb call: the owner thread may be waiting on a thread that waits on it.
+        drop(g);
+        let act = json!({ "action": "create", "args": [FILEIDS, rel, { "id": mine }] });
+        let id = if self.env_call("commit", vec![json!([act])]).is_ok() {
+            mine
+        } else {
+            match self.env_call("get", vec![json!(FILEIDS), json!(rel)]).ok().and_then(|v| v.get("id").and_then(Value::as_u64)) {
+                Some(theirs) => theirs,
+                None => return Err(Error::msg(format!("could not register a file id for {rel}"))),
+            }
+        };
+        let mut g = self.ids.write().map_err(|_| Error::msg("file ids poisoned"))?;
+        if let Some(&have) = g.by_rel.get(rel) {
+            return Ok(have);
+        }
+        g.by_id.insert(id, Arc::from(rel));
+        g.by_rel.insert(rel.to_string(), id);
+        Ok(id)
+    }
+
+    /// Assign ids to every path of `rels` that has none, in ONE commit (a batch of new files). On a
+    /// clash with another process registering the same path, falls back to one at a time (adopting theirs).
+    fn assign_ids(&self, rels: &[String]) -> Result<()> {
+        let mut want: Vec<String> = rels.iter().filter(|r| self.id_of(r).is_none()).cloned().collect();
+        want.sort();
+        want.dedup();
+        if want.is_empty() {
+            return Ok(());
+        }
+        // One contiguous range for the whole batch: what is left of this process's block if it is
+        // enough, else a fresh reservation (the rest of the old block is simply never used).
+        let need = want.len() as u64;
+        let have = self.ids.read().map(|g| g.end - g.next).unwrap_or(0);
+        if have < need {
+            let (a, b) = self.reserve_ids(need)?;
+            let mut g = self.ids.write().map_err(|_| Error::msg("file ids poisoned"))?;
+            g.next = a;
+            g.end = b;
+        }
+        let got: Vec<(String, u64)> = {
+            let mut g = self.ids.write().map_err(|_| Error::msg("file ids poisoned"))?;
+            if g.end - g.next < need {
+                drop(g);
+                for r in &want {
+                    self.id_or_assign(r)?;
+                }
+                return Ok(());
+            }
+            want.iter().map(|r| {
+                let id = g.next;
+                g.next += 1;
+                (r.clone(), id)
+            }).collect()
+        };
+        let acts: Vec<Value> = got.iter().map(|(r, id)| json!({ "action": "create", "args": [FILEIDS, r, { "id": id }] })).collect();
+        if self.env_call("commit", vec![Value::Array(acts)]).is_ok() {
+            let mut g = self.ids.write().map_err(|_| Error::msg("file ids poisoned"))?;
+            for (r, id) in got {
+                g.by_id.insert(id, Arc::from(r.as_str()));
+                g.by_rel.insert(r, id);
+            }
+            return Ok(());
+        }
+        for r in &want {
+            self.id_or_assign(r)?;
+        }
+        Ok(())
+    }
+
+    /// The remove actions for the ids of `rels` (those that have one), and forget them here. Used
+    /// where a path leaves the store for good: no file row and no link rows reference it any more.
+    fn id_removals(&self, rels: &[&String]) -> Vec<Value> {
+        let Ok(mut g) = self.ids.write() else { return Vec::new() };
+        rels.iter()
+            .filter_map(|r| {
+                let id = g.by_rel.remove(r.as_str())?;
+                g.by_id.remove(&id);
+                Some(json!({ "action": "remove", "args": [FILEIDS, r.as_str()] }))
+            })
+            .collect()
+    }
+
+    /// Whether a row of `ty` exists under `key`.
+    fn has_row(&self, ty: &str, key: &str) -> bool {
+        self.env_call("get", vec![json!(ty), json!(key)]).is_ok_and(|v| !v.is_null())
+    }
+
+    /// A path as it is written into a row (assigning its id if new).
+    pub fn enc_file(&self, rel: &str) -> Value {
+        match self.id_or_assign(rel) {
+            Ok(id) => json!(id),
+            Err(_) => json!(rel), // a row by full path still decodes; only less compact
         }
     }
 
-    /// A path as it is written into a row (and registered, so rows written now decode).
-    pub fn enc_file(&self, rel: &str) -> Value {
-        self.ids_note_all(std::iter::once(rel), false);
-        json!(fid(rel))
+    /// The `file` value to query `rel`'s rows by (-1: it has no id, so no rows).
+    fn file_key(&self, rel: &str) -> Value {
+        self.id_of(rel).map_or(json!(-1), |id| json!(id))
     }
 
-    fn known(&self, rel: &str) -> bool {
-        self.ids_ensure();
-        self.ids.read().is_ok_and(|g| g.by_id.get(&fid(rel)).is_some_and(|r| r.as_ref() == rel))
+    /// The key prefix of `rel`'s rows.
+    fn key_prefix(&self, rel: &str) -> String {
+        match self.id_or_assign(rel) {
+            Ok(id) => fid36(id),
+            Err(_) => rel.to_string(),
+        }
     }
 
     /// A link target as written: `rel#path` → `<id36>#path`, a file `rel` → its id; anything that is
-    /// not a known file (a name) stays as it is.
+    /// not a file with an id (a name) stays as it is.
     pub fn enc_target(&self, t: &str) -> Value {
         match t.split_once('#') {
-            Some((r, rest)) if !r.is_empty() && self.known(r) => json!(format!("{}#{rest}", fid36(fid(r)))),
-            None if !t.is_empty() && self.known(t) => json!(fid(t)),
+            Some((r, rest)) if !r.is_empty() => match self.id_of(r) {
+                Some(id) => json!(format!("{}#{rest}", fid36(id))),
+                None => json!(t),
+            },
+            None if !t.is_empty() => self.id_of(t).map_or(json!(t), |id| json!(id)),
             _ => json!(t),
         }
     }
 
+    /// An id back as its path: the map, else the `fileids` index (an id another process assigned).
     fn rel_of_id(&self, id: u64) -> Option<Arc<str>> {
         self.ids_ensure();
-        self.ids.read().ok()?.by_id.get(&id).cloned()
+        if let Some(r) = self.ids.read().ok()?.by_id.get(&id).cloned() {
+            return Some(r);
+        }
+        let hits = self.env_call("query", vec![json!(FILEIDS), json!({ "id": id }), json!({ "index": ["id"], "prefix": [id], "limit": 1 })]).ok()?;
+        let rel = hits.as_array()?.first()?.get("key")?.as_str()?.to_string();
+        let mut g = self.ids.write().ok()?;
+        let r: Arc<str> = Arc::from(rel.as_str());
+        g.by_id.insert(id, r.clone());
+        g.by_rel.insert(rel, id);
+        Some(r)
     }
 
     /// A row's `file` back as its path (a string is already one).
@@ -1330,7 +1517,7 @@ impl Store {
         for r in files.values_mut() {
             r.syms_pending = true;
         }
-        self.ids_note_all(files.keys().map(String::as_str), false);
+        // The id map (read only: load runs while the JS thread waits, so it never writes).
         self.ids_ensure();
         Ok(Loaded { files, packages: self.load_packages()?.into_iter().map(|(_, p)| p).collect() })
     }
@@ -1428,7 +1615,7 @@ impl Store {
         }
         let rels: Vec<&String> = if fresh { Vec::new() } else { files.iter().map(|f| &f.0).chain(removed.iter()).collect() };
         let stale_reqs: Vec<BatchCall> =
-            rels.iter().map(|rel| self.env_req("query", vec![json!(CALLS), json!({ "file": fid(rel) }), json!({ "index": ["file"], "prefix": [fid(rel)] })])).collect();
+            rels.iter().map(|rel| self.env_req("query", vec![json!(CALLS), json!({ "file": self.file_key(rel) }), json!({ "index": ["file"], "prefix": [self.file_key(rel)] })])).collect();
         let stale: Vec<Vec<Value>> = self
             .db
             .call_batch(false, stale_reqs)?
@@ -1439,7 +1626,7 @@ impl Store {
                     v.as_array()
                         .map(|hits| {
                             hits.iter()
-                                .filter(|h| h.get("value").and_then(|x| x.get("file")).and_then(Value::as_u64) == Some(fid(rel)))
+                                .filter(|h| h.get("value").and_then(|x| x.get("file")) == Some(&self.file_key(rel)))
                                 .filter_map(|h| h.get("key").cloned())
                                 .collect()
                         })
@@ -1452,7 +1639,7 @@ impl Store {
         let mut reqs: Vec<BatchCall> = Vec::new();
         for (i, (rel, rows, (hash, sig))) in files.iter().enumerate() {
             let mut acts: Vec<Value> = stale.get(i).into_iter().flatten().map(|k| rm(CALLS, k.clone())).collect();
-            let k = fid36(fid(rel));
+            let k = self.key_prefix(rel);
             for (n, r) in rows.iter().enumerate() {
                 acts.push(put(CALLS, json!(format!("{k}:{n}")), self.enc_link(rel, r)));
             }
@@ -1462,6 +1649,9 @@ impl Store {
         for (j, rel) in removed.iter().enumerate() {
             let mut acts: Vec<Value> = stale.get(files.len() + j).into_iter().flatten().map(|k| rm(CALLS, k.clone())).collect();
             acts.push(rm(CALLFILES, json!(rel)));
+            if !self.has_row(FILES, rel) {
+                acts.extend(self.id_removals(&[rel]));
+            }
             reqs.push(self.env_req("commit", vec![Value::Array(acts)]));
         }
         for r in self.db.call_batch(false, reqs)? {
@@ -1474,7 +1664,7 @@ impl Store {
     /// most `limit` (None = all). (rows, whether the limit cut them).
     pub fn calls_where(&self, field: &str, value: &str, limit: Option<usize>) -> Result<(Vec<Value>, bool)> {
         let key = match field {
-            "file" => json!(fid(value)),
+            "file" => self.file_key(value),
             "target" => self.enc_target(value),
             _ => json!(value),
         };
@@ -1504,7 +1694,7 @@ impl Store {
     pub fn calls_where_prefix(&self, field: &str, prefix: &str) -> Result<(Vec<Value>, bool)> {
         // `rel#` (every target inside a file) is `<id36>#` as stored.
         let enc = match (field, prefix.strip_suffix('#')) {
-            ("target", Some(r)) if self.known(r) => format!("{}#", fid36(fid(r))),
+            ("target", Some(r)) if self.id_of(r).is_some() => format!("{}#", fid36(self.id_of(r).unwrap_or(0))),
             _ => prefix.to_string(),
         };
         let hits = self.env_call("query", vec![json!(CALLS), json!({}), json!({ "index": [field], "startIndex": [enc], "endIndex": [format!("{enc}\u{10FFFF}")] })])?;
@@ -1526,13 +1716,13 @@ impl Store {
         let mut out: HashMap<String, Vec<crate::record::Sym>> = HashMap::new();
         for chunk in rels.chunks(256) {
             let reqs: Vec<BatchCall> =
-                chunk.iter().map(|r| self.env_req("query", vec![json!(SYMBOLS), json!({ "file": fid(r) }), json!({ "index": ["file"], "prefix": [fid(r)] })])).collect();
+                chunk.iter().map(|r| self.env_req("query", vec![json!(SYMBOLS), json!({ "file": self.file_key(r) }), json!({ "index": ["file"], "prefix": [self.file_key(r)] })])).collect();
             for (rel, got) in chunk.iter().zip(self.db.call_batch(false, reqs)?) {
                 let Ok(Value::Array(hits)) = got else { continue };
                 let mut list: Vec<crate::record::Sym> = hits
                     .into_iter()
                     .filter_map(|mut h| h.get_mut("value").map(Value::take))
-                    .filter(|v| v.get("file").and_then(Value::as_u64) == Some(fid(rel)))
+                    .filter(|v| v.get("file") == Some(&self.file_key(rel)))
                     .map(|v| crate::record::Sym::from_value(v, Some(rel)))
                     .collect();
                 list.sort_by(|x, y| match (x.line_start(), y.line_start()) {
@@ -1550,13 +1740,13 @@ impl Store {
         let mut out: HashMap<String, Vec<Value>> = HashMap::new();
         for chunk in rels.chunks(256) {
             let reqs: Vec<BatchCall> =
-                chunk.iter().map(|r| self.env_req("query", vec![json!(CALLS), json!({ "file": fid(r) }), json!({ "index": ["file"], "prefix": [fid(r)] })])).collect();
+                chunk.iter().map(|r| self.env_req("query", vec![json!(CALLS), json!({ "file": self.file_key(r) }), json!({ "index": ["file"], "prefix": [self.file_key(r)] })])).collect();
             for (rel, got) in chunk.iter().zip(self.db.call_batch(false, reqs)?) {
                 let Ok(Value::Array(hits)) = got else { continue };
                 let rows: Vec<Value> = hits
                     .into_iter()
                     .filter_map(|mut h| h.get_mut("value").map(Value::take))
-                    .filter(|v| v.get("file").and_then(Value::as_u64) == Some(fid(rel)))
+                    .filter(|v| v.get("file") == Some(&self.file_key(rel)))
                     .filter_map(|v| self.dec_row(v))
                     .collect();
                 out.insert(rel.clone(), rows);
@@ -1678,6 +1868,8 @@ impl Store {
         if saves.is_empty() && removals.is_empty() {
             return Ok(SaveOutcome::default());
         }
+        let new_rels: Vec<String> = saves.iter().map(|f| indexed_text(f.get("rel"))).collect();
+        self.assign_ids(&new_rels)?;
         let staged: Vec<Staged> = saves.iter().map(|f| self.stage(f)).collect();
         self.prefetch(&staged);
         let removals: Vec<String> = removals.to_vec();
@@ -1693,7 +1885,7 @@ impl Store {
             let stale_reqs: Vec<BatchCall> = removals
                 .iter()
                 .chain(staged.iter().map(|f| &f.rel))
-                .map(|rel| self.env_req("query", vec![json!(SYMBOLS), json!({ "file": fid(rel) }), json!({ "index": ["file"], "prefix": [fid(rel)] })]))
+                .map(|rel| self.env_req("query", vec![json!(SYMBOLS), json!({ "file": self.file_key(rel) }), json!({ "index": ["file"], "prefix": [self.file_key(rel)] })]))
                 .collect();
             let stale: Vec<Vec<Value>> = self
                 .db
@@ -1709,6 +1901,9 @@ impl Store {
             for (rel, st) in removals.iter().zip(stale_r) {
                 let mut acts = vec![rm(FILES, json!(rel))];
                 acts.extend(st.iter().map(|k| rm(SYMBOLS, k.clone())));
+                if !self.has_row(CALLFILES, rel) {
+                    acts.extend(self.id_removals(&[rel]));
+                }
                 items.push((rel.clone(), false, None, Some(self.env_req("commit", vec![Value::Array(acts)]))));
             }
             for (f, st) in staged.iter().zip(stale_s) {
@@ -1806,8 +2001,8 @@ impl Store {
         if let Some(msg) = file.get("__unencodable").and_then(Value::as_str) {
             return Staged { rel, row: json!({ "indexed": false }), symbols: Vec::new(), warnings: Vec::new(), bad: Some(msg.to_string()), logged: file.get("__logged").and_then(Value::as_bool).unwrap_or(false) };
         }
-        // Every file the store holds has an id that decodes, symbols or not (links may target it).
-        self.ids_note_all(std::iter::once(rel.as_str()), false);
+        // Every indexed file gets an id, symbols or not (links may target it).
+        let _ = self.id_or_assign(&rel);
         let mut row = Map::new();
         row.insert("rel".into(), json!(rel));
         for k in ["hash", "size", "mtime", "lang", "lines"] {
@@ -1877,7 +2072,7 @@ impl Store {
                 Some(Value::Number(n)) if n.as_f64().map_or(false, |f| f.fract() == 0.0) => Value::Number(n.clone()),
                 _ => Value::Null,
             };
-            let key = format!("{}:{}", fid36(fid(&rel)), symbols.len());
+            let key = format!("{}:{}", self.key_prefix(&rel), symbols.len());
             let keep = |k: &str, default: Value| if truthy(s.get(k)) { s[k].clone() } else { default };
             let mut sym = Map::new();
             sym.insert("file".into(), self.enc_file(&rel));

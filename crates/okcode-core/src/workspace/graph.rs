@@ -134,11 +134,62 @@ pub struct RefsOpts {
     pub offset: usize,
     #[serde(deserialize_with = "de_bool")]
     pub include_self: bool,
+    /// match `q` inside longer identifiers too (`URI` in `toURI`); default: whole identifiers only
+    #[serde(deserialize_with = "de_bool")]
+    pub substring: bool,
 }
 impl Default for RefsOpts {
     fn default() -> Self {
-        RefsOpts { limit: 40, offset: 0, include_self: false }
+        RefsOpts { limit: 40, offset: 0, include_self: false, substring: false }
     }
+}
+
+fn ident_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80
+}
+
+/// Whether `line` holds `q` — as a whole identifier unless `substring`.
+fn line_has(line: &str, q: &str, substring: bool) -> bool {
+    if substring || q.is_empty() {
+        return line.contains(q);
+    }
+    let b = line.as_bytes();
+    let qb = q.as_bytes();
+    let (q_head, q_tail) = (ident_char(qb[0]), ident_char(qb[qb.len() - 1]));
+    let mut from = 0;
+    while let Some(i) = line[from..].find(q) {
+        let a = from + i;
+        let z = a + q.len();
+        let left_ok = !q_head || a == 0 || !ident_char(b[a - 1]);
+        let right_ok = !q_tail || z == b.len() || !ident_char(b[z]);
+        if left_ok && right_ok {
+            return true;
+        }
+        from = a + 1;
+        while from < line.len() && !line.is_char_boundary(from) {
+            from += 1;
+        }
+    }
+    false
+}
+
+fn owner_in(syms: &[crate::record::Sym], line: i64) -> Option<&crate::record::Sym> {
+    let mut best: Option<&crate::record::Sym> = None;
+    for s in syms {
+        let (Some(a), Some(b)) = (s.line_start(), s.line_end()) else { continue };
+        let (a, b) = (a as i64, b as i64);
+        if line < a || line > b {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some(c) => b - a < c.line_end().unwrap_or(0.0) as i64 - c.line_start().unwrap_or(0.0) as i64,
+        };
+        if better {
+            best = Some(s);
+        }
+    }
+    best
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -686,7 +737,7 @@ impl Workspace {
         if self.unindexed {
             return Err(not_indexed(self, "mentions()"));
         }
-        self.ensure_open()?;
+        self.ensure_open_files()?;
         let all = self.mention_hits(text)?;
         let off = o.offset;
         let n = pos(o.limit, 5);
@@ -711,6 +762,9 @@ impl Workspace {
     fn refs_inner(&self, query: &Value, o: &RefsOpts, retried: bool) -> Result<Value> {
         if self.unindexed {
             return Err(not_indexed(self, "finding uses"));
+        }
+        if let Some(st) = self.store.clone() {
+            return self.refs_streamed(&st, query, o, retried);
         }
         self.ensure_open_files()?;
         // isSecret as well as the flag: a store written under older rules can still hold `indexed: true`.
@@ -747,7 +801,7 @@ impl Workspace {
             }
             {
                 for (i, line) in content.split('\n').enumerate() {
-                    if !line.contains(q.as_str()) {
+                    if !line_has(line, &q, o.substring) {
                         continue;
                     }
                     let ln = i + 1;
@@ -989,6 +1043,257 @@ impl Workspace {
             props.insert("atLeast".into(), json!(out.len()));
         } else {
             props.insert("total".into(), json!(out.len()));
+        }
+        props.insert("truncated".into(), json!(truncated));
+        props.insert("next".into(), if truncated { json!(off + page.len()) } else { Value::Null });
+        Ok(with_props(page, Value::Object(props)))
+    }
+
+    /// refs with a store, in two passes so memory follows the PAGE, not the hits:
+    /// 1. stream every candidate file's text, keeping one compact record per hit (file, line, the
+    ///    alias a `mod.q` qualifies it with) — no symbols, no line text;
+    /// 2. label the hit files a chunk at a time (definitions from the symbol `name` index, imports and
+    ///    call lines from the store, all released per chunk), then sort and build only the page.
+    fn refs_streamed(&self, st: &Arc<crate::store::Store>, query: &Value, o: &RefsOpts, retried: bool) -> Result<Value> {
+        self.ensure_open_files()?;
+        let q = match query {
+            Value::String(s) => s.clone(),
+            other => js_string(other),
+        };
+        const RAW_CAP: usize = 50000;
+        const CHUNK: usize = 256;
+        let want: Vec<String> =
+            self.read_ix().files.values().filter(|f| f.indexed && !okcode_analysis::is_secret(&f.rel)).map(|f| f.rel.clone()).collect();
+        let (want, narrowed) = self.prefilter(want, &q, false);
+        let qual_re = regex::Regex::new(&format!(r"(^|[^A-Za-z0-9_.])([A-Za-z_$][A-Za-z0-9_$]*)\.{}(?-u:\b)", regex::escape(&q))).ok();
+        // pass 1
+        struct H {
+            file: u32,
+            line: u32,
+            alias: u32, // 0 = none, else index+1 into `aliases`
+            rank: u8,
+            call: bool,
+        }
+        let mut files: Vec<String> = Vec::new();
+        let mut aliases: Vec<String> = Vec::new();
+        let mut alias_ix: HashMap<String, u32> = HashMap::new();
+        let mut hits: Vec<H> = Vec::new();
+        let mut capped = false;
+        self.each_text(&want, narrowed, &mut |f, content| {
+            if !content.contains(q.as_str()) {
+                return true;
+            }
+            let fi = files.len() as u32;
+            let mut any = false;
+            for (i, line) in content.split('\n').enumerate() {
+                if !line_has(line, &q, o.substring) {
+                    continue;
+                }
+                any = true;
+                let alias = match qual_re.as_ref().and_then(|re| re.captures(line)) {
+                    Some(m) => {
+                        let a = m[2].to_string();
+                        let n = aliases.len() as u32 + 1;
+                        *alias_ix.entry(a.clone()).or_insert_with(|| {
+                            aliases.push(a);
+                            n
+                        })
+                    }
+                    None => 0,
+                };
+                hits.push(H { file: fi, line: (i + 1) as u32, alias, rank: 2, call: false });
+                if hits.len() >= RAW_CAP {
+                    capped = true;
+                    break;
+                }
+            }
+            if any {
+                files.push(f.rel.clone());
+            }
+            !capped
+        })?;
+        // definitions of a name, by file (the symbol `name` index), and their declaration lines
+        let mut defs: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut decl_lines: HashSet<(String, i64)> = HashSet::new();
+        let mut defines = |name: &str, defs: &mut HashMap<String, HashSet<String>>, decl: Option<&mut HashSet<(String, i64)>>| -> Result<()> {
+            if defs.contains_key(name) {
+                return Ok(());
+            }
+            let (rows, _) = st.symbols_named(name, 200_000)?;
+            let mut set = HashSet::new();
+            let mut decl = decl;
+            for r in &rows {
+                if let Some(f) = r.get("file").and_then(Value::as_str) {
+                    set.insert(f.to_string());
+                    if let (Some(d), Some(l)) = (decl.as_deref_mut(), r.get("lineStart").and_then(Value::as_f64)) {
+                        d.insert((f.to_string(), l as i64));
+                    }
+                }
+            }
+            defs.insert(name.to_string(), set);
+            Ok(())
+        };
+        defines(&q, &mut defs, Some(&mut decl_lines))?;
+        if !o.include_self {
+            hits.retain(|h| !decl_lines.contains(&(files[h.file as usize].clone(), h.line as i64)));
+        }
+        // pass 2: labels, a chunk of hit files at a time
+        self.calls_sync()?;
+        let mut by_file: Vec<(usize, usize)> = Vec::new(); // hit ranges per file (hits are grouped by file)
+        {
+            let mut a = 0;
+            while a < hits.len() {
+                let mut z = a + 1;
+                while z < hits.len() && hits[z].file == hits[a].file {
+                    z += 1;
+                }
+                by_file.push((a, z));
+                a = z;
+            }
+        }
+        for group in by_file.chunks(CHUNK) {
+            let rels: Vec<String> = group.iter().map(|(a, _)| files[hits[*a].file as usize].clone()).collect();
+            let map = self.imports_from_links(st, &rels)?;
+            let binds = |e: &okcode_analysis::edges::edges::Edge| -> Option<String> {
+                if e.to.is_empty() {
+                    return None;
+                }
+                match e.names.iter().flatten().find(|n| n.local.as_deref() == Some(q.as_str())) {
+                    Some(p) => p.imported.clone(),
+                    None if e.name.as_deref() == Some(q.as_str()) => Some(q.clone()),
+                    None => None,
+                }
+            };
+            let targets: Vec<String> = map.values().flatten().filter(|e| binds(e).is_some()).map(|e| e.to.clone()).collect();
+            let tmap = self.imports_from_links(st, &targets)?;
+            let mut names: Vec<String> = map.values().flatten().filter_map(|e| binds(e)).collect();
+            names.sort();
+            names.dedup();
+            for n in &names {
+                defines(n, &mut defs, None)?;
+            }
+            let fresh_refs: HashMap<String, HashSet<i64>> = {
+                let ix = self.read_ix();
+                rels.iter()
+                    .filter_map(|r| {
+                        let f = ix.files.get(r)?;
+                        let Some(Value::Array(a)) = f.extra_get("references") else { return None };
+                        let lines = a
+                            .iter()
+                            .filter(|x| x.get("name").and_then(Value::as_str) == Some(q.as_str()) && x.get("kind").and_then(Value::as_str).map_or(true, |k| k == "call"))
+                            .filter_map(|x| x.get("line").and_then(Value::as_i64))
+                            .collect();
+                        Some((r.clone(), lines))
+                    })
+                    .collect()
+            };
+            let need: Vec<String> = rels.iter().filter(|r| !fresh_refs.contains_key(*r)).cloned().collect();
+            let mut stored = st.call_lines_of(&need, &q)?;
+            let langs: HashMap<String, String> = {
+                let ix = self.read_ix();
+                rels.iter().filter_map(|r| ix.files.get(r).map(|f| (r.clone(), f.lang.clone()))).collect()
+            };
+            let qdefs = defs.get(&q).cloned().unwrap_or_default();
+            for (k, (a, z)) in group.iter().enumerate() {
+                let rel = &rels[k];
+                let edges: &[okcode_analysis::edges::edges::Edge] = map.get(rel).map(Vec::as_slice).unwrap_or(&[]);
+                let local = qdefs.contains(rel);
+                let imported = !local
+                    && edges.iter().any(|e| {
+                        let Some(name) = binds(e) else { return false };
+                        if defs.get(&name).is_some_and(|d| d.contains(&e.to)) {
+                            return true;
+                        }
+                        tmap.get(&e.to).into_iter().flatten().any(|e2| {
+                            if !e2.reexport || e2.to.is_empty() {
+                                return false;
+                            }
+                            let p2 = e2.names.iter().flatten().find(|n| n.imported.as_deref() == Some(name.as_str()));
+                            (p2.is_some() || e2.names.is_none()) && defs.get(&name).is_some_and(|d| d.contains(&e2.to))
+                        })
+                    });
+                let lang = langs.get(rel).map(String::as_str).unwrap_or("");
+                let qualified = |alias: &str| -> bool {
+                    if lang != "go" && lang != "python" {
+                        return false;
+                    }
+                    edges.iter().any(|e| {
+                        if e.to.is_empty() || !qdefs.contains(&e.to) {
+                            return false;
+                        }
+                        let first = e.names.as_ref().and_then(|n| n.first()).and_then(|n| n.local.clone()).filter(|s| !s.is_empty());
+                        let src = e.from.clone().unwrap_or_default();
+                        if lang == "go" {
+                            e.kind.as_deref() == Some("import") && first.unwrap_or_else(|| src.rsplit('/').next().unwrap_or("").to_string()) == alias
+                        } else {
+                            e.kind.as_deref() == Some("modimport") && first.or_else(|| (!src.contains('.')).then(|| src.clone())).is_some_and(|b| !b.is_empty() && b == alias)
+                        }
+                    })
+                };
+                let calls = fresh_refs.get(rel).cloned().or_else(|| stored.remove(rel)).unwrap_or_default();
+                for h in &mut hits[*a..*z] {
+                    h.rank = if local {
+                        0
+                    } else if imported || (h.alias > 0 && qualified(&aliases[h.alias as usize - 1])) {
+                        1
+                    } else {
+                        2
+                    };
+                    h.call = calls.contains(&(h.line as i64));
+                }
+            }
+        }
+        hits.sort_by_key(|h| h.rank);
+        // the page: text, owner and hash for just these hits
+        let off = o.offset;
+        let n = pos(o.limit, 40);
+        let page_hits: Vec<&H> = hits.iter().skip(off).take(n).collect();
+        let mut page_rels: Vec<String> = page_hits.iter().map(|h| files[h.file as usize].clone()).collect();
+        page_rels.sort();
+        page_rels.dedup();
+        let syms = st.symbols_of_files(&page_rels)?;
+        let mut texts: HashMap<String, Arc<str>> = HashMap::new();
+        for r in &page_rels {
+            if let Some(t) = self.text_of_fresh(r)? {
+                texts.insert(r.clone(), t);
+            }
+        }
+        let label = |r: u8| match r {
+            0 => "local",
+            1 => "imported",
+            _ => "textual",
+        };
+        let page: Vec<Value> = page_hits
+            .iter()
+            .map(|h| {
+                let rel = &files[h.file as usize];
+                let owner = syms.get(rel).and_then(|s| owner_in(s, h.line as i64));
+                let text = texts.get(rel).and_then(|t| t.split('\n').nth(h.line as usize - 1)).map(|l| slice_utf16(l.trim_matches(js_ws), 160)).unwrap_or_default();
+                let mut m = Map::new();
+                m.insert("file".into(), json!(rel));
+                m.insert("line".into(), json!(h.line));
+                m.insert("symbol".into(), json!(owner.map(|ow| ow.path().filter(|p| !p.is_empty()).or(ow.name()).unwrap_or_default().to_string()).unwrap_or_else(|| "(top level)".to_string())));
+                m.insert("kind".into(), owner.and_then(|ow| ow.field("kind").map(|v| v.into_owned())).unwrap_or(Value::Null));
+                m.insert("text".into(), json!(text));
+                m.insert("confidence".into(), json!(label(h.rank)));
+                m.insert("label".into(), json!(label(h.rank)));
+                m.insert("call".into(), json!(h.call));
+                m.insert("at".into(), json!(self.read_ix().files.get(rel).and_then(|f| f.hash.clone())));
+                Value::Object(m)
+            })
+            .collect();
+        if !retried && !page.is_empty() && self.changed(&page_rels)? {
+            return self.refs_streamed(st, query, o, true);
+        }
+        let truncated = capped || off + page.len() < hits.len();
+        let mut props = Map::new();
+        props.insert("offset".into(), json!(off));
+        props.insert("capped".into(), json!(capped));
+        if capped {
+            props.insert("total".into(), Value::Null);
+            props.insert("atLeast".into(), json!(hits.len()));
+        } else {
+            props.insert("total".into(), json!(hits.len()));
         }
         props.insert("truncated".into(), json!(truncated));
         props.insert("next".into(), if truncated { json!(off + page.len()) } else { Value::Null });

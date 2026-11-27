@@ -19,6 +19,14 @@
   `file` field, the row keys and link targets. Ids come from a store-wide counter that each process reserves in
   blocks under a version check, so concurrent processes never share one; a removed file's id is never reused. Paths
   are translated inside the store: okcode's API and output still speak paths. Existing stores re-index once.
+- `refs` memory follows the page, not the number of hits: it streams the files keeping one compact record per hit,
+  labels the hit files a chunk at a time (definitions from the symbol name index, never by loading all symbols),
+  and builds text, owner and labels only for the page. Totals stay exact.
+- `refs` matches whole identifiers by default (`URI` no longer matches `toURI` or `URITemplate`); `--substring` /
+  `{ substring: true }` restores matching inside longer names. Hit counts drop for names that are part of others.
+- `mentions` no longer loads every symbol.
+- `okcode sync` keeps waiting while embeddings make progress (one internal wait could return early, leaving files
+  unembedded), and says plainly when embedding stops progressing and how many files are left.
 - Every query opens faster and lighter on large repositories: a file row now holds only what every file needs (hash,
   size, mtime, language, flags). Imports/exports and raw call sites moved to their own tables, read per file where
   resolution or `refs` needs them, so an open reads about 4.5 MB instead of 130 MB on vscode (django: 0.25 → 0.08 s

@@ -22,7 +22,7 @@ pub const METHODS: &[&str] = &[
 ];
 pub const SYNC_METHODS: &[&str] = &["isLibraryPath", "scanWarnings"];
 /// The methods that never read a symbol: they run without loading them.
-const SYMBOL_FREE: &[&str] = &["refresh", "scanWarnings", "sync", "flush", "grep", "isLibraryPath", "glob", "close", "callers", "callees", "coverage", "docs", "subtypes", "supertypes", "symbols", "outline", "readFile", "readAt", "impact", "importers", "refs", "find"];
+const SYMBOL_FREE: &[&str] = &["refresh", "scanWarnings", "sync", "flush", "grep", "isLibraryPath", "glob", "close", "callers", "callees", "coverage", "docs", "subtypes", "supertypes", "symbols", "outline", "readFile", "readAt", "impact", "importers", "refs", "find", "mentions"];
 
 fn arg(args: &[Value], i: usize) -> Value {
     args.get(i).cloned().unwrap_or(Value::Null)

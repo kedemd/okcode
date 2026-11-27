@@ -312,7 +312,7 @@ pub fn find(w: &Ws) -> R {
 
 pub fn refs(w: &Ws) -> R {
     let q = need(w.a.positional.first().cloned(), "refs needs a query")?;
-    let hits = w.call("refs", vec![json!(q), json!({ "limit": num_or(w.a, "limit", 40.0), "offset": num_or(w.a, "offset", 0.0) })])?;
+    let hits = w.call("refs", vec![json!(q), json!({ "limit": num_or(w.a, "limit", 40.0), "offset": num_or(w.a, "offset", 0.0), "substring": w.a.on("substring") })])?;
     if w.json() {
         j(&plain(&hits));
         return Ok(());

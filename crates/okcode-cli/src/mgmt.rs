@@ -113,7 +113,27 @@ fn wait_embedded(s: &Session, opened: &Opened, ws_id: &str) {
             }
         })
     };
-    let _ = store.settle(None);
+    // One settle may return before the work is done (it gives up on a wait); keep going while
+    // embedding makes progress, and say so plainly when it stops making any.
+    let counts = || -> (f64, f64) {
+        let Ok(st) = s.oc.status(Some(ws_id)) else { return (0.0, 0.0) };
+        st["workspaces"][0]["embedders"].as_array().map_or((0.0, 0.0), |e| {
+            e.iter().fold((0.0, 0.0), |(d, p), x| (d + x["done"].as_f64().unwrap_or(0.0), p + x["pending"].as_f64().unwrap_or(0.0)))
+        })
+    };
+    let mut last_done = -1.0;
+    loop {
+        let _ = store.settle(None);
+        let (done, pending) = counts();
+        if pending <= 0.0 {
+            break;
+        }
+        if done <= last_done {
+            err(&format!("# {} file(s) still to embed; embedding stopped making progress — run `okcode sync` again to continue", crate::render::js_num(pending)));
+            break;
+        }
+        last_done = done;
+    }
     stop.store(true, Ordering::Relaxed);
     let _ = ticker.join();
 }

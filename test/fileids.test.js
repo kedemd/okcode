@@ -131,3 +131,34 @@ describe('file ids', () => {
         assert.notEqual(idOf(env, 'app/fresh.ts'), gone, 'never reused');
     });
 });
+
+describe('refs at scale', () => {
+    it('pages over many hits with an exact total; whole identifiers unless substring', async () => {
+        const { base, root } = tmpRoot('refscale');
+        fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(root, 'src/def.ts'), 'export function useIt(n: number) { return n; }\n');
+        const line = "useIt(1); useItLater(2);\n";
+        for (let i = 0; i < 60; i++) fs.writeFileSync(path.join(root, `src/u${i}.ts`), "import { useIt } from './def';\n" + line.repeat(200));
+        const access = localFs(root);
+        const db = new OKDB(path.join(base, 'okdb'), { auth: { open: true } });
+        await db.open();
+        try {
+            const st = await openStore({ db, id: 'scale', access });
+            const ws = await openWorkspace({ id: 'scale', access, store: st });
+            await ws.sync();
+            await ws.flush();
+            const r = await ws.refs('useIt', { limit: 25 });
+            assert.equal(r.length, 25);
+            assert.equal(r.total, 60 * 201, 'every use line + every import line, nothing from useItLater');
+            assert.ok(r.every((h) => h.label === 'local' || h.label === 'imported'), JSON.stringify(r.slice(0, 3)));
+            const page2 = await ws.refs('useIt', { limit: 100, offset: 12000 });
+            assert.equal(page2.length, 60 * 201 - 12000);
+            const sub = await ws.refs('useItLater', { limit: 1 });
+            assert.equal(sub.total, 60 * 200);
+            await ws.close();
+        } finally {
+            await db.close();
+            fs.rmSync(base, { recursive: true, force: true });
+        }
+    });
+});

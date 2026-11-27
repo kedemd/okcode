@@ -1246,11 +1246,12 @@ impl Store {
 
     /// Replace the call rows of each file in `files` ((rel, rows, Some((hash, sig))) — rows keyed
     /// `rel::<n>`) and drop those of `removed`, one commit per file.
-    pub fn calls_replace(&self, files: &[(String, Vec<Value>, (String, String))], removed: &[String]) -> Result<()> {
+    /// `fresh`: the table holds no rows for these files yet (a first build): no stale-row query.
+    pub fn calls_replace(&self, files: &[(String, Vec<Value>, (String, String))], removed: &[String], fresh: bool) -> Result<()> {
         if files.is_empty() && removed.is_empty() {
             return Ok(());
         }
-        let rels: Vec<&String> = files.iter().map(|f| &f.0).chain(removed.iter()).collect();
+        let rels: Vec<&String> = if fresh { Vec::new() } else { files.iter().map(|f| &f.0).chain(removed.iter()).collect() };
         let stale_reqs: Vec<BatchCall> =
             rels.iter().map(|rel| self.env_req("query", vec![json!(CALLS), json!({ "file": rel }), json!({ "index": ["file"], "prefix": [rel] })])).collect();
         let stale: Vec<Vec<Value>> = self
@@ -1275,7 +1276,7 @@ impl Store {
         let put = |ty: &str, key: Value, v: Value| json!({ "action": "put", "args": [ty, key, v] });
         let mut reqs: Vec<BatchCall> = Vec::new();
         for (i, (rel, rows, (hash, sig))) in files.iter().enumerate() {
-            let mut acts: Vec<Value> = stale[i].iter().map(|k| rm(CALLS, k.clone())).collect();
+            let mut acts: Vec<Value> = stale.get(i).into_iter().flatten().map(|k| rm(CALLS, k.clone())).collect();
             for (n, r) in rows.iter().enumerate() {
                 acts.push(put(CALLS, json!(format!("{rel}::{n}")), r.clone()));
             }
@@ -1283,7 +1284,7 @@ impl Store {
             reqs.push(self.env_req("commit", vec![Value::Array(acts)]));
         }
         for (j, rel) in removed.iter().enumerate() {
-            let mut acts: Vec<Value> = stale[files.len() + j].iter().map(|k| rm(CALLS, k.clone())).collect();
+            let mut acts: Vec<Value> = stale.get(files.len() + j).into_iter().flatten().map(|k| rm(CALLS, k.clone())).collect();
             acts.push(rm(CALLFILES, json!(rel)));
             reqs.push(self.env_req("commit", vec![Value::Array(acts)]));
         }
@@ -1363,6 +1364,57 @@ impl Store {
                     .collect();
                 out.insert(rel.clone(), rows);
             }
+        }
+        Ok(out)
+    }
+
+    /// The stored symbols for which `keep(name, path, doc, kind)` holds, streamed: each row's few
+    /// string fields are read in place and only kept rows are decoded (no symbol table in memory).
+    pub fn symbols_matching(&self, keep: &mut dyn FnMut(&str, &str, &str, &str) -> bool) -> Result<Vec<Value>> {
+        let mut out: Vec<Value> = Vec::new();
+        let bad = |e: String| Error::msg(format!("okdb reply: {e}"));
+        let in_place = self.scan_rows_raw(SYMBOLS, &mut |_, p| {
+            let start = p.pos();
+            let Some(n) = p.map_len().map_err(bad)? else { return Ok(()) };
+            let (mut name, mut path, mut doc, mut kind) = (None, None, None, None);
+            for _ in 0..n {
+                let k = p.str().map_err(bad)?;
+                let slot = match k.as_deref() {
+                    Some("name") => Some(&mut name),
+                    Some("path") => Some(&mut path),
+                    Some("doc") => Some(&mut doc),
+                    Some("kind") => Some(&mut kind),
+                    _ => None,
+                };
+                match slot {
+                    Some(sl) => {
+                        let at = p.pos();
+                        match p.str() {
+                            Ok(Some(v)) => *sl = Some(v),
+                            _ => {
+                                *p = p.at(at);
+                                p.skip().map_err(bad)?;
+                            }
+                        }
+                    }
+                    None => p.skip().map_err(bad)?,
+                }
+            }
+            let g = |x: &Option<std::borrow::Cow<str>>| x.as_deref().unwrap_or("").to_string();
+            if keep(&g(&name), &g(&path), &g(&doc), &g(&kind)) {
+                if let Some(v) = p.at(start).value().map_err(bad)? {
+                    out.push(v);
+                }
+            }
+            Ok(())
+        })?;
+        if !in_place {
+            self.scan_rows(SYMBOLS, |_, v| {
+                let g = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                if keep(&g("name"), &g("path"), &g("doc"), &g("kind")) {
+                    out.push(v.clone());
+                }
+            })?;
         }
         Ok(out)
     }

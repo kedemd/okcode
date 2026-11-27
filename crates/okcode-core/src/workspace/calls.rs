@@ -436,7 +436,9 @@ fn import_rows(rel: &str, edges: &[Edge]) -> Vec<Value> {
             m.insert("kind".into(), json!("import"));
             m.insert("file".into(), json!(rel));
             m.insert("line".into(), json!(e.line));
-            m.insert("name".into(), json!(e.name.clone().unwrap_or_default()));
+            if let Some(n) = e.name.as_deref().filter(|n| !n.is_empty()) {
+                m.insert("name".into(), json!(n));
+            }
             if !e.to.is_empty() {
                 m.insert("target".into(), json!(e.to));
             }
@@ -687,8 +689,13 @@ impl Workspace {
         if dirty.is_empty() && removed.is_empty() {
             return Ok(json!({ "resolved": 0 }));
         }
+        let trace = std::env::var("OKCODE_TRACE_SYNC").is_ok();
+        let t0 = std::time::Instant::now();
+        let mut ph: Vec<(&str, f64)> = Vec::new();
+        let mut lap = { let mut last = std::time::Instant::now(); move || { let d = last.elapsed().as_secs_f64(); last = std::time::Instant::now(); d } };
         // The files being resolved need their symbols (signatures, definitions): just theirs.
         self.ensure_file_symbols(&dirty)?;
+        ph.push(("symbols", lap()));
         // The signature of each file being resolved, now that its symbols are here. A file "moved" when
         // its symbols differ from what its rows were resolved against (new files too; an unknown stored
         // signature — rows written by an older okcode — counts as unchanged: the version decides those).
@@ -757,6 +764,7 @@ impl Workspace {
             }
         }
         let total = dirty.len();
+        ph.push(("plan", lap()));
         // The workspace's resolution context, once; edges are then resolved per chunk (never all held).
         // Edge resolution reads symbols only for Java/C# type indexes and okjs components: load just those.
         let typed: Vec<String> = self
@@ -769,9 +777,11 @@ impl Workspace {
         self.ensure_file_symbols(&typed)?;
         let lite: Vec<FileRow> = self.read_ix().files.values().map(super::graph::file_row_lite).collect();
         let resolver = EdgeResolver::new(&lite, &EdgeAccess(self.access.clone()));
+        ph.push(("resolver", lap()));
         // "Does anything here define this name?" — the store's symbol-name index, each name asked once.
         // A large build reads every name once (a set of names, no symbols); a small one asks per name.
         let all_names: Option<HashSet<String>> = if dirty.len() > 1000 { Some(store.symbol_names()?) } else { None };
+        ph.push(("names", lap()));
         let known: std::cell::RefCell<HashMap<String, bool>> = std::cell::RefCell::new(HashMap::new());
         let defined = |name: &str| -> bool {
             if let Some(all) = &all_names {
@@ -784,7 +794,12 @@ impl Workspace {
             known.borrow_mut().insert(name.to_string(), k);
             k
         };
+        // Resolved edges, kept across chunks (hub files are imported by nearly every chunk), bounded.
+        let mut edge_cache: HashMap<String, Vec<Edge>> = HashMap::new();
+        let first_build = done.is_empty();
+        let (mut t_refs, mut t_edges, mut t_rows, mut t_docs, mut t_write) = (0.0, 0.0, 0.0, 0.0, 0.0);
         for chunk in dirty.chunks(SYNC_CHUNK) {
+            lap();
             // Call sites: a freshly parsed record carries its own; the rest are read from the store.
             let need: Vec<String> = {
                 let ix = self.read_ix();
@@ -792,25 +807,34 @@ impl Workspace {
             };
             let need: Vec<String> = need.into_iter().filter(|r| !is_doc(r)).collect();
             let mut stored = store.references_of(&need)?;
+            t_refs += lap();
             let mut batch: Vec<(String, Vec<Value>, (String, String))> = {
                 let ix = self.read_ix();
                 // This chunk's edges, plus one hop of their targets (re-exports are followed one hop).
+                if edge_cache.len() > 8192 {
+                    edge_cache.clear();
+                }
                 let mut edges: HashMap<String, Vec<Edge>> = HashMap::new();
-                for rel in chunk {
-                    if let Some(f) = ix.files.get(rel) {
-                        edges.insert(rel.clone(), resolver.resolve(&super::graph::file_row(f), &lite));
+                let mut get = |rel: &str, edges: &mut HashMap<String, Vec<Edge>>| {
+                    if edges.contains_key(rel) {
+                        return;
                     }
+                    if let Some(e) = edge_cache.get(rel) {
+                        edges.insert(rel.to_string(), e.clone());
+                    } else if let Some(f) = ix.files.get(rel) {
+                        let e = resolver.resolve(&super::graph::file_row(f), &lite);
+                        edge_cache.insert(rel.to_string(), e.clone());
+                        edges.insert(rel.to_string(), e);
+                    }
+                };
+                for rel in chunk {
+                    get(rel, &mut edges);
                 }
                 let hop: Vec<String> = edges.values().flatten().map(|e| e.to.clone()).filter(|t| !t.is_empty() && !edges.contains_key(t)).collect();
                 for t in hop {
-                    if edges.contains_key(&t) {
-                        continue;
-                    }
-                    if let Some(f) = ix.files.get(&t) {
-                        let e = resolver.resolve(&super::graph::file_row(f), &lite);
-                        edges.insert(t, e);
-                    }
+                    get(&t, &mut edges);
                 }
+                t_edges += lap();
                 // Resolution reads the symbols of these files and the files they import from.
                 let mut need: Vec<String> = edges.keys().cloned().collect();
                 need.extend(edges.values().flatten().map(|e| e.to.clone()).filter(|t| !t.is_empty()));
@@ -818,7 +842,7 @@ impl Workspace {
                 self.ensure_file_symbols(&need)?;
                 let ix = self.read_ix();
                 let ctx = Ctx { files: &ix.files, edges: &edges, defined: Some(&defined) };
-                chunk
+                let out = chunk
                     .iter()
                     .filter(|rel| !is_doc(rel))
                     .filter_map(|rel| {
@@ -831,12 +855,20 @@ impl Workspace {
                         rows.extend(import_rows(rel, edges.get(rel).map(Vec::as_slice).unwrap_or(&[])));
                         Some((rel.clone(), rows, cur.get(rel).cloned().unwrap_or_default()))
                     })
-                    .collect()
+                    .collect();
+                t_rows += lap();
+                out
             };
             batch.extend(self.doc_rows(&store, chunk, &cur)?);
-            store.calls_replace(&batch, &[])?;
+            t_docs += lap();
+            store.calls_replace(&batch, &[], first_build)?;
+            t_write += lap();
         }
-        store.calls_replace(&[], &removed)?;
+        store.calls_replace(&[], &removed, false)?;
+        if trace {
+            ph.extend([("refs", t_refs), ("edges", t_edges), ("rows", t_rows), ("docs", t_docs), ("write", t_write)]);
+            eprintln!("calls_sync {} files in {:.1}s: {}", total, t0.elapsed().as_secs_f64(), ph.iter().map(|(k, v)| format!("{k}={v:.1}")).collect::<Vec<_>>().join(" "));
+        }
         Ok(json!({ "resolved": total, "removed": removed.len() }))
     }
 

@@ -1072,7 +1072,7 @@ impl Workspace {
         let q = query.to_lowercase();
         let mut out: IndexMap<String, Map<String, Value>> = IndexMap::new();
         // Open BEFORE querying the store, so a full-text hit is checked against the graph as it is now.
-        self.ensure_open()?;
+        self.ensure_open_files()?;
         let store = self.store.as_ref();
         // Both full-text indexes, strictly, then both loosely — and only if strict found nothing ANYWHERE.
         let mut symbol_hits: Vec<Value> = match store {
@@ -1114,7 +1114,33 @@ impl Workspace {
         }
         drop(ix);
         // Substring matching still runs and merges: FTS misses partial identifiers.
-        {
+        // With the symbol table not in memory, the match streams from the store (rows read in place).
+        let streamed: Option<Vec<Value>> = match store {
+            Some(st) if self.read_ix().symbols_pending => Some(st.symbols_matching(&mut |name, path, doc, k| {
+                if kind.is_some_and(|want| want != k) {
+                    return false;
+                }
+                let nm = (!name.is_empty()).then_some(name);
+                let pa = (!path.is_empty()).then_some(path);
+                name_score(&q, nm, pa) != 0 || contains_ci(doc, &q)
+            })?),
+            _ => None,
+        };
+        if let Some(rows) = streamed {
+            let ix = self.read_ix();
+            for v in rows {
+                let Some(f) = vstr(&v, "file").and_then(|r| ix.files.get(r)) else { continue };
+                let s = Sym::from_value(v, Some(&f.rel));
+                let mut score = name_score(&q, vstr(&s, "name"), vstr(&s, "path"));
+                if score == 0 && contains_ci(vstr(&s, "doc").unwrap_or(""), &q) {
+                    score = 25;
+                }
+                if score == 0 {
+                    continue;
+                }
+                offer(&mut out, symbol_hit(f, &s, vec![("score", json!(score))]));
+            }
+        } else {
             let ix = self.read_ix();
             for f in ix.files.values() {
                 for s in f.symbols.iter() {
@@ -1138,6 +1164,7 @@ impl Workspace {
         if !content_hits.is_empty() {
             let rels: Vec<String> = content_hits.iter().filter_map(|h| vstr(h, "file").map(String::from)).collect();
             self.verify(&rels, false)?;
+            self.ensure_file_symbols(&rels)?;
         }
         let ix = self.read_ix();
         for hit in &content_hits {

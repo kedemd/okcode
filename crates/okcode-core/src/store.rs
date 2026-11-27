@@ -43,6 +43,8 @@ const ID_COUNTER: &str = "fileids.next";
 /// ids a process reserves at once (one guarded counter write per block)
 const ID_BLOCK: u64 = 1024;
 pub const FTS_NAME: &str = "text";
+/// Above this many candidates fts.contains answers null and narrow() falls back to the target / a scan.
+const CONTAINS_LIMIT: u64 = 9_007_199_254_740_991;
 pub const CONTENT: &str = "content";
 pub const PREPARED: &str = "prepared";
 
@@ -2275,6 +2277,24 @@ impl Store {
     pub fn content_candidates_ordered(&self, literal: &str) -> Result<Option<Vec<String>>> {
         if !self.content_fts {
             return Ok(None);
+        }
+        // okdb's fts.contains: a sound, case-insensitive superset straight from the term dictionary (infix,
+        // stopwords, truncation and pending writes handled okdb-side), or null = unknown. Older okdb builds
+        // don't have it (NOT_IMPLEMENTED_NATIVE) → the term-search path below. ASCII-only literals: contains
+        // promises ASCII folding, and okcode's ignore-case is Unicode.
+        if literal.is_ascii() {
+            let opts = json!({ "limit": CONTAINS_LIMIT });
+            if let Ok(v) = self.db.call("fts", None, "contains", vec![json!(FILES), json!(FTS_NAME), json!(literal), opts, json!(self.env_name)]) {
+                if let Some(a) = v.as_array() {
+                    let mut seen = HashSet::new();
+                    return Ok(Some(a.iter().filter_map(|k| k.as_str().map(String::from)).filter(|k| seen.insert(k.clone())).collect()));
+                }
+                // Null: unknown to the index. The term search can't do better (no indexable run, not ready,
+                // lagging, or too many candidates) → let the caller fall back to the target / a scan.
+                if v.is_null() {
+                    return Ok(None);
+                }
+            }
         }
         let stop: Vec<String> = STOPWORDS.iter().map(|s| s.to_string()).collect();
         let terms = okcode_analysis::grep::index_terms(literal, &stop, 2, 64);

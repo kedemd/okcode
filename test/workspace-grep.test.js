@@ -154,8 +154,56 @@ for (const fac of FACADES) {
                 fs.rmSync(base, { recursive: true, force: true });
             });
             const write = (rel, text) => fs.writeFileSync(path.join(root, rel), text);
-            return { ws, root, write, access };
+            return { ws, root, write, access, st };
         }
+
+        // Only okdb's fts.contains answers an open infix like this; the older term search can't (null).
+        const hasContains = (st) => st.contentCandidates('ELLO_AL') !== null;
+        const key = (r) => r.matches.map((m) => `${m.file}:${m.line}:${m.col}`);
+
+        it('a mid-identifier literal narrows through the index, same answer as a scan', async () => {
+            const { ws, st } = await setup();
+            const { ws: plain } = await setup({ store: false });
+            for (const lit of ['ELLO_AL', 'elloC', 'ultipl']) {
+                const r = await ws.grep(lit);
+                const s = await plain.grep(lit);
+                if (hasContains(st)) assert.equal(r.via, 'index', lit);
+                assert.deepEqual(key(r), key(s), lit);
+                assert.ok(lit === 'ultipl' || r.matches.length > 0, lit);
+            }
+        });
+
+        it('soundness: the index path finds exactly what a scan finds, for random substrings', async () => {
+            const { ws, root, st } = await setup();
+            const { ws: plain } = await setup({ store: false });
+            const texts = [];
+            const walk = (d) => {
+                for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+                    if (e.name.startsWith('.') || e.name === 'dist' || e.name === 'node_modules') continue;
+                    const p = path.join(d, e.name);
+                    if (e.isDirectory()) walk(p);
+                    else texts.push(fs.readFileSync(p, 'utf8'));
+                }
+            };
+            walk(root);
+            let seed = 12345;
+            const rnd = (n) => ((seed = (seed * 1103515245 + 12345) % 2147483648) % n);
+            let indexed = 0;
+            for (let i = 0; i < 120; i++) {
+                const t = texts[rnd(texts.length)];
+                if (t.length < 4) continue;
+                const len = 2 + rnd(14);
+                const at = rnd(Math.max(1, t.length - len));
+                const lit = t.slice(at, at + len);
+                if (!lit.trim() || /[\r\n]/.test(lit)) continue;
+                const o = { caseSensitive: rnd(2) === 0, maxMatches: 100000, maxPerFile: 100000 };
+                const r = await ws.grep(lit, o);
+                const s = await plain.grep(lit, o);
+                if (r.via === 'index') indexed++;
+                assert.deepEqual(key(r), key(s), JSON.stringify(lit));
+            }
+            if (hasContains(st)) assert.ok(indexed > 20, `index path taken ${indexed} times`);
+        });
 
         it('every matching line per file, with text and column, in path order', async () => {
             const { ws } = await setup();
@@ -193,7 +241,8 @@ for (const fac of FACADES) {
             // Never: a secret, a pruned directory, a dot-directory, gitignored state.
             for (const f of ['.env', 'dist/bundle.js', '.cache/blob.js', 'session-state/key-1.json'])
                 assert.ok(!r.files.some((x) => x.file === f), f);
-            if (fac.name === 'shell/bash') assert.equal(r.via, 'target', 'the target pre-filtered the literal');
+            // With okdb's fts.contains the ready index narrows first; without it the target pre-filters.
+            if (fac.name === 'shell/bash') assert.ok(['index', 'target'].includes(r.via), r.via);
         });
 
         it('case: sensitive and smart', async () => {
@@ -393,9 +442,10 @@ for (const fac of FACADES) {
                 now.matches.map((m) => `${m.file}:${m.line}`),
                 ['lib/factory.js:2', 'lib/math.js:9'],
             );
-            // An open word has no sound index term: every file is read.
+            // An open word has no sound index term (fts.contains answers it from the dictionary; without it
+            // every file is read).
             const open = await ws.grep('twice');
-            assert.ok(['scan', 'target'].includes(open.via), open.via);
+            assert.ok(['scan', 'target', 'index'].includes(open.via), open.via);
             assert.deepEqual(
                 open.matches.map((m) => `${m.file}:${m.line}`),
                 ['lib/math.js:13', 'lib/math.js:14', 'lib/math.js:16'],

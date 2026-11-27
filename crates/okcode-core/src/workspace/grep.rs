@@ -153,12 +153,8 @@ impl Workspace {
         if rels.is_empty() {
             return (rels, fallback);
         }
-        if self.caps.files_containing {
-            if let Ok(Some(hit)) = self.access.files_containing(&rels, literal, matcher.ignore_case) {
-                let kept = rels.into_iter().filter(|r| hit.contains(r)).collect();
-                return (kept, "target");
-            }
-        }
+        // A ready index narrows HERE, for free; the target's pre-filter would re-grep every file over the
+        // transport on every call. The target is the fallback for what the index cannot answer.
         if ready {
             if let Some(store) = &self.store {
                 // Deliberately lenient: a store error falls back to a plain scan (JS would reject).
@@ -185,7 +181,7 @@ impl Workspace {
         // No index to narrow with (regex-only literal, `fts: symbols`, not ready yet): a facade that can
         // search on its own side (the local one, natively) still returns a superset without the files
         // being read into okcode.
-        if !self.caps.files_containing {
+        {
             if let Ok(Some(hit)) = self.access.files_containing(&rels, literal, matcher.ignore_case) {
                 let kept = rels.into_iter().filter(|r| hit.contains(r)).collect();
                 return (kept, "target");

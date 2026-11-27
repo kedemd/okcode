@@ -19,6 +19,10 @@
   `file` field, the row keys and link targets. Ids come from a store-wide counter that each process reserves in
   blocks under a version check, so concurrent processes never share one; a removed file's id is never reused. Paths
   are translated inside the store: okcode's API and output still speak paths. Existing stores re-index once.
+- Every query opens faster and lighter on large repositories: a file row now holds only what every file needs (hash,
+  size, mtime, language, flags). Imports/exports and raw call sites moved to their own tables, read per file where
+  resolution or `refs` needs them, so an open reads about 4.5 MB instead of 130 MB on vscode (django: 0.25 → 0.08 s
+  per query). Existing stores re-index once.
 - `find` ranks, among top hits tied on score, the definition more files import first (a vendored or copied twin
   no longer outranks the original). The counts come from the link table's import rows, when it exists.
 - `find` no longer loads every symbol: its substring match streams the stored symbols and decodes only the hits.

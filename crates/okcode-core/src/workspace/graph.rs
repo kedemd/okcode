@@ -384,6 +384,7 @@ impl Workspace {
     pub(crate) fn with_edges<R>(&self, f: impl FnOnce(&EdgeIndex<EdgeAccess>) -> R) -> R {
         // The rows read symbols (types, packages, components): never build from unloaded records.
         let _ = self.ensure_symbols();
+        let _ = self.ensure_all_deps();
         let gen = self.read_ix().generation;
         let prior = self.graph.edges.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(c) = prior.as_ref().filter(|c| c.gen == gen) {

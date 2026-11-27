@@ -478,6 +478,9 @@ pub struct FileRecord {
     /// loaded from the store without its symbols yet (`Workspace::ensure_symbols` fills them in);
     /// a freshly ingested record is never pending
     pub syms_pending: bool,
+    /// loaded without its imports/exports (they live in the store's `filedeps`; `Workspace::ensure_file_deps`
+    /// fills them in where resolution needs them). A freshly ingested record is never pending.
+    pub deps_pending: bool,
 }
 
 const TYPED: &[&str] = &[
@@ -560,6 +563,7 @@ impl FileRecord {
             extra: Json::from_value(&Value::Object(o)),
             content: None,
             syms_pending: false,
+            deps_pending: false,
         }
     }
 
@@ -600,8 +604,11 @@ impl FileRecord {
         m.insert("lang".into(), json!(self.lang));
         m.insert("lines".into(), json!(self.lines));
         m.insert("symbols".into(), Value::Array(self.symbols.iter().map(Sym::to_json).collect()));
-        m.insert("imports".into(), self.imports.list_value());
-        m.insert("exports".into(), self.exports.list_value());
+        // A record whose imports were never loaded must not be saved as having none.
+        if !self.deps_pending {
+            m.insert("imports".into(), self.imports.list_value());
+            m.insert("exports".into(), self.exports.list_value());
+        }
         m.insert("parsed".into(), json!(self.parsed));
         m.insert("indexed".into(), json!(self.indexed));
         if let Some(r) = &self.reason {

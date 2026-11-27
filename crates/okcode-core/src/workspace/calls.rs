@@ -775,6 +775,9 @@ impl Workspace {
             .map(|f| f.rel.clone())
             .collect();
         self.ensure_file_symbols(&typed)?;
+        // The resolver's context keeps Rust files' imports (their `mod` lines map modules): load just those.
+        let rust: Vec<String> = self.read_ix().files.values().filter(|f| f.lang == "rust").map(|f| f.rel.clone()).collect();
+        self.ensure_file_deps(&rust)?;
         let lite: Vec<FileRow> = self.read_ix().files.values().map(super::graph::file_row_lite).collect();
         let resolver = EdgeResolver::new(&lite, &EdgeAccess(self.access.clone()));
         ph.push(("resolver", lap()));
@@ -807,13 +810,38 @@ impl Workspace {
             };
             let need: Vec<String> = need.into_iter().filter(|r| !is_doc(r)).collect();
             let mut stored = store.references_of(&need)?;
+            self.ensure_file_deps(chunk)?;
+            // the import targets these files resolve to need their imports too (one re-export hop)
+            {
+                // (each chunk file resolved once, here; the pass below reads it from the cache)
+                if edge_cache.len() > 8192 {
+                    edge_cache.clear();
+                }
+                let mut hop: Vec<String> = Vec::new();
+                {
+                    let ix = self.read_ix();
+                    for r in chunk {
+                        // a file resolved by an earlier chunk still brings its targets here
+                        if let Some(e) = edge_cache.get(r) {
+                            hop.extend(e.iter().map(|x| x.to.clone()).filter(|t| !t.is_empty()));
+                            continue;
+                        }
+                        if let Some(f) = ix.files.get(r) {
+                            let e = resolver.resolve(&super::graph::file_row(f), &lite);
+                            hop.extend(e.iter().map(|x| x.to.clone()).filter(|t| !t.is_empty()));
+                            edge_cache.insert(r.clone(), e);
+                        }
+                    }
+                }
+                hop.retain(|t| !edge_cache.contains_key(t));
+                hop.sort();
+                hop.dedup();
+                self.ensure_file_deps(&hop)?;
+            }
             t_refs += lap();
             let mut batch: Vec<(String, Vec<Value>, (String, String))> = {
                 let ix = self.read_ix();
                 // This chunk's edges, plus one hop of their targets (re-exports are followed one hop).
-                if edge_cache.len() > 8192 {
-                    edge_cache.clear();
-                }
                 let mut edges: HashMap<String, Vec<Edge>> = HashMap::new();
                 let mut get = |rel: &str, edges: &mut HashMap<String, Vec<Edge>>| {
                     if edges.contains_key(rel) {
@@ -993,9 +1021,13 @@ impl Workspace {
         if self.unindexed {
             return Err(Error::code("OKCODE_NOT_INDEXED", format!("workspace \"{}\" is not indexed — callees needs an index", self.id)));
         }
+        let __t = std::time::Instant::now();
         self.ensure_open_files()?;
+        if std::env::var("OKCODE_TRACE_OPEN").is_ok() { eprintln!("TRACE {} {:.3}s", "open_files", __t.elapsed().as_secs_f64()); }
+        let __t = std::time::Instant::now();
         let store = self.store.clone().ok_or_else(|| Error::msg("callees needs a store"))?;
         self.calls_sync()?;
+        if std::env::var("OKCODE_TRACE_OPEN").is_ok() { eprintln!("TRACE {} {:.3}s", "calls_sync", __t.elapsed().as_secs_f64()); }
         let targets = self.call_targets(&store, query)?;
         if targets.is_empty() {
             return Ok(json!({ "ok": false, "reason": format!("no symbol named \"{query}\" in this workspace") }));

@@ -902,6 +902,37 @@ impl Workspace {
 
     /// Bring the stored symbols of just these records into memory (those still `syms_pending`): a verb
     /// about a few files never loads the whole symbol table.
+    /// Bring the stored imports/exports of these records into memory (those still `deps_pending`):
+    /// only import resolution reads them, so an open never does.
+    pub fn ensure_file_deps(&self, rels: &[String]) -> Result<()> {
+        let want: Vec<String> = {
+            let ix = self.read_ix();
+            rels.iter().filter(|r| ix.files.get(*r).is_some_and(|f| f.deps_pending)).cloned().collect()
+        };
+        if want.is_empty() {
+            return Ok(());
+        }
+        let Some(store) = self.store.clone() else { return Ok(()) };
+        let mut got = store.deps_of_files(&want)?;
+        let mut ix = self.write_ix();
+        for rel in &want {
+            if let Some(f) = ix.files.get_mut(rel).filter(|f| f.deps_pending) {
+                if let Some((i, e)) = got.remove(rel) {
+                    f.imports = crate::record::Json::from_value(&i);
+                    f.exports = crate::record::Json::from_value(&e);
+                }
+                f.deps_pending = false;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every record's imports/exports (the whole-workspace edge index needs them all).
+    pub fn ensure_all_deps(&self) -> Result<()> {
+        let rels: Vec<String> = self.read_ix().files.values().filter(|f| f.deps_pending).map(|f| f.rel.clone()).collect();
+        self.ensure_file_deps(&rels)
+    }
+
     pub fn ensure_file_symbols(&self, rels: &[String]) -> Result<()> {
         let want: Vec<String> = {
             let ix = self.read_ix();

@@ -29,6 +29,12 @@ pub const PACKAGES: &str = "packages";
 pub const CALLS: &str = "links";
 /// Per file: the hash and symbol signature its `links` rows were resolved from.
 pub const CALLFILES: &str = "linkfiles";
+/// rel → `{ imports, exports }`: what import resolution reads, apart from the small file row every open reads.
+pub const FILEDEPS: &str = "filedeps";
+/// rel → `{ references }`: a file's raw call sites, read per file by the link build and `refs`.
+pub const FILEREFS: &str = "filerefs";
+/// The store layout this okcode writes (META `format`); any other existing store is rebuilt once.
+const STORE_FORMAT: u64 = 3;
 /// path → `{ id }`: the short integer id symbol and link rows carry instead of the path.
 pub const FILEIDS: &str = "fileids";
 /// small store-wide state (the file-id counter).
@@ -727,6 +733,10 @@ struct Staged {
     rel: String,
     row: Value,
     symbols: Vec<(String, Value)>,
+    /// `filedeps` / `filerefs` rows, when the record carries them (a freshly parsed one; a record
+    /// loaded without them leaves the stored rows as they are)
+    deps: Option<Value>,
+    refs: Option<Value>,
     warnings: Vec<String>,
     /// A row the binding could not encode (a cycle): fails alone, with this message.
     bad: Option<String>,
@@ -751,13 +761,9 @@ impl Store {
                 // A store written before file ids (symbol rows carry their path as a string) is rebuilt:
                 // dropped here, re-indexed by the first sync.
                 let first = db.call("env", Some(&env_name), "getRange", vec![json!(SYMBOLS), json!({ "limit": 1 })]).unwrap_or(Value::Null);
-                let file = first.as_array().and_then(|a| a.first()).and_then(|h| h.get("value")).and_then(|v| v.get("file")).cloned();
-                let has_ids = db
-                    .call("env", Some(&env_name), "getRange", vec![json!(FILEIDS), json!({ "limit": 1 })])
-                    .ok()
-                    .and_then(|v| v.as_array().map(|a| !a.is_empty()))
-                    .unwrap_or(false);
-                let old = file.as_ref().is_some_and(Value::is_string) || (file.is_some() && !has_ids);
+                let has_rows = first.as_array().is_some_and(|a| !a.is_empty());
+                let format = db.call("env", Some(&env_name), "get", vec![json!(META), json!("format")]).ok().and_then(|v| v.get("v").and_then(Value::as_u64));
+                let old = has_rows && format != Some(STORE_FORMAT);
                 if old {
                     if let Some(l) = &opts.log {
                         l(&format!("[okcode] {env_name}: store format changed — rebuilding the index"));
@@ -790,10 +796,17 @@ impl Store {
                 BatchCall { scope: "env".into(), env: Some(env_name.clone()), method: "ensureType".into(), args: vec![json!(CALLFILES)] },
                 BatchCall { scope: "env".into(), env: Some(env_name.clone()), method: "ensureType".into(), args: vec![json!(FILEIDS), json!({ "indexes": [["id"]] })] },
                 BatchCall { scope: "env".into(), env: Some(env_name.clone()), method: "ensureType".into(), args: vec![json!(META)] },
+                BatchCall { scope: "env".into(), env: Some(env_name.clone()), method: "ensureType".into(), args: vec![json!(FILEDEPS)] },
+                BatchCall { scope: "env".into(), env: Some(env_name.clone()), method: "ensureType".into(), args: vec![json!(FILEREFS)] },
             ],
         )?;
         for r in setup {
             r?;
+        }
+        // A new (or just rebuilt) store is in this okcode's layout.
+        let marked = db.call("env", Some(&env_name), "get", vec![json!(META), json!("format")]).ok().and_then(|v| v.get("v").and_then(Value::as_u64));
+        if marked != Some(STORE_FORMAT) {
+            db.call("env", Some(&env_name), "commit", vec![json!([{ "action": "put", "args": [META, "format", { "v": STORE_FORMAT }] }])])?;
         }
 
         // ── resolved content ────────────────────────────────────
@@ -1290,6 +1303,21 @@ impl Store {
             }
             recs.insert(rel, o);
         })?;
+        // imports/exports and call sites live beside the file rows
+        self.scan_rows(FILEDEPS, |rel, v| {
+            if let Some(o) = recs.get_mut(&rel) {
+                for k in ["imports", "exports"] {
+                    if let Some(x) = v.get(k).filter(|x| truthy(Some(*x))) {
+                        o.insert(k.into(), x.clone());
+                    }
+                }
+            }
+        })?;
+        self.scan_rows(FILEREFS, |rel, v| {
+            if let (Some(o), Some(r)) = (recs.get_mut(&rel), v.get("references")) {
+                o.insert("references".into(), r.clone());
+            }
+        })?;
         self.scan_rows(SYMBOLS, |_, s| {
             if !truthy(Some(&s)) {
                 return;
@@ -1516,6 +1544,7 @@ impl Store {
         }
         for r in files.values_mut() {
             r.syms_pending = true;
+            r.deps_pending = true;
         }
         // The id map (read only: load runs while the JS thread waits, so it never writes).
         self.ids_ensure();
@@ -1559,7 +1588,7 @@ impl Store {
     pub fn references_of(&self, rels: &[String]) -> Result<HashMap<String, Vec<Value>>> {
         let mut out = HashMap::new();
         for chunk in rels.chunks(256) {
-            let reqs: Vec<BatchCall> = chunk.iter().map(|r| self.env_req("get", vec![json!(FILES), json!(r)])).collect();
+            let reqs: Vec<BatchCall> = chunk.iter().map(|r| self.env_req("get", vec![json!(FILEREFS), json!(r)])).collect();
             for (rel, got) in chunk.iter().zip(self.db.call_batch(false, reqs)?) {
                 if let Ok(Value::Object(mut o)) = got {
                     if let Some(Value::Array(a)) = o.remove("references") {
@@ -1576,7 +1605,7 @@ impl Store {
     pub fn call_lines_of(&self, rels: &[String], name: &str) -> Result<HashMap<String, HashSet<i64>>> {
         let mut out = HashMap::new();
         for chunk in rels.chunks(256) {
-            let reqs: Vec<BatchCall> = chunk.iter().map(|r| self.env_req("get", vec![json!(FILES), json!(r)])).collect();
+            let reqs: Vec<BatchCall> = chunk.iter().map(|r| self.env_req("get", vec![json!(FILEREFS), json!(r)])).collect();
             for (rel, got) in chunk.iter().zip(self.db.call_batch(false, reqs)?) {
                 let Ok(row) = got else { continue };
                 let Some(refs) = row.get("references").and_then(Value::as_array) else { continue };
@@ -1708,6 +1737,23 @@ impl Store {
             _ => Vec::new(),
         };
         Ok((rows, false))
+    }
+
+    /// The stored imports and exports of each of `rels` (`filedeps`), in batches. A file without a row
+    /// is absent.
+    pub fn deps_of_files(&self, rels: &[String]) -> Result<HashMap<String, (Value, Value)>> {
+        let mut out = HashMap::new();
+        for chunk in rels.chunks(256) {
+            let reqs: Vec<BatchCall> = chunk.iter().map(|r| self.env_req("get", vec![json!(FILEDEPS), json!(r)])).collect();
+            for (rel, got) in chunk.iter().zip(self.db.call_batch(false, reqs)?) {
+                if let Ok(Value::Object(mut o)) = got {
+                    let i = o.remove("imports").unwrap_or_else(|| json!([]));
+                    let e = o.remove("exports").unwrap_or_else(|| json!([]));
+                    out.insert(rel.clone(), (i, e));
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// The stored symbols of each of `rels` (the `file` index), grouped and in line order — for
@@ -1901,6 +1947,12 @@ impl Store {
             for (rel, st) in removals.iter().zip(stale_r) {
                 let mut acts = vec![rm(FILES, json!(rel))];
                 acts.extend(st.iter().map(|k| rm(SYMBOLS, k.clone())));
+                // (a remove of an absent key aborts the commit: only rows that exist)
+                for ty in [FILEDEPS, FILEREFS] {
+                    if self.has_row(ty, rel) {
+                        acts.push(rm(ty, json!(rel)));
+                    }
+                }
                 if !self.has_row(CALLFILES, rel) {
                     acts.extend(self.id_removals(&[rel]));
                 }
@@ -1914,6 +1966,12 @@ impl Store {
                 // Stale symbol rows go first, so a symbol deleted from the source does not linger in the graph.
                 let mut acts: Vec<Value> = st.iter().map(|k| rm(SYMBOLS, k.clone())).collect();
                 acts.push(put(FILES, json!(f.rel), &f.row));
+                if let Some(d) = &f.deps {
+                    acts.push(put(FILEDEPS, json!(f.rel), d));
+                }
+                if let Some(r) = &f.refs {
+                    acts.push(put(FILEREFS, json!(f.rel), r));
+                }
                 acts.extend(f.symbols.iter().map(|(k, v)| put(SYMBOLS, json!(k), v)));
                 items.push((f.rel.clone(), false, None, Some(self.env_req("commit", vec![Value::Array(acts)]))));
             }
@@ -1999,7 +2057,7 @@ impl Store {
     fn stage(&self, file: &Value) -> Staged {
         let rel = indexed_text(file.get("rel"));
         if let Some(msg) = file.get("__unencodable").and_then(Value::as_str) {
-            return Staged { rel, row: json!({ "indexed": false }), symbols: Vec::new(), warnings: Vec::new(), bad: Some(msg.to_string()), logged: file.get("__logged").and_then(Value::as_bool).unwrap_or(false) };
+            return Staged { rel, row: json!({ "indexed": false }), symbols: Vec::new(), deps: None, refs: None, warnings: Vec::new(), bad: Some(msg.to_string()), logged: file.get("__logged").and_then(Value::as_bool).unwrap_or(false) };
         }
         // Every indexed file gets an id, symbols or not (links may target it).
         let _ = self.id_or_assign(&rel);
@@ -2018,14 +2076,14 @@ impl Store {
             _ => default,
         };
         row.insert("reason".into(), or("reason", Value::Null));
-        row.insert("imports".into(), or("imports", json!([])));
-        row.insert("exports".into(), or("exports", json!([])));
+        let deps = (file.get("imports").is_some() || file.get("exports").is_some()).then(|| json!({ "imports": or("imports", json!([])), "exports": or("exports", json!([])) }));
         // Which version of an extension's analyser produced this file's SYMBOLS (re-ingest on mismatch).
         row.insert("analyzerVersion".into(), or("analyzerVersion", Value::Null));
         // Whether the text round-trips byte-for-byte as UTF-8 (a strict write refuses a lossy decode).
         row.insert("lossless".into(), json!(file.get("lossless") != Some(&Value::Bool(false))));
         // Call sites (name, line, receiver) and local class bindings (`bind`: name, line, of) — what the
         // caller index resolves from — kept small. A call row carries no `kind` (as before).
+        let has_refs = file.get("references").is_some();
         let refs: Vec<Value> = match file.get("references") {
             Some(Value::Array(a)) => a
                 .iter()
@@ -2052,7 +2110,7 @@ impl Store {
                 .collect(),
             _ => Vec::new(),
         };
-        row.insert("references".into(), Value::Array(refs));
+        let refs = has_refs.then(|| json!({ "references": refs }));
         // The lines a recovering parser hit ERROR/MISSING nodes at (coverage reports the file as partial).
         if let Some(Value::Array(a)) = file.get("syntaxErrors") {
             if !a.is_empty() {
@@ -2092,7 +2150,7 @@ impl Store {
             sym.insert("exported".into(), json!(truthy(s.get("exported"))));
             symbols.push((key, Value::Object(sym)));
         }
-        Staged { rel, row, symbols, warnings, bad: None, logged: false }
+        Staged { rel, row, symbols, deps, refs, warnings, bad: None, logged: false }
     }
 
     /// The dependency surface. Separate from files and symbols because it has a different lifetime.

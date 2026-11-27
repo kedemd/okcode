@@ -146,7 +146,9 @@ impl Workspace {
         let text_max = opts.text_max.unwrap_or(if unindexed { NONE_TEXT_MAX } else { okcode_analysis::TEXT_MAX });
         let mut ix = state::Index { cache_max_bytes: opts.text_cache_max_bytes, has_store: store.is_some(), ..Default::default() };
         if let Some(st) = &store {
+            let __t = std::time::Instant::now();
             let loaded = st.load()?;
+            if std::env::var("OKCODE_TRACE_OPEN").is_ok() { eprintln!("TRACE {} {:.3}s", "load", __t.elapsed().as_secs_f64()); }
             ix.files = loaded.files;
             ix.symbols_pending = !ix.files.is_empty();
             for p in loaded.packages {

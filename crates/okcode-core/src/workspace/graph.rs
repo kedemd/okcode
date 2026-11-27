@@ -1123,6 +1123,7 @@ impl Workspace {
             }
             !capped
         })?;
+        crate::release_free_memory();
         mem(&format!("scanned ({} hits in {} files)", hits.len(), files.len()));
         // definitions of a name, by file (the symbol `name` index), and their declaration lines
         let mut defs: HashMap<String, HashSet<String>> = HashMap::new();
@@ -1165,7 +1166,15 @@ impl Workspace {
                 a = z;
             }
         }
-        for group in by_file.chunks(CHUNK) {
+        for (gi, group) in by_file.chunks(CHUNK).enumerate() {
+            // Each chunk decodes large store replies and frees them; give that memory back, or the
+            // allocator keeps it and the process grows with the number of hit files.
+            if gi > 0 {
+                crate::release_free_memory();
+            }
+            if gi % 4 == 0 {
+                mem(&format!("label chunk {gi}"));
+            }
             let rels: Vec<String> = group.iter().map(|(a, _)| files[hits[*a].file as usize].clone()).collect();
             let map = self.imports_from_links(st, &rels)?;
             let binds = |e: &okcode_analysis::edges::edges::Edge| -> Option<String> {
@@ -1257,6 +1266,7 @@ impl Workspace {
                 }
             }
         }
+        crate::release_free_memory();
         mem("labelled");
         hits.sort_by_key(|h| h.rank);
         // the page: text, owner and hash for just these hits

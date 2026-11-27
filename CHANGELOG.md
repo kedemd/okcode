@@ -23,7 +23,9 @@
   labels the hit files a chunk at a time (definitions from the symbol name index, never by loading all symbols),
   and builds text, owner and labels only for the page. Totals stay exact.
 - `refs` labels read only each hit file's import rows (by a key range the link table records), not every call row:
-  on vscode `refs dispose` (21.8k hits) went from 308 to 153 MB and 6.6 to 3.6 s. The link table rebuilds once.
+  on vscode `refs dispose` (21.8k hits) went from 6.6 to 3.6 s. The link table rebuilds once. Freed memory is
+  handed back to the OS after each labelling chunk, so `refs` memory no longer grows with the number of hits
+  (vscode: `registerSingleton` +7 MB, `URI` at 50k hits +26 MB, `dispose` +39 MB over the open).
 - `okcode sync` prints its `# name: done/total embedded` progress again while it waits (it printed only at the end).
 - `refs` matches whole identifiers by default (`URI` no longer matches `toURI` or `URITemplate`); `--substring` /
   `{ substring: true }` restores matching inside longer names. Hit counts drop for names that are part of others.

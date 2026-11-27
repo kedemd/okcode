@@ -483,7 +483,7 @@ impl Workspace {
         want.sort();
         want.dedup();
         Ok(store
-            .links_of_files(&want)?
+            .import_rows_of(&want)?
             .into_iter()
             .map(|(rel, rows)| (rel, rows.iter().filter(|r| is_kind(r, "import")).map(edge_of_row).collect()))
             .collect())
@@ -532,7 +532,7 @@ impl Workspace {
 
 /// What a file's rows were resolved FROM: its bytes and the analyser that read them (an analyser
 /// upgrade re-parses without changing the hash, and must re-resolve), plus this resolver's version.
-const RESOLVER_VERSION: &str = "r11";
+const RESOLVER_VERSION: &str = "r12";
 
 /// A doc → code row (docs_links.rs), kept in the same table as the call rows.
 pub(crate) fn is_mention(r: &Value) -> bool {

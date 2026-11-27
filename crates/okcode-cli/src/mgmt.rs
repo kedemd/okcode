@@ -7,7 +7,6 @@ use crate::render::{err, iso, j, js_str, out, pad, pad_str, tree};
 use crate::{need, Exit};
 use okcode_core::okcode::Opened;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 type R = Result<(), Exit>;
@@ -82,44 +81,31 @@ pub fn sync(b: &Boot, a: &Args) -> R {
 /// every 2 s when the line changes.
 fn wait_embedded(s: &Session, opened: &Opened, ws_id: &str) {
     let Some(store) = opened.store.as_ref().filter(|st| st.has_profiles()) else { return };
-    let stop = Arc::new(AtomicBool::new(false));
-    let ticker = {
-        let (oc, stop, id) = (s.oc.clone(), stop.clone(), ws_id.to_string());
-        std::thread::spawn(move || {
-            let mut last = String::new();
-            'outer: loop {
-                for _ in 0..20 {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                    if stop.load(Ordering::Relaxed) {
-                        break 'outer;
-                    }
-                }
-                // progress is best effort
-                let Ok(st) = oc.status(Some(&id)) else { continue };
-                let e = st["workspaces"][0]["embedders"].as_array().cloned().unwrap_or_default();
-                let line = e
-                    .iter()
-                    .map(|x| {
-                        let done = x["done"].as_f64().unwrap_or(0.0);
-                        let pending = x["pending"].as_f64().unwrap_or(0.0);
-                        format!("{}: {}/{} embedded", js_str(&x["name"]), crate::render::js_num(done), crate::render::js_num(done + pending))
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                if !line.is_empty() && line != last {
-                    err(&format!("# {line}"));
-                    last = line;
-                }
-            }
-        })
+    // Progress from the waiting thread itself, between 2 s flush rounds: a second thread asking for
+    // status would queue behind the flush and print nothing until the end.
+    let last = std::cell::RefCell::new(String::new());
+    let report = |_: &str, _: u64, _: u64| {
+        let Ok(st) = s.oc.status(Some(ws_id)) else { return };
+        let e = st["workspaces"][0]["embedders"].as_array().cloned().unwrap_or_default();
+        let line = e
+            .iter()
+            .map(|x| {
+                let done = x["done"].as_f64().unwrap_or(0.0);
+                let pending = x["pending"].as_f64().unwrap_or(0.0);
+                format!("{}: {}/{} embedded", js_str(&x["name"]), crate::render::js_num(done), crate::render::js_num(done + pending))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !line.is_empty() && *last.borrow() != line {
+            err(&format!("# {line}"));
+            *last.borrow_mut() = line;
+        }
     };
     // Every exit says why: done, or stalled (okdb's reason), or an error.
-    match store.settle_all(60_000, 300_000, &|_, _, _| {}) {
-        Ok(_) => {}
+    match store.settle_all(2_000, 300_000, &report) {
+        Ok(_) => report("", 0, 0),
         Err(e) => err(&format!("# embeddings not finished: {} — `okcode sync` again resumes them", e.message)),
     }
-    stop.store(true, Ordering::Relaxed);
-    let _ = ticker.join();
 }
 
 pub fn reset(b: &Boot, a: &Args) -> R {

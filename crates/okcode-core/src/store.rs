@@ -1672,7 +1672,14 @@ impl Store {
             for (n, r) in rows.iter().enumerate() {
                 acts.push(put(CALLS, json!(format!("{k}:{n}")), self.enc_link(rel, r)));
             }
-            acts.push(put(CALLFILES, json!(rel), json!({ "hash": hash, "sig": sig })));
+            // Where this file's import rows sit (they are written together): readers that want only
+            // imports get exactly those keys instead of every call row.
+            let imp: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| r.get("kind").and_then(Value::as_str) == Some("import")).map(|(i, _)| i).collect();
+            let mut lf = json!({ "hash": hash, "sig": sig });
+            if imp.first().zip(imp.last()).is_some_and(|(a, z)| z - a + 1 == imp.len()) || imp.is_empty() {
+                lf["imp"] = json!([imp.first().copied().unwrap_or(0), imp.len()]);
+            }
+            acts.push(put(CALLFILES, json!(rel), lf));
             reqs.push(self.env_req("commit", vec![Value::Array(acts)]));
         }
         for (j, rel) in removed.iter().enumerate() {
@@ -1776,6 +1783,43 @@ impl Store {
                     _ => std::cmp::Ordering::Equal,
                 });
                 out.insert(rel.clone(), list);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Only the `import` rows of each of `rels`: by the key range its linkfiles row records, else (a
+    /// file written before that was recorded) from all its rows.
+    pub fn import_rows_of(&self, rels: &[String]) -> Result<HashMap<String, Vec<Value>>> {
+        let mut out: HashMap<String, Vec<Value>> = HashMap::new();
+        let mut legacy: Vec<String> = Vec::new();
+        for chunk in rels.chunks(256) {
+            let reqs: Vec<BatchCall> = chunk.iter().map(|r| self.env_req("get", vec![json!(CALLFILES), json!(r)])).collect();
+            let mut keyed: Vec<(String, String)> = Vec::new(); // (rel, row key)
+            for (rel, got) in chunk.iter().zip(self.db.call_batch(false, reqs)?) {
+                let range = got.ok().and_then(|v| v.get("imp").and_then(Value::as_array).cloned());
+                match range {
+                    Some(r) if r.len() == 2 => {
+                        let (a, n) = (r[0].as_u64().unwrap_or(0), r[1].as_u64().unwrap_or(0));
+                        out.entry(rel.clone()).or_default();
+                        let k = self.key_prefix(rel);
+                        keyed.extend((a..a + n).map(|i| (rel.clone(), format!("{k}:{i}"))));
+                    }
+                    _ => legacy.push(rel.clone()),
+                }
+            }
+            for part in keyed.chunks(512) {
+                let reqs: Vec<BatchCall> = part.iter().map(|(_, k)| self.env_req("get", vec![json!(CALLS), json!(k)])).collect();
+                for ((rel, _), got) in part.iter().zip(self.db.call_batch(false, reqs)?) {
+                    if let Some(v) = got.ok().filter(|v| !v.is_null()).and_then(|v| self.dec_row(v)) {
+                        out.entry(rel.clone()).or_default().push(v);
+                    }
+                }
+            }
+        }
+        if !legacy.is_empty() {
+            for (rel, rows) in self.links_of_files(&legacy)? {
+                out.insert(rel, rows.into_iter().filter(|r| r.get("kind").and_then(Value::as_str) == Some("import")).collect());
             }
         }
         Ok(out)

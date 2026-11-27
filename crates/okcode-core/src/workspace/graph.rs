@@ -1055,7 +1055,17 @@ impl Workspace {
     /// 2. label the hit files a chunk at a time (definitions from the symbol `name` index, imports and
     ///    call lines from the store, all released per chunk), then sort and build only the page.
     fn refs_streamed(&self, st: &Arc<crate::store::Store>, query: &Value, o: &RefsOpts, retried: bool) -> Result<Value> {
+        let trace = std::env::var("OKCODE_TRACE_REFS").is_ok();
+        let mem = |what: &str| {
+            if trace {
+                let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+                let g = |k: &str| s.lines().find(|l| l.starts_with(k)).map(|l| l.split_whitespace().nth(1).unwrap_or("0").to_string()).unwrap_or_default();
+                eprintln!("TRACE refs {what}: RssAnon={}KB HWM={}KB", g("RssAnon:"), g("VmHWM:"));
+            }
+        };
+        mem("start");
         self.ensure_open_files()?;
+        mem("opened");
         let q = match query {
             Value::String(s) => s.clone(),
             other => js_string(other),
@@ -1065,6 +1075,7 @@ impl Workspace {
         let want: Vec<String> =
             self.read_ix().files.values().filter(|f| f.indexed && !okcode_analysis::is_secret(&f.rel)).map(|f| f.rel.clone()).collect();
         let (want, narrowed) = self.prefilter(want, &q, false);
+        mem(&format!("prefilter ({} files, narrowed={narrowed})", want.len()));
         let qual_re = regex::Regex::new(&format!(r"(^|[^A-Za-z0-9_.])([A-Za-z_$][A-Za-z0-9_$]*)\.{}(?-u:\b)", regex::escape(&q))).ok();
         // pass 1
         struct H {
@@ -1112,6 +1123,7 @@ impl Workspace {
             }
             !capped
         })?;
+        mem(&format!("scanned ({} hits in {} files)", hits.len(), files.len()));
         // definitions of a name, by file (the symbol `name` index), and their declaration lines
         let mut defs: HashMap<String, HashSet<String>> = HashMap::new();
         let mut decl_lines: HashSet<(String, i64)> = HashSet::new();
@@ -1137,8 +1149,10 @@ impl Workspace {
         if !o.include_self {
             hits.retain(|h| !decl_lines.contains(&(files[h.file as usize].clone(), h.line as i64)));
         }
+        mem("defs");
         // pass 2: labels, a chunk of hit files at a time
         self.calls_sync()?;
+        mem("calls_sync");
         let mut by_file: Vec<(usize, usize)> = Vec::new(); // hit ranges per file (hits are grouped by file)
         {
             let mut a = 0;
@@ -1243,6 +1257,7 @@ impl Workspace {
                 }
             }
         }
+        mem("labelled");
         hits.sort_by_key(|h| h.rank);
         // the page: text, owner and hash for just these hits
         let off = o.offset;
@@ -1282,6 +1297,7 @@ impl Workspace {
                 Value::Object(m)
             })
             .collect();
+        mem("page");
         if !retried && !page.is_empty() && self.changed(&page_rels)? {
             return self.refs_streamed(st, query, o, true);
         }

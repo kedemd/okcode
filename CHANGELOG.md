@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-11-27
+
 **Fixes**
 
 - Embeddings could stall forever with no error (often seen as `ask` never finishing). When the indexer asked for

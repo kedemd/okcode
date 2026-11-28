@@ -281,8 +281,8 @@ impl Workspace {
             }
         }
         let mut word_n = Value::Null;
-        // The word index's fts.contains is often tighter for identifiers (trigram contains stops intersecting
-        // early): intersect, but only when the trigram answer is large enough that reading it costs more than
+        // The word index's fts.contains is often tighter for identifiers (position-free trigrams are inherently
+        // weakly selective: a file holding every gram of `PhaseData` in unrelated places is a candidate): intersect, but only when the trigram answer is large enough that reading it costs more than
         // a second okdb query (bench: vscode `PhaseData` 471 → 19 candidates, 159 → 12 ms; a ≤ 35-file answer
         // reads in ~3 ms while the word query costs ~4-10 ms).
         if answered && self.opts.trigram_and && out.len() > self.opts.trigram_and_min {

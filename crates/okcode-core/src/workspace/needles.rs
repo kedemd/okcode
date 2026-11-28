@@ -11,7 +11,9 @@
 //!   - per alternative, the runs of plain chars and escaped punctuation OUTSIDE groups and classes;
 //!   - `?`, `*`, `{` drop the char before them; `+ . ^ $` end the run;
 //!   - an escape that takes an argument (`\x \u \c \p \P \k \N`, a digit: backreference / octal) or an
-//!     inline-flag group `(?i)`/`(?x)` gives up on the whole pattern.
+//!     inline-flag group `(?i)`/`(?x)` or a comment group `(?#..)` (transparent: a quantifier after it
+//!     applies to the char before it) gives up on the whole pattern;
+//!   - `\<` / `\>` (word boundaries in okcode's matcher) end the run.
 
 /// The longest needle wanted from one alternative is at least this long; shorter runs are dropped
 /// unless nothing longer exists (okdb answers 2-char pairs, 1-char → unknown).
@@ -24,7 +26,7 @@ pub fn required_literals(literal: Option<&str>, source: &str) -> Option<Vec<Vec<
     let c: Vec<char> = source.chars().collect();
     // inline flags: `(?` followed by a flag letter (JS has none; fancy-regex would honour `(?x)`).
     for w in c.windows(3) {
-        if w[0] == '(' && w[1] == '?' && (w[2].is_ascii_alphabetic() || w[2] == '-') {
+        if w[0] == '(' && w[1] == '?' && (w[2].is_ascii_alphabetic() || w[2] == '-' || w[2] == '#') {
             return None;
         }
     }
@@ -84,7 +86,8 @@ fn branch_needles(c: &[char]) -> Option<Vec<String>> {
             if matches!(e, 'x' | 'u' | 'c' | 'p' | 'P' | 'k' | 'N') || e.is_ascii_digit() {
                 return None;
             }
-            if depth == 0 && e.is_ascii_punctuation() {
+            // `\<` / `\>` are word-boundary assertions in okcode's matcher, not text: they end the run.
+            if depth == 0 && e.is_ascii_punctuation() && e != '<' && e != '>' {
                 cur.push(e);
             } else {
                 flush(&mut cur, &mut runs);
@@ -171,10 +174,62 @@ mod tests {
         assert_eq!(r(r"\p{L}abc"), None);
         assert_eq!(r(r"(a)\1bcd"), None);
         assert_eq!(r(r"(?i)abcd"), None);
+        assert_eq!(r(r"abc=(?#)*"), None);
+        assert_eq!(r(r"\<hello"), one(&["hello"]));
+        assert_eq!(r(r"foobar\>"), one(&["foobar"]));
+        assert_eq!(r(r"\<value\d"), one(&["value"]));
         assert_eq!(r(r"(?:ab)cdef"), one(&["cdef"]));
         assert_eq!(r(r"[]abcd"), one(&["abcd"]));
         assert_eq!(r(r"[^]abcd"), one(&["abcd"]));
         assert_eq!(r(r"KΣσς+x"), one(&["KΣσς"]));
         assert_eq!(required_literals(Some("übermath"), "übermath"), one(&["übermath"]));
+    }
+
+    /// Differential fuzz (reviewer's): random hostile patterns compiled with okcode's REAL matcher; every
+    /// line it matches must contain all needles of some alternative. ITERS / SEED override.
+    #[test]
+    fn fuzz_vs_matcher() {
+        fuzz(50_000);
+    }
+
+    #[test]
+    #[ignore = "long: cargo test -- --ignored"]
+    fn fuzz_vs_matcher_long() {
+        fuzz(1_000_000);
+    }
+
+    fn fuzz(default_iters: usize) {
+        use okcode_analysis::grep::{compile_matcher, CaseMode};
+        let toks: &[&str] = &["a","b","c","ab","abc","A","B","x","-","<",">","/","&","~","#","!","=",":",",","\"","'","@","%","_",
+            "\\<","\\>","\\-","\\/","\\.","\\(","\\)","\\[","\\]","\\{","\\}","\\|","\\^","\\$","\\*","\\+","\\?","\\\\","\\&","\\~","\\#","\\!","\\=","\\:","\\,","\\_","\\@","\\%","\\`","\\'","\\\"","\\;",
+            "\\b","\\B","\\d","\\w","\\s","\\a","\\e","\\h","\\z","\\A","\\Z","\\G","\\K","\\n","\\t","\\ ",
+            "(","(",")",")","(?:","(?=","(?!","(?<=","(?<!","(?<n>","(?#","(?>","(?",
+            "[","[","]","]","[^","[]","[^]","{","}","{2}","{1,2}","{,2}","{0}","{0,}","{a}","|","|",".","^","$","*","+","?","??","+?","*?"," ","ab","abc","abc","bca","cab"];
+        let lt: &[&str] = &["a","b","c","ab","abc","A","B","C","x","-","<",">","/","(",")","[","]","{","}","|",".","^","$","*","+","?","\\"," ","&","~","#","!","=",":",",","_","@","%","`","'","\"",";","2","1","n","e","K","G","h","z","Z","\u{8}","\t"];
+        let mut st: u64 = std::env::var("SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0x9E3779B97F4A7C15);
+        let mut rnd = move |n: usize| { st ^= st << 13; st ^= st >> 7; st ^= st << 17; (st % n as u64) as usize };
+        let iters: usize = std::env::var("ITERS").ok().and_then(|s| s.parse().ok()).unwrap_or(default_iters);
+        let (mut compiled, mut matched, mut narrowed, mut bad) = (0usize, 0usize, 0usize, std::collections::BTreeMap::new());
+        for _ in 0..iters {
+            let n = 1 + rnd(7);
+            let pat: String = (0..n).map(|_| toks[rnd(toks.len())]).collect();
+            let ic = rnd(2) == 0;
+            let Ok(m) = compile_matcher(&pat, true, &CaseMode::Sensitive(!ic)) else { continue };
+            compiled += 1;
+            let Some(alts) = required_literals(m.literal.as_deref(), &m.source) else { continue };
+            narrowed += 1;
+            for _ in 0..40 {
+                let ln = rnd(9);
+                let line: String = (0..ln).map(|_| lt[rnd(lt.len())]).collect();
+                if m.test(&line) < 0 { continue }
+                matched += 1;
+                let l = if ic { line.to_lowercase() } else { line.clone() };
+                let ok = alts.iter().any(|a| a.iter().all(|nd| l.contains(&if ic { nd.to_lowercase() } else { nd.clone() })));
+                if !ok { bad.entry(pat.clone()).or_insert((line.clone(), alts.clone(), ic)); }
+            }
+        }
+        eprintln!("compiled {compiled} narrowed {narrowed} matched {matched} bad {}", bad.len());
+        for (p, (l, a, ic)) in bad.iter().take(60) { eprintln!("BAD /{p}/ ic={ic} line={l:?} needles={a:?}"); }
+        assert!(bad.is_empty());
     }
 }

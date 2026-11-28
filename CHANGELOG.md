@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+**Changes**
+
+- grep narrows with okdb's trigram index over file content when okdb supports it (an older okdb: the previous
+  word-index / scan path, unchanged). Existing workspaces pay a ONE-TIME trigram index build on the first open
+  after the upgrade (roughly the time of the first full-text build: +18 s on a 5k-file repo, +46 s on vscode),
+  and the store grows (≈ +50–160 MB on the repos measured).
+
 ## [1.1.0] - 2026-11-27
 
 **Fixes**

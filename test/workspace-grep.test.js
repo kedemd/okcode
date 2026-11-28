@@ -311,6 +311,14 @@ for (const fac of FACADES) {
             await check('TODO|FIXME', { regex: true }, true);
             await check('todo|fixme', { regex: true, caseSensitive: true }, true);
             await check('te[m]perature \\d+ .elvin', { regex: true }, true);
+            // \< \> are word boundaries in okcode's matcher, not text
+            for (const w of [write, writePlain]) w('src/u-bound.txt', 'hello there\nsay foobar\nvalue1 = 2\n<hello> foobar> \\<value\n');
+            await ws.refresh({ sync: true });
+            await plain.refresh({ sync: true });
+            for (const re of ['\\<hello', 'foobar\\>', '\\<value\\d']) {
+                const r = await check(re, { regex: true }, true);
+                assert.ok(r.matches.length > 0, re);
+            }
             await check('\\w+', { regex: true }, false);
             await check('(TODO|FIXME)', { regex: true }, false);
             await check('x|FIXME', { regex: true }, false);

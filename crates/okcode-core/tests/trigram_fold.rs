@@ -20,7 +20,7 @@ fn fold_class(c: char) -> Vec<char> {
 #[test]
 fn okdb_canon_covers_okcode_case_folding() {
     if std::env::var_os("OKDB_NATIVE_BINARY").is_none() {
-        eprintln!("SKIP: OKDB_NATIVE_BINARY (an okdb with trigram indexes) is not set");
+        eprintln!("\n*** SKIPPED okdb_canon_covers_okcode_case_folding: OKDB_NATIVE_BINARY (an okdb with trigram indexes) is not set — the fold pin was NOT checked ***\n");
         return;
     }
     let classes: Vec<(char, Vec<char>)> =

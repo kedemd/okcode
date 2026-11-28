@@ -36,11 +36,19 @@ if (!queries) throw new Error(`no queries for ${corpus}`);
         if (r.status !== 0) throw new Error(String(r.stderr));
         return String(r.stdout);
     } });
+    // Only what the repo tracks (a real brain workspace is git/ignore-aware): `git ls-files`.
+    const gl = spawnSync('git', ['-C', root, 'ls-files', '-z'], { maxBuffer: 256 << 20 });
+    const tracked = gl.status === 0 ? new Set(String(gl.stdout).split('\0').filter(Boolean)) : null;
     const calls = {};
     const bump = (m, n) => { const c = (calls[m] ||= { calls: 0, paths: 0 }); c.calls++; c.paths += n; };
     const access = {
         kind: 'brain', root: null,
-        list: async (o) => (await sleep(LAT), bump('list', 0), inner.list(o)),
+        list: async (o) => {
+            await sleep(LAT);
+            bump('list', 0);
+            const rows = await inner.list(o);
+            return tracked ? rows.filter((r) => tracked.has(r.path)) : rows;
+        },
         stat: async (p, o) => (await sleep(LAT), bump('stat', p.length), inner.stat(p, o)),
         read: async (p) => (await sleep(LAT), bump('read', p.length), inner.read(p)),
         commit: (...a) => inner.commit(...a),
@@ -56,6 +64,8 @@ if (!queries) throw new Error(`no queries for ${corpus}`);
     const refreshMs = Date.now() - t0;
     await ws.flush();
     const indexMs = Date.now() - t0;
+    const indexed = (await ws.glob('**/*', { limit: 1 })).total;
+    console.error(`${corpus}/${config}: tracked ${tracked ? tracked.size : '-'} indexed files ${indexed}`);
     console.error(`${corpus}/${config}: refresh ${refreshMs} ms, +flush ${indexMs} ms`);
     await ws.grep('zz-warm-up-zz', {});
     LAT = LATENCY;
@@ -89,7 +99,7 @@ if (!queries) throw new Error(`no queries for ${corpus}`);
         console.error(`${kind.padEnd(8)} ${JSON.stringify(pattern).padEnd(40)} ${ms.toFixed(1).padStart(8)} ms  via ${last.via} cand ${last.candidates} ${JSON.stringify(last.total)} ${JSON.stringify(lastCalls)}`);
     }
     const mem = process.memoryUsage();
-    if (outFile) fs.writeFileSync(outFile, JSON.stringify({ corpus, config, options, latency: LATENCY, refreshMs, indexMs, trigram, rss: mem.rss, rows }, null, 1));
+    if (outFile) fs.writeFileSync(outFile, JSON.stringify({ corpus, config, options, latency: LATENCY, refreshMs, indexMs, tracked: tracked && tracked.size, indexedFiles: indexed, trigram, rss: mem.rss, rows }, null, 1));
     await ws.close();
     await db.close();
     fs.rmSync(base, { recursive: true, force: true });

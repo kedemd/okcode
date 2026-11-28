@@ -657,6 +657,10 @@ pub struct Store {
     content_fts: bool,
     /// the `tri` trigram index over file content is present (an okdb with trigram indexes, `fts: full`)
     content_tri: bool,
+    /// okdb answers `containsQuery` (capabilities().containsQuery) over `tri`
+    tri_query: bool,
+    /// containsQuery threw INVALID_FTS / NOT_FOUND once: logged, not asked again
+    cq_failed: std::sync::atomic::AtomicBool,
     /// `db.role.processors !== false`: this process drains derived work (FTS, embeddings)
     drains: bool,
     /// `db.role.engines !== false`: this process may create/repair a profile's embedder and pipeline
@@ -699,7 +703,22 @@ pub const TRI_NAME: &str = "tri";
 /// `kind`, reading every file's content on each open): only an okdb with trigram indexes answers
 /// `contains(.., {detail: true})` with an object, here asked of the word index `text`. An existing `tri`
 /// must be `kind: trigram` and answer the same probe, else it is dropped.
-fn ensure_trigram(db: &Arc<DbHost>, env_name: &str, drains: bool, log: &LogFn) -> bool {
+fn ensure_trigram(db: &Arc<DbHost>, env_name: &str, drains: bool, log: &LogFn, caps: Option<FtsCaps>) -> bool {
+    if let Some(caps) = caps {
+        // capabilities() answered: no probing. Without containsDetail grep cannot narrow with trigrams.
+        if !caps.detail {
+            return false;
+        }
+        let entry = || {
+            db.call("fts", None, "list", vec![json!(FILES), json!(env_name)])
+                .ok()
+                .and_then(|l| l.as_array().and_then(|l| l.iter().find(|x| x.get("name").and_then(Value::as_str) == Some(TRI_NAME)).cloned()))
+        };
+        let is_tri = |e: &Value| e.get("config").and_then(|c| c.get("kind")).and_then(Value::as_str) == Some("trigram");
+        let config = json!({ "kind": "trigram", "fields": [CONTENT] });
+        // an existing non-trigram `tri` has another shape: ensure_fts_named drops and rebuilds it
+        return ensure_fts_named(db, env_name, FILES, TRI_NAME, &config, drains, log) && entry().is_some_and(|e| is_tri(&e));
+    }
     let probe = |name: &str| -> Option<Value> {
         db.call("fts", None, "contains", vec![json!(FILES), json!(name), json!("\u{1}okcode-probe"), json!({ "detail": true }), json!(env_name)]).ok()
     };
@@ -722,6 +741,22 @@ fn ensure_trigram(db: &Arc<DbHost>, env_name: &str, drains: bool, log: &LogFn) -
     }
     let config = json!({ "kind": "trigram", "fields": [CONTENT] });
     ensure_fts_named(db, env_name, FILES, TRI_NAME, &config, drains, log) && entry().is_some_and(|e| is_tri(&e))
+}
+
+/// `fts.capabilities()` (okdb with containsQuery and later): feature detection without probing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FtsCaps {
+    /// `contains(.., {detail: true})` on trigram indexes
+    pub detail: bool,
+    /// `containsQuery`
+    pub query: bool,
+}
+
+/// None = this okdb has no `capabilities()` (or it threw): probe as before.
+fn fts_caps(db: &Arc<DbHost>) -> Option<FtsCaps> {
+    let v = db.call("fts", None, "capabilities", vec![]).ok()?;
+    let o = v.as_object()?;
+    Some(FtsCaps { detail: o.get("containsDetail") == Some(&json!(true)), query: o.get("containsQuery") == Some(&json!(true)) })
 }
 
 fn ensure_fts(db: &Arc<DbHost>, env_name: &str, ty: &str, config: &Value, drains: bool, log: &LogFn) -> bool {
@@ -941,7 +976,9 @@ impl Store {
             ensure_fts(&db, &env_name, FILES, &fts_config(&["rel", CONTENT]), drains, &log)
         };
         // grep's trigram pre-filter rides on the content index (same type, so the docIds are shared).
-        let content_tri = content_fts && ensure_trigram(&db, &env_name, drains, &log);
+        let caps = if content_fts { fts_caps(&db) } else { None };
+        let content_tri = content_fts && ensure_trigram(&db, &env_name, drains, &log, caps);
+        let tri_query = content_tri && caps.is_some_and(|c| c.query);
 
         let store = Store {
             id: opts.id.clone(),
@@ -952,6 +989,8 @@ impl Store {
             fts,
             content_fts,
             content_tri,
+            tri_query,
+            cq_failed: std::sync::atomic::AtomicBool::new(false),
             drains,
             creates,
             text_source,
@@ -2339,6 +2378,36 @@ impl Store {
         }
         let keys = |k: &str| -> Vec<String> { v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default() };
         Some(TriCandidates { keys: keys("keys"), unvouched: keys("unvouched"), pending: keys("pending") })
+    }
+
+    /// okdb `containsQuery(tree, {detail, stopAt: 64})` on `tri` (word leaves name index `text`): one
+    /// SOUND superset for the whole tree. None = unknown (null answer), or okdb rejected the query
+    /// (INVALID_FTS / NOT_FOUND: logged once, then the tree path is off for this store).
+    pub fn trigram_query(&self, tree: &Value) -> Option<TriCandidates> {
+        use std::sync::atomic::Ordering;
+        if !self.tri_query || self.cq_failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        let opts = json!({ "limit": CONTAINS_LIMIT, "detail": true, "stopAt": 64 });
+        let v = match self.db.call("fts", None, "containsQuery", vec![json!(FILES), json!(TRI_NAME), tree.clone(), opts, json!(self.env_name)]) {
+            Ok(v) => v,
+            Err(e) => {
+                if matches!(e.code.as_deref(), Some("INVALID_FTS") | Some("NOT_FOUND")) && !self.cq_failed.swap(true, Ordering::Relaxed) {
+                    self.log(&format!("[okcode] trigram containsQuery unavailable ({}): {}", e.code.as_deref().unwrap_or(""), e.message));
+                }
+                return None;
+            }
+        };
+        if !v.is_object() {
+            return None;
+        }
+        let keys = |k: &str| -> Vec<String> { v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default() };
+        Some(TriCandidates { keys: keys("keys"), unvouched: keys("unvouched"), pending: keys("pending") })
+    }
+
+    /// The tree path is available (and has not failed).
+    pub fn tri_query(&self) -> bool {
+        self.tri_query && !self.cq_failed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The word index's answer alone (fts.contains or the term search): see `content_candidates`.

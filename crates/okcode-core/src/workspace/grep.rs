@@ -253,6 +253,9 @@ impl Workspace {
     /// ignore-case literal with more than `trigram_and_min` trigram candidates also asks the word index
     /// and keeps the intersection (two sound supersets).
     fn trigram_narrow(&self, store: &crate::store::Store, matcher: &Matcher) -> Option<HashSet<String>> {
+        if store.tri_query() {
+            return self.trigram_tree(store, matcher);
+        }
         let alts = super::needles::required_literals(matcher.literal.as_deref(), &matcher.source)?;
         let (mut nk, mut nu, mut np, mut asked) = (0usize, 0usize, 0usize, Vec::new());
         let mut out: HashSet<String> = HashSet::new();
@@ -296,6 +299,31 @@ impl Workspace {
         *self.grep.last_tri.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(json!({ "asked": asked, "keys": nk, "unvouched": nu, "pending": np, "word": word_n, "answered": answered }));
         answered.then_some(out)
+    }
+
+    /// okdb with `containsQuery`: the whole needle tree (`needles::contains_tree`) in ONE call, okdb
+    /// intersecting / uniting and stopping an AND at 64 candidates. Word conjuncts (`trigram_and`) only
+    /// for ASCII needles: the word index promises ASCII folding, which is exact for an ASCII needle
+    /// whether the match is case-sensitive or ignores case. None = scan.
+    fn trigram_tree(&self, store: &crate::store::Store, matcher: &Matcher) -> Option<HashSet<String>> {
+        let word = self.opts.trigram_and;
+        let tree = super::needles::required_runs(matcher.literal.as_deref(), &matcher.source)
+            .and_then(|alts| super::needles::contains_tree(&alts, &|n: &str| word && n.is_ascii()));
+        let got = tree.as_ref().and_then(|t| store.trigram_query(t));
+        let (nk, nu, np) = got.as_ref().map_or((0, 0, 0), |g| (g.keys.len(), g.unvouched.len(), g.pending.len()));
+        // `word`: how many word-index conjuncts the tree carries (null: none)
+        fn lits(t: &Value) -> usize {
+            if t.get("lit").is_some() {
+                return 1;
+            }
+            ["and", "or"].iter().filter_map(|k| t.get(*k).and_then(Value::as_array)).flatten().map(lits).sum()
+        }
+        let n = tree.as_ref().map_or(0, lits);
+        let word_leaves = if n > 0 { json!(n) } else { Value::Null };
+        *self.grep.last_tri.lock().unwrap_or_else(|e| e.into_inner()) = Some(
+            json!({ "query": tree, "keys": nk, "unvouched": nu, "pending": np, "word": word_leaves, "answered": got.is_some() }),
+        );
+        got.map(|g| g.keys.into_iter().chain(g.unvouched).chain(g.pending).collect())
     }
 
     /// grepTexts(rels, ready) → the text of each readable rel. Ready: verified first, then served

@@ -20,6 +20,23 @@
 const MIN_CHARS: usize = 2;
 
 pub fn required_literals(literal: Option<&str>, source: &str) -> Option<Vec<Vec<String>>> {
+    let alts = required_runs(literal, source)?;
+    alts.into_iter()
+        .map(|runs| {
+            let longest = runs.iter().map(|r| r.chars().count()).max().unwrap_or(0);
+            if longest < MIN_CHARS {
+                return None;
+            }
+            // Pair (2-char) needles only when nothing longer exists: they cost range scans in okdb.
+            let min = if longest >= 3 { 3 } else { 2 };
+            Some(runs.into_iter().filter(|r| r.chars().count() >= min).collect())
+        })
+        .collect()
+}
+
+/// Every literal run of every alternative, unfiltered (any length): `containsQuery` drops what it
+/// cannot answer inside an AND itself. None = nothing can be required soundly.
+pub fn required_runs(literal: Option<&str>, source: &str) -> Option<Vec<Vec<String>>> {
     if let Some(l) = literal {
         return Some(vec![vec![l.to_string()]]);
     }
@@ -136,13 +153,60 @@ fn branch_needles(c: &[char]) -> Option<Vec<String>> {
         i += 1;
     }
     flush(&mut cur, &mut runs);
-    let longest = runs.iter().map(|r| r.chars().count()).max().unwrap_or(0);
-    if longest < MIN_CHARS {
-        return None;
+    Some(runs)
+}
+
+/// okdb `containsQuery` limits.
+pub const TREE_LEAVES: usize = 64;
+
+/// The `containsQuery` tree for `alts` (OR of ANDs of needles on the trigram index): one alternative →
+/// its AND, one needle → the bare string. `word(needle)`: also require it of the word index `text`
+/// (`{and: [needle, {lit: needle, index: 'text'}]}`; the caller gates which needles may).
+/// 1-char runs are left out (always unknown to okdb: a dropped AND conjunct). None = scan: an
+/// alternative without a ≥ 2-char needle (an OR with an unknown branch is unknown), or no fit in
+/// 64 leaves after cutting every AND to its longest needles (dropping conjuncts only widens; an OR
+/// branch is never dropped) and then dropping the word conjuncts.
+pub fn contains_tree(alts: &[Vec<String>], word: &dyn Fn(&str) -> bool) -> Option<serde_json::Value> {
+    use serde_json::{json, Value};
+    let mut sorted: Vec<Vec<&String>> = vec![];
+    for a in alts {
+        let mut v: Vec<&String> = a.iter().filter(|n| n.chars().count() >= MIN_CHARS).collect();
+        if v.is_empty() {
+            return None;
+        }
+        v.sort_by_key(|n| std::cmp::Reverse(n.chars().count()));
+        sorted.push(v);
     }
-    // Pair (2-char) needles only when nothing longer exists: they cost range scans in okdb.
-    let min = if longest >= 3 { 3 } else { 2 };
-    Some(runs.into_iter().filter(|r| r.chars().count() >= min).collect())
+    let longest = sorted.iter().map(Vec::len).max()?;
+    for use_word in [true, false] {
+        let leaves = |n: &str| 1 + usize::from(use_word && word(n));
+        for k in (1..=longest).rev() {
+            let total: usize = sorted.iter().map(|a| a.iter().take(k).map(|n| leaves(n)).sum::<usize>()).sum();
+            if total > TREE_LEAVES {
+                continue;
+            }
+            let leaf = |n: &str| -> Value {
+                if use_word && word(n) {
+                    json!({ "and": [n, { "lit": n, "index": crate::store::FTS_NAME }] })
+                } else {
+                    json!(n)
+                }
+            };
+            let mut ors: Vec<Value> = sorted
+                .iter()
+                .map(|a| {
+                    let mut ands: Vec<Value> = a.iter().take(k).map(|n| leaf(n)).collect();
+                    if ands.len() == 1 {
+                        ands.pop().unwrap()
+                    } else {
+                        json!({ "and": ands })
+                    }
+                })
+                .collect();
+            return Some(if ors.len() == 1 { ors.pop().unwrap() } else { json!({ "or": ors }) });
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -185,6 +249,42 @@ mod tests {
         assert_eq!(required_literals(Some("übermath"), "übermath"), one(&["übermath"]));
     }
 
+    #[test]
+    fn tree_shapes() {
+        use serde_json::json;
+        let no = |_: &str| false;
+        let ascii = |n: &str| n.is_ascii();
+        let t = |s: &str, w: &dyn Fn(&str) -> bool| contains_tree(&required_runs(None, s).unwrap(), w);
+        // single needle → bare string; word conjunct on → {and: [n, {lit, index}]}
+        assert_eq!(t("maskable", &no), Some(json!("maskable")));
+        assert_eq!(t("maskable", &ascii), Some(json!({"and": ["maskable", {"lit": "maskable", "index": "text"}]})));
+        assert_eq!(t("über", &ascii), Some(json!("über")));
+        // multi-AND, 2-char needles kept, longest first, 1-char runs left out
+        assert_eq!(t(r"def\s+(\w+)_init\s+ab\s+x", &no), Some(json!({"and": ["_init", "def", "ab"]})));
+        // multi-alternative OR
+        assert_eq!(t("TODO|FIXME", &no), Some(json!({"or": ["TODO", "FIXME"]})));
+        assert_eq!(t(r"foo\s+bar|baz", &no), Some(json!({"or": [{"and": ["foo", "bar"]}, "baz"]})));
+        // an alternative with only short needles → scan (no call at all)
+        assert_eq!(t(r"TODO|x", &no), None);
+        assert_eq!(t(r"a\sb", &no), None);
+        // > 64 leaves: every AND cut to its longest needles, OR branches kept
+        let many: Vec<Vec<String>> = (0..8).map(|i| (0..20).map(|j| format!("n{i}_{}", "x".repeat(j))).collect()).collect();
+        let tree = contains_tree(&many, &no).unwrap();
+        let ors = tree["or"].as_array().unwrap();
+        assert_eq!(ors.len(), 8);
+        assert!(ors.iter().all(|a| a["and"].as_array().unwrap().len() == 8));
+        assert_eq!(ors[0]["and"][0], json!(format!("n0_{}", "x".repeat(19))));
+        // word conjuncts double the leaves: halved k
+        let tree = contains_tree(&many, &ascii).unwrap();
+        assert!(tree["or"].as_array().unwrap().iter().all(|a| a["and"].as_array().unwrap().len() == 4));
+        // 65 alternatives: never dropped → scan
+        let wide: Vec<Vec<String>> = (0..65).map(|i| vec![format!("alt{i}")]).collect();
+        assert_eq!(contains_tree(&wide, &no), None);
+        // 40 alternatives with word conjuncts: fits only without them
+        let w40: Vec<Vec<String>> = (0..40).map(|i| vec![format!("alt{i}")]).collect();
+        assert_eq!(contains_tree(&w40, &ascii).unwrap()["or"][0], json!("alt0"));
+    }
+
     /// Differential fuzz (reviewer's): random hostile patterns compiled with okcode's REAL matcher; every
     /// line it matches must contain all needles of some alternative. ITERS / SEED override.
     #[test]
@@ -198,6 +298,14 @@ mod tests {
         fuzz(1_000_000);
     }
 
+    fn eval_tree(t: &serde_json::Value, has: &dyn Fn(&str) -> bool) -> bool {
+        if let Some(s) = t.as_str() { return has(s) }
+        if let Some(s) = t.get("lit").and_then(|v| v.as_str()) { return has(s) }
+        if let Some(a) = t.get("and").and_then(|v| v.as_array()) { return a.iter().all(|x| eval_tree(x, has)) }
+        if let Some(a) = t.get("or").and_then(|v| v.as_array()) { return a.iter().any(|x| eval_tree(x, has)) }
+        panic!("bad tree {t}")
+    }
+
     fn fuzz(default_iters: usize) {
         use okcode_analysis::grep::{compile_matcher, CaseMode};
         let toks: &[&str] = &["a","b","c","ab","abc","A","B","x","-","<",">","/","&","~","#","!","=",":",",","\"","'","@","%","_",
@@ -209,14 +317,20 @@ mod tests {
         let mut st: u64 = std::env::var("SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0x9E3779B97F4A7C15);
         let mut rnd = move |n: usize| { st ^= st << 13; st ^= st >> 7; st ^= st << 17; (st % n as u64) as usize };
         let iters: usize = std::env::var("ITERS").ok().and_then(|s| s.parse().ok()).unwrap_or(default_iters);
-        let (mut compiled, mut matched, mut narrowed, mut bad) = (0usize, 0usize, 0usize, std::collections::BTreeMap::new());
+        let (mut compiled, mut matched, mut narrowed, mut trees, mut bad) = (0usize, 0usize, 0usize, 0usize, std::collections::BTreeMap::new());
         for _ in 0..iters {
             let n = 1 + rnd(7);
             let pat: String = (0..n).map(|_| toks[rnd(toks.len())]).collect();
             let ic = rnd(2) == 0;
             let Ok(m) = compile_matcher(&pat, true, &CaseMode::Sensitive(!ic)) else { continue };
             compiled += 1;
-            let Some(alts) = required_literals(m.literal.as_deref(), &m.source) else { continue };
+            let tree = required_runs(m.literal.as_deref(), &m.source).and_then(|a| contains_tree(&a, &|n: &str| ic || n.len() % 2 == 0));
+            if tree.is_some() { trees += 1; }
+            let Some(alts) = required_literals(m.literal.as_deref(), &m.source) else {
+                // no per-literal answer: the tree must not answer either (an alternative without a needle)
+                assert!(tree.is_none(), "tree without needles for {pat:?}");
+                continue
+            };
             narrowed += 1;
             for _ in 0..40 {
                 let ln = rnd(9);
@@ -224,11 +338,18 @@ mod tests {
                 if m.test(&line) < 0 { continue }
                 matched += 1;
                 let l = if ic { line.to_lowercase() } else { line.clone() };
-                let ok = alts.iter().any(|a| a.iter().all(|nd| l.contains(&if ic { nd.to_lowercase() } else { nd.clone() })));
+                let has = |nd: &str| l.contains(&if ic { nd.to_lowercase() } else { nd.to_string() });
+                let ok = alts.iter().any(|a| a.iter().all(|nd| has(nd)));
                 if !ok { bad.entry(pat.clone()).or_insert((line.clone(), alts.clone(), ic)); }
+                // the tree path: okdb's answer is a superset of the docs where the tree holds on some line
+                // (a word leaf: a superset of its substring), so the tree must hold on every matching line
+                if let Some(t) = &tree {
+                    if !eval_tree(t, &has) { bad.entry(format!("TREE {pat}")).or_insert((line.clone(), alts.clone(), ic)); }
+                }
             }
         }
-        eprintln!("compiled {compiled} narrowed {narrowed} matched {matched} bad {}", bad.len());
+        eprintln!("compiled {compiled} narrowed {narrowed} trees {trees} matched {matched} bad {}", bad.len());
+        assert!(trees > narrowed / 2);
         for (p, (l, a, ic)) in bad.iter().take(60) { eprintln!("BAD /{p}/ ic={ic} line={l:?} needles={a:?}"); }
         assert!(bad.is_empty());
     }

@@ -43,6 +43,11 @@ impl StoreHandle {
     pub fn content_tri(&self) -> bool {
         self.store.content_tri()
     }
+    /// store.triQuery — okdb answers grep's needle tree in one `containsQuery` call
+    #[napi(getter)]
+    pub fn tri_query(&self) -> bool {
+        self.store.tri_query()
+    }
     #[napi(getter)]
     pub fn fts_mode(&self) -> String {
         self.store.fts_mode.as_str().to_string()

@@ -373,6 +373,44 @@ for (const fac of FACADES) {
             if (st.contentTri && hasContains(st)) assert.ok(asked > 20, `word index asked ${asked} times`);
         });
 
+        it('containsQuery: one needle tree per grep (shapes, word conjuncts), same answers as a scan', async () => {
+            const { ws, write, st } = await setup({ options: { trustFresh: true } });
+            const { ws: noWord, write: writeNoWord } = await setup({ options: { trustFresh: true, trigramAnd: false } });
+            const { ws: plain, write: writePlain } = await setup({ store: false });
+            const files = {
+                'src/cq-a.ts': 'export class FooProvider {}\nfunction makeProvider() {}\n// TODO: later\n',
+                'src/cq-b.ts': 'function noop() {}\nconst Provider = 1;\n// FIXME now\n',
+                'src/cq-c.txt': 'Über alles\nüber den\nplain\n',
+            };
+            for (const w of [write, writeNoWord, writePlain]) for (const [p, t] of Object.entries(files)) w(p, t);
+            for (const x of [ws, noWord, plain]) await x.refresh({ sync: true });
+            // OKCODE_EXPECT_TRI_QUERY=1: this okdb must take the tree path (else the shape checks would be skipped)
+            if (process.env.OKCODE_EXPECT_TRI_QUERY) assert.equal(st.triQuery, true, 'okdb answers containsQuery');
+            const full = { maxMatches: 100000, maxPerFile: 100000 };
+            const W = (n) => ({ and: [n, { lit: n, index: 'text' }] });
+            const cases = [
+                ['makeProvider', { caseSensitive: true }, W('makeProvider'), 'makeProvider'], // single needle, cs ASCII
+                ['makeprovider', {}, W('makeprovider'), 'makeprovider'], // ASCII ignore-case
+                ['über', {}, 'über', 'über'], // non-ASCII ignore-case: never a word conjunct
+                ['function\\s+\\w+Provider', { regex: true }, { and: [W('function'), W('Provider')] }, { and: ['function', 'Provider'] }],
+                ['TODO|FIXME', { regex: true }, { or: [W('TODO'), W('FIXME')] }, { or: ['TODO', 'FIXME'] }],
+                ['x|FIXME', { regex: true }, null, null], // an alternative without a usable needle → scan
+            ];
+            for (const [pat, o, tree, treeNoWord] of cases) {
+                const r = await ws.grep(pat, { ...full, ...o, timing: true });
+                const n = await noWord.grep(pat, { ...full, ...o, timing: true });
+                const s = await plain.grep(pat, { ...full, ...o });
+                assert.deepEqual(key(r), key(s), pat);
+                assert.deepEqual(key(n), key(s), pat);
+                if (!st.triQuery) continue;
+                assert.equal(r.via, tree ? 'trigram' : 'scan', `${pat} via ${r.via}`);
+                assert.deepEqual(r.timing.trigram.query, tree, pat);
+                assert.deepEqual(n.timing.trigram.query, treeNoWord, pat);
+                if (tree) assert.ok(r.candidates < 3, `${pat}: ${r.candidates} candidates`);
+            }
+            assert.ok(key(await ws.grep('function\\s+\\w+Provider', { ...full, regex: true })).length === 1);
+        });
+
         it('soundness: the index path finds exactly what a scan finds, for random substrings', async () => {
             const { ws, root, st } = await setup({ options: { trigram: false } });
             const { ws: plain } = await setup({ store: false });

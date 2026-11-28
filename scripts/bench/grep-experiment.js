@@ -6,7 +6,7 @@
 // --latency ms. Each query runs --reps times; the median is kept. Results (incl. the full hit lists for
 // the soundness check) go to --out as JSON.
 //   OKCODE_NATIVE_BINARY=... node scripts/bench/grep-experiment.js --root DIR --corpus NAME --config X
-//       [--options '{"trustFresh":true}'] [--latency 5] [--reps 3] --out FILE.json
+//       [--options '{"trustFresh":true}'] [--latency 5] [--reps 3] [--kinds regex,phrase] --out FILE.json
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
@@ -29,7 +29,9 @@ const dbKeep = arg('db');
 const cold = process.argv.includes('--cold');
 let LAT = 0; // full speed while indexing
 const sleep = (ms) => (ms ? new Promise((r) => setTimeout(r, ms)) : null);
-const queries = JSON.parse(fs.readFileSync(path.join(__dirname, 'grep-queries.json'), 'utf8'))[corpus];
+// --kinds a,b: only the queries of those kinds (e.g. regex,phrase)
+const kinds = arg('kinds') ? new Set(arg('kinds').split(',')) : null;
+const queries = (JSON.parse(fs.readFileSync(path.join(__dirname, 'grep-queries.json'), 'utf8'))[corpus] || null)?.filter((q) => !kinds || kinds.has(q[0]));
 if (!queries) throw new Error(`no queries for ${corpus}`);
 
 (async () => {

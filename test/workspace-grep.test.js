@@ -409,6 +409,17 @@ for (const fac of FACADES) {
                 if (tree) assert.ok(r.candidates < 3, `${pat}: ${r.candidates} candidates`);
             }
             assert.ok(key(await ws.grep('function\\s+\\w+Provider', { ...full, regex: true })).length === 1);
+            // a folding regex: `s` ~ ſ (U+017F), `k` ~ K (U+212A); the word index folds ASCII only, so needles
+            // with s/k get no word conjunct (else a file whose only match is `ſet` would be dropped)
+            for (const w of [write, writeNoWord, writePlain]) w('src/cq-longs.txt', 'the ſet only\nthe \u212Aelvin only\n');
+            for (const x of [ws, noWord, plain]) await x.refresh({ sync: true });
+            // [pattern, word conjuncts in the tree (undefined: no tree)]: `se+t` → se (none), `kel+vin` → kel (none) ∧ vin (1)
+            for (const [pat, words] of [['se+t', null], ['\\u212A?elvin', undefined], ['kel+vin', 1], ['the\\s+ſ', 1]]) {
+                const r = await ws.grep(pat, { ...full, regex: true, timing: true });
+                assert.deepEqual(key(r), key(await plain.grep(pat, { ...full, regex: true })), pat);
+                assert.ok(r.matches.some((m) => m.file === 'src/cq-longs.txt'), `${pat} finds the folded line`);
+                if (st.triQuery && words !== undefined) assert.equal(r.timing.trigram.word, words, pat);
+            }
         });
 
         it('soundness: the index path finds exactly what a scan finds, for random substrings', async () => {

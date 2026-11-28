@@ -349,8 +349,14 @@ fn compile_js(src: &str, ignore_case: bool) -> Result<JsRe, String> {
     let fast = regex::Regex::new(&translate_with(src, ignore_case, true)).ok();
     // supersets: "has \b/\B outside a class", and "folds" = the flag or any inline `(?` group
     // naming flags with i (`(?i)`, `(?i:`, `(?-i)`…); a false positive only costs a scan
-    let folds = ignore_case || has_inline_i(src);
+    let folds = regex_folds(src, ignore_case);
     Ok(JsRe { slow, fast, fold_hazard: folds && (src.contains("\\b") || src.contains("\\B")) })
+}
+
+/// The JS regex `src` matches case-insensitively somewhere (Unicode simple case folding: `s` ~ U+017F,
+/// `k` ~ U+212A): the flag, or an inline `(?` flag group naming i (a superset: `(?-i)` counts too).
+pub fn regex_folds(src: &str, ignore_case: bool) -> bool {
+    ignore_case || has_inline_i(src)
 }
 
 fn has_inline_i(src: &str) -> bool {

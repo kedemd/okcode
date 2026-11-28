@@ -156,6 +156,15 @@ fn branch_needles(c: &[char]) -> Option<Vec<String>> {
     Some(runs)
 }
 
+/// May `needle` also be required of the WORD index (`{lit, index: 'text'}`)? That index promises ASCII
+/// folding only: sound for an ASCII needle unless the match folds beyond ASCII — a regex under Unicode
+/// simple case folding matches `ſ` for `s`/`S` and U+212A for `k`/`K`. A plain literal matcher folds
+/// ASCII only (`find_ascii_ci`), so it may always.
+/// `literal`: the matcher is a plain literal; `folds`: `okcode_grep::regex_folds(source, ignore_case)`.
+pub fn word_ok(needle: &str, literal: bool, folds: bool) -> bool {
+    needle.is_ascii() && (literal || !folds || !needle.contains(['s', 'S', 'k', 'K']))
+}
+
 /// okdb `containsQuery` limits.
 pub const TREE_LEAVES: usize = 64;
 
@@ -298,22 +307,27 @@ mod tests {
         fuzz(1_000_000);
     }
 
-    fn eval_tree(t: &serde_json::Value, has: &dyn Fn(&str) -> bool) -> bool {
+    /// simple case folding, enough for the fuzz alphabet
+    fn fold(s: &str) -> String {
+        s.chars().map(|c| match c { 'ſ' => 's', '\u{212A}' => 'k', c => c.to_lowercase().next().unwrap() }).collect()
+    }
+
+    fn eval_tree(t: &serde_json::Value, has: &dyn Fn(&str) -> bool, has_word: &dyn Fn(&str) -> bool) -> bool {
         if let Some(s) = t.as_str() { return has(s) }
-        if let Some(s) = t.get("lit").and_then(|v| v.as_str()) { return has(s) }
-        if let Some(a) = t.get("and").and_then(|v| v.as_array()) { return a.iter().all(|x| eval_tree(x, has)) }
-        if let Some(a) = t.get("or").and_then(|v| v.as_array()) { return a.iter().any(|x| eval_tree(x, has)) }
+        if let Some(s) = t.get("lit").and_then(|v| v.as_str()) { return has_word(s) }
+        if let Some(a) = t.get("and").and_then(|v| v.as_array()) { return a.iter().all(|x| eval_tree(x, has, has_word)) }
+        if let Some(a) = t.get("or").and_then(|v| v.as_array()) { return a.iter().any(|x| eval_tree(x, has, has_word)) }
         panic!("bad tree {t}")
     }
 
     fn fuzz(default_iters: usize) {
         use okcode_analysis::grep::{compile_matcher, CaseMode};
-        let toks: &[&str] = &["a","b","c","ab","abc","A","B","x","-","<",">","/","&","~","#","!","=",":",",","\"","'","@","%","_",
+        let toks: &[&str] = &["a","b","c","ab","abc","A","B","x","s","k","se","Sk","ask","-","<",">","/","&","~","#","!","=",":",",","\"","'","@","%","_",
             "\\<","\\>","\\-","\\/","\\.","\\(","\\)","\\[","\\]","\\{","\\}","\\|","\\^","\\$","\\*","\\+","\\?","\\\\","\\&","\\~","\\#","\\!","\\=","\\:","\\,","\\_","\\@","\\%","\\`","\\'","\\\"","\\;",
             "\\b","\\B","\\d","\\w","\\s","\\a","\\e","\\h","\\z","\\A","\\Z","\\G","\\K","\\n","\\t","\\ ",
             "(","(",")",")","(?:","(?=","(?!","(?<=","(?<!","(?<n>","(?#","(?>","(?",
             "[","[","]","]","[^","[]","[^]","{","}","{2}","{1,2}","{,2}","{0}","{0,}","{a}","|","|",".","^","$","*","+","?","??","+?","*?"," ","ab","abc","abc","bca","cab"];
-        let lt: &[&str] = &["a","b","c","ab","abc","A","B","C","x","-","<",">","/","(",")","[","]","{","}","|",".","^","$","*","+","?","\\"," ","&","~","#","!","=",":",",","_","@","%","`","'","\"",";","2","1","n","e","K","G","h","z","Z","\u{8}","\t"];
+        let lt: &[&str] = &["a","b","c","ab","abc","A","B","C","x","-","<",">","/","(",")","[","]","{","}","|",".","^","$","*","+","?","\\"," ","&","~","#","!","=",":",",","_","@","%","`","'","\"",";","2","1","n","e","K","G","h","z","Z","\u{8}","\t","ſ","\u{212A}","s","S","k"];
         let mut st: u64 = std::env::var("SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0x9E3779B97F4A7C15);
         let mut rnd = move |n: usize| { st ^= st << 13; st ^= st >> 7; st ^= st << 17; (st % n as u64) as usize };
         let iters: usize = std::env::var("ITERS").ok().and_then(|s| s.parse().ok()).unwrap_or(default_iters);
@@ -324,7 +338,9 @@ mod tests {
             let ic = rnd(2) == 0;
             let Ok(m) = compile_matcher(&pat, true, &CaseMode::Sensitive(!ic)) else { continue };
             compiled += 1;
-            let tree = required_runs(m.literal.as_deref(), &m.source).and_then(|a| contains_tree(&a, &|n: &str| ic || n.len() % 2 == 0));
+            let folds = okcode_analysis::grep::regex_folds(&m.source, ic);
+            let lit = m.literal.is_some();
+            let tree = required_runs(m.literal.as_deref(), &m.source).and_then(|a| contains_tree(&a, &|n: &str| word_ok(n, lit, folds)));
             if tree.is_some() { trees += 1; }
             let Some(alts) = required_literals(m.literal.as_deref(), &m.source) else {
                 // no per-literal answer: the tree must not answer either (an alternative without a needle)
@@ -337,14 +353,15 @@ mod tests {
                 let line: String = (0..ln).map(|_| lt[rnd(lt.len())]).collect();
                 if m.test(&line) < 0 { continue }
                 matched += 1;
-                let l = if ic { line.to_lowercase() } else { line.clone() };
-                let has = |nd: &str| l.contains(&if ic { nd.to_lowercase() } else { nd.to_string() });
+                // trigram leaves: Unicode simple case folding (ſ ~ s, K ~ k); word leaves: ASCII folding only
+                let has = |nd: &str| if ic { fold(&line).contains(&fold(nd)) } else { line.contains(nd) };
+                let has_word = |nd: &str| line.to_ascii_lowercase().contains(&nd.to_ascii_lowercase());
                 let ok = alts.iter().any(|a| a.iter().all(|nd| has(nd)));
                 if !ok { bad.entry(pat.clone()).or_insert((line.clone(), alts.clone(), ic)); }
                 // the tree path: okdb's answer is a superset of the docs where the tree holds on some line
                 // (a word leaf: a superset of its substring), so the tree must hold on every matching line
                 if let Some(t) = &tree {
-                    if !eval_tree(t, &has) { bad.entry(format!("TREE {pat}")).or_insert((line.clone(), alts.clone(), ic)); }
+                    if !eval_tree(t, &has, &has_word) { bad.entry(format!("TREE {pat}")).or_insert((line.clone(), alts.clone(), ic)); }
                 }
             }
         }

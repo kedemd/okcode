@@ -302,14 +302,22 @@ impl Workspace {
     }
 
     /// okdb with `containsQuery`: the whole needle tree (`needles::contains_tree`) in ONE call, okdb
-    /// intersecting / uniting and stopping an AND at 64 candidates. Word conjuncts (`trigram_and`) only
-    /// for ASCII needles: the word index promises ASCII folding, which is exact for an ASCII needle
-    /// whether the match is case-sensitive or ignores case. None = scan.
+    /// intersecting / uniting and stopping an AND at `stop_at` candidates. Word conjuncts (`trigram_and`)
+    /// only where `needles::word_ok` (ASCII folding is enough for the match). None = scan.
     fn trigram_tree(&self, store: &crate::store::Store, matcher: &Matcher) -> Option<HashSet<String>> {
         let word = self.opts.trigram_and;
+        let lit = matcher.literal.is_some();
+        let folds = okcode_analysis::grep::regex_folds(&matcher.source, matcher.ignore_case);
         let tree = super::needles::required_runs(matcher.literal.as_deref(), &matcher.source)
-            .and_then(|alts| super::needles::contains_tree(&alts, &|n: &str| word && n.is_ascii()));
-        let got = tree.as_ref().and_then(|t| store.trigram_query(t));
+            .and_then(|alts| super::needles::contains_tree(&alts, &|n: &str| word && super::needles::word_ok(n, lit, folds)));
+        // okdb stops narrowing an AND at `stopAt` candidates. On the local filesystem a candidate costs
+        // a cheap read, so a few more okdb steps are not worth it past 64; behind any other facade
+        // (shell / ssh / docker / a JS facade such as brain) every candidate is fetched over a transport:
+        // okdb's default 8. The signal: `Access::kind()` — "localFs" (lib/access/local-fs.js, the native
+        // local facade) and "memory" (lib/access/fn.js, in-process) are local; "shell" and any custom
+        // JS facade kind are not.
+        let stop_at = if matches!(self.access.kind(), "localFs" | "memory") { 64 } else { 8 };
+        let got = tree.as_ref().and_then(|t| store.trigram_query(t, stop_at));
         let (nk, nu, np) = got.as_ref().map_or((0, 0, 0), |g| (g.keys.len(), g.unvouched.len(), g.pending.len()));
         // `word`: how many word-index conjuncts the tree carries (null: none)
         fn lits(t: &Value) -> usize {

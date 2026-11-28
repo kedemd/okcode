@@ -2380,15 +2380,15 @@ impl Store {
         Some(TriCandidates { keys: keys("keys"), unvouched: keys("unvouched"), pending: keys("pending") })
     }
 
-    /// okdb `containsQuery(tree, {detail, stopAt: 64})` on `tri` (word leaves name index `text`): one
+    /// okdb `containsQuery(tree, {detail, stopAt})` on `tri` (word leaves name index `text`): one
     /// SOUND superset for the whole tree. None = unknown (null answer), or okdb rejected the query
     /// (INVALID_FTS / NOT_FOUND: logged once, then the tree path is off for this store).
-    pub fn trigram_query(&self, tree: &Value) -> Option<TriCandidates> {
+    pub fn trigram_query(&self, tree: &Value, stop_at: usize) -> Option<TriCandidates> {
         use std::sync::atomic::Ordering;
         if !self.tri_query || self.cq_failed.load(Ordering::Relaxed) {
             return None;
         }
-        let opts = json!({ "limit": CONTAINS_LIMIT, "detail": true, "stopAt": 64 });
+        let opts = json!({ "limit": CONTAINS_LIMIT, "detail": true, "stopAt": stop_at });
         let v = match self.db.call("fts", None, "containsQuery", vec![json!(FILES), json!(TRI_NAME), tree.clone(), opts, json!(self.env_name)]) {
             Ok(v) => v,
             Err(e) => {

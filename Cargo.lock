@@ -678,6 +678,7 @@ dependencies = [
  "okcode-okdb",
  "rayon",
  "regex",
+ "regex-syntax",
  "serde",
  "serde_json",
  "sha1",

@@ -17,6 +17,8 @@ use std::collections::{HashMap, HashSet};
 pub struct GrepState {
     /// the sorted ready universe at an index generation (re-sorting 20k paths per grep is not free)
     universe: std::sync::Mutex<Option<(u64, std::sync::Arc<Vec<String>>)>>,
+    /// what the last trigram narrowing asked and got (grep `timing`)
+    last_tri: std::sync::Mutex<Option<Value>>,
 }
 
 /// JS string order (UTF-16 code units).
@@ -190,23 +192,22 @@ impl Workspace {
         if rels.is_empty() {
             return (rels, fallback, None);
         }
-        // The in-memory trigram filter: vouched files must hold every required needle; files it has
-        // not seen (or that moved) stay candidates.
+        // okdb's trigram index: a sound superset for any literal (case-sensitive, ASCII or Unicode ignore-case:
+        // okdb folds with the same simple case folding as okcode's regex-syntax) and for a regex's required
+        // literals. Unknown (a needle too short, not ready, lagging) → the chain below.
         if ready && self.opts.trigram {
-            if let Some(needles) = super::trigram::required_needles(matcher.literal.as_deref(), &matcher.source, matcher.ignore_case) {
-                if let Some(moved) = self.moved_set(&rels) {
-                    let ix = self.read_ix();
-                    let found = ix.tri.as_ref().and_then(|t| {
-                        let mut all: HashSet<String> = HashSet::new();
-                        for alt in &needles {
-                            all.extend(t.query(alt)?);
+            if let Some(store) = self.store.as_ref().filter(|s| s.content_tri()) {
+                if let Some(cand) = self.trigram_narrow(store, matcher) {
+                    if let Some(moved) = self.moved_set(&rels) {
+                        let mut keep = cand;
+                        keep.extend(moved.iter().cloned());
+                        {
+                            let ix = self.read_ix();
+                            keep.extend(ix.pending.keys().cloned());
+                            keep.extend(ix.flushing.keys().cloned());
+                            keep.extend(ix.store_errors.keys().cloned());
                         }
-                        Some((all, t))
-                    });
-                    if let Some((hit, t)) = found {
-                        let kept: Vec<String> =
-                            rels.into_iter().filter(|r| hit.contains(r) || !t.vouched(r) || moved.contains(r)).collect();
-                        drop(ix);
+                        let kept = rels.into_iter().filter(|r| keep.contains(r)).collect();
                         return (kept, "trigram", Some(moved));
                     }
                 }
@@ -244,6 +245,52 @@ impl Workspace {
             }
         }
         (rels, fallback, None)
+    }
+
+    /// The files okdb's trigram index says may hold a matching line: per alternative of required
+    /// literals the intersection of each literal's `contains`, the union over alternatives. None = no
+    /// sound answer (an alternative with no answerable literal). Config F (`trigram_and`): a
+    /// case-sensitive or ASCII ignore-case literal also asks the word index and keeps the intersection.
+    fn trigram_narrow(&self, store: &crate::store::Store, matcher: &Matcher) -> Option<HashSet<String>> {
+        let alts = super::needles::required_literals(matcher.literal.as_deref(), &matcher.source)?;
+        let (mut nk, mut nu, mut np, mut asked) = (0usize, 0usize, 0usize, Vec::new());
+        let mut out: HashSet<String> = HashSet::new();
+        let mut answered = true;
+        for alt in &alts {
+            let mut acc: Option<HashSet<String>> = None;
+            for lit in alt {
+                let got = store.trigram_candidates(lit);
+                asked.push(json!([lit, got.as_ref().map(|g| g.keys.len() + g.unvouched.len() + g.pending.len())]));
+                let Some(g) = got else { continue };
+                nk += g.keys.len();
+                nu += g.unvouched.len();
+                np += g.pending.len();
+                let set: HashSet<String> = g.keys.into_iter().chain(g.unvouched).chain(g.pending).collect();
+                acc = Some(match acc {
+                    None => set,
+                    Some(a) => a.into_iter().filter(|k| set.contains(k)).collect(),
+                });
+            }
+            match acc {
+                Some(a) => out.extend(a),
+                None => {
+                    answered = false;
+                    break;
+                }
+            }
+        }
+        let mut word_n = Value::Null;
+        if answered && self.opts.trigram_and {
+            if let Some(l) = matcher.literal.as_deref().filter(|l| !matcher.ignore_case || l.is_ascii()) {
+                if let Ok(Some(w)) = store.word_candidates(l) {
+                    word_n = json!(w.len());
+                    out.retain(|k| w.contains(k));
+                }
+            }
+        }
+        *self.grep.last_tri.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(json!({ "asked": asked, "keys": nk, "unvouched": nu, "pending": np, "word": word_n, "answered": answered }));
+        answered.then_some(out)
     }
 
     /// grepTexts(rels, ready) → the text of each readable rel. Ready: verified first, then served
@@ -559,7 +606,7 @@ impl Workspace {
             }
             out.insert("elapsedMs".into(), json!(t0.elapsed().as_millis() as u64));
             if timing {
-                let tri = self.read_ix().tri.as_ref().map(|t| t.stats());
+                let tri = self.grep.last_tri.lock().unwrap_or_else(|e| e.into_inner()).take();
                 out.insert("timing".into(), json!({
                     "universeMs": universe_ns as f64 / 1e6, "narrowMs": narrow_ns as f64 / 1e6, "readMs": read_ns as f64 / 1e6, "countMatchMs": match_ns as f64 / 1e6,
                     "bytesMatched": bytes_matched, "totalMs": t0.elapsed().as_secs_f64() * 1e3, "trigram": tri,

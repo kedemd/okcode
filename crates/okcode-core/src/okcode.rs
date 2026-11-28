@@ -1031,6 +1031,13 @@ impl Okcode {
                     }
                     out.push(json!(ty));
                 }
+                // grep's trigram index over file content rebuilds with it (not reported: it has no ranking state).
+                if self.db.call("fts", None, "has", vec![json!(FILES), json!(crate::store::TRI_NAME), json!(env)]).ok() == Some(json!(true)) {
+                    let _ = self.db.call("fts", None, "reset", vec![json!(FILES), json!(crate::store::TRI_NAME), json!(true), json!(env)]);
+                    if drains {
+                        let _ = self.db.call("fts", None, "ready", vec![json!(FILES), json!(crate::store::TRI_NAME), json!(env)]);
+                    }
+                }
                 Ok(json!({ "id": id, "scope": scope, "reset": out }))
             }
             "all" => {

@@ -187,7 +187,8 @@ for (const fac of FACADES) {
         const key = (r) => r.matches.map((m) => `${m.file}:${m.line}:${m.col}`);
 
         it('a mid-identifier literal narrows through the index, same answer as a scan', async () => {
-            const { ws, st } = await setup();
+            // the word index's path (the trigram index, when okdb has one, is tested below)
+            const { ws, st } = await setup({ options: { trigram: false } });
             const { ws: plain } = await setup({ store: false });
             for (const lit of ['ELLO_AL', 'elloC', 'ultipl']) {
                 const r = await ws.grep(lit);
@@ -225,8 +226,8 @@ for (const fac of FACADES) {
             assert.deepEqual(key(await ws.grep('ebraQu')), ['src/app.js:12:5']);
         });
 
-        it('trigram filter: same answer as a scan (literals, regexes, after changes)', async () => {
-            const { ws, root, write } = await setup({ options: { trustFresh: true, trigram: true } });
+        it('trigram index: same answer as a scan (literals, regexes, after changes)', async () => {
+            const { ws, root, write, st } = await setup({ options: { trustFresh: true } });
             const { ws: plain, write: writePlain } = await setup({ store: false });
             const texts = [];
             const walk = (d) => {
@@ -270,11 +271,67 @@ for (const fac of FACADES) {
             for (const lit of ['brandNewIdent', 'cole', 'École', 'elvin', 'KELVIN']) await check(lit, {});
             await check('\u212Aelvin', { caseSensitive: true });
             await check('kelvin', { regex: true });
-            assert.ok(viaTrigram > 40, `trigram path taken ${viaTrigram} times`);
+            if (st.contentTri) assert.ok(viaTrigram > 40, `trigram path taken ${viaTrigram} times`);
+            else assert.equal(viaTrigram, 0, 'an okdb without trigram indexes: the fallback chain');
+        });
+
+        it('trigram index: Unicode ignore-case, CRLF, needles and alternations equal a scan; unknown → the fallback chain', async () => {
+            const { ws, write, st } = await setup({ options: { trustFresh: true } });
+            const { ws: plain, write: writePlain } = await setup({ store: false });
+            const files = {
+                'src/u-kelvin.txt': 'temperature 300 Kelvin here\nplain kelvin\n',
+                'src/u-longs.txt': 'the miſſion\n',
+                'src/u-sigma.txt': 'ΟΔΥΣΣΕΥΣ οδυσσευς\n',
+                'src/u-crlf.txt': 'first line\r\nsecond CRLF line\r\nthird\r\n',
+                'src/u-todo.txt': 'TODO: fix\nnothing\nFIXME later\n',
+            };
+            for (const w of [write, writePlain]) for (const [p, t] of Object.entries(files)) w(p, t);
+            await ws.refresh({ sync: true });
+            await plain.refresh({ sync: true });
+            const full = { maxMatches: 100000, maxPerFile: 100000 };
+            const check = async (pat, o, wantTri) => {
+                const r = await ws.grep(pat, { ...full, ...o, timing: true });
+                const s = await plain.grep(pat, { ...full, ...o });
+                assert.deepEqual(key(r), key(s), `${JSON.stringify(pat)} ${JSON.stringify(o)}`);
+                if (st.contentTri) assert.equal(r.via === 'trigram', wantTri, `${JSON.stringify(pat)} via ${r.via}`);
+                else assert.notEqual(r.via, 'trigram');
+                return r;
+            };
+            // Unicode simple case folding: K ~ k ~ KELVIN SIGN, s ~ ſ, Σ ~ σ ~ ς
+            for (const lit of ['KELVIN', 'kelvin', 'Kelvin', 'MISSION', 'mission', 'miſſion', 'σσευς', 'ΣΣΕΥΣ', 'οδυσ'])
+                await check(lit, {}, true);
+            const k = await check('Kelvin', { caseSensitive: true }, true);
+            assert.deepEqual(key(k).map((x) => x.split(':')[0]), ['src/u-kelvin.txt']);
+            // CRLF: the trailing \r is not part of the line; a literal at the end of a line still narrows
+            await check('CRLF line', { caseSensitive: true }, true);
+            await check('line', {}, true);
+            await check('third', {}, true);
+            // regex: required literals (AND), top-level alternation (union), no needle → fallback
+            await check('second\\s+CRLF', { regex: true }, true);
+            await check('TODO|FIXME', { regex: true }, true);
+            await check('todo|fixme', { regex: true, caseSensitive: true }, true);
+            await check('te[m]perature \\d+ .elvin', { regex: true }, true);
+            await check('\\w+', { regex: true }, false);
+            await check('(TODO|FIXME)', { regex: true }, false);
+            await check('x|FIXME', { regex: true }, false);
+            // unknown to okdb (a 1-char literal): not trigram, still a scan's answer
+            await check('K', {}, false);
+            // edits after the build: changed, added and removed files are seen
+            for (const w of [write, writePlain]) {
+                w('src/u-kelvin.txt', 'gone now\n');
+                w('src/u-new.txt', 'a fresh KELVIN line\n');
+            }
+            await ws.refresh({ sync: true });
+            await plain.refresh({ sync: true });
+            // a non-ASCII ignore-case literal folds like the regex: \u212Aelvin finds KELVIN-with-a-Kelvin-sign
+            const after = await check('\u212Aelvin', {}, true);
+            assert.deepEqual([...new Set(key(after).map((x) => x.split(':')[0]))], ['src/u-new.txt']);
+            assert.deepEqual(key(await check('kelvin', {}, true)), [], 'ASCII ignore-case does not fold the Kelvin sign');
+            if (st.contentTri) assert.equal(after.timing.trigram.answered, true);
         });
 
         it('soundness: the index path finds exactly what a scan finds, for random substrings', async () => {
-            const { ws, root, st } = await setup();
+            const { ws, root, st } = await setup({ options: { trigram: false } });
             const { ws: plain } = await setup({ store: false });
             const texts = [];
             const walk = (d) => {
@@ -342,7 +399,7 @@ for (const fac of FACADES) {
             for (const f of ['.env', 'dist/bundle.js', '.cache/blob.js', 'session-state/key-1.json'])
                 assert.ok(!r.files.some((x) => x.file === f), f);
             // With okdb's fts.contains the ready index narrows first; without it the target pre-filters.
-            if (fac.name === 'shell/bash') assert.ok(['index', 'target'].includes(r.via), r.via);
+            if (fac.name === 'shell/bash') assert.ok(['trigram', 'index', 'target'].includes(r.via), r.via);
         });
 
         it('case: sensitive and smart', async () => {
@@ -525,7 +582,7 @@ for (const fac of FACADES) {
         });
 
         it('literal pre-filters stay complete: a file edited outside the workspace is found', async () => {
-            const { ws, write } = await setup();
+            const { ws, write } = await setup({ options: { trigram: false } });
             const before = await ws.grep('TAX_RATE = 0.17');
             assert.deepEqual(
                 before.matches.map((m) => `${m.file}:${m.line}`),
@@ -550,6 +607,22 @@ for (const fac of FACADES) {
                 open.matches.map((m) => `${m.file}:${m.line}`),
                 ['lib/math.js:13', 'lib/math.js:14', 'lib/math.js:16'],
             );
+        });
+
+        it('trigram pre-filter stays complete: a file edited outside the workspace is found (no refresh)', async () => {
+            const { ws, write, st } = await setup();
+            const before = await ws.grep('TAX_RATE = 0.17');
+            assert.deepEqual(before.matches.map((m) => `${m.file}:${m.line}`), ['lib/math.js:9']);
+            if (st.contentTri) {
+                assert.equal(before.via, 'trigram');
+                assert.equal(before.candidates, 1);
+            }
+            write('lib/factory.js', "'use strict';\n// was TAX_RATE = 0.17 once\nmodule.exports = {};\n");
+            const now = await ws.grep('TAX_RATE = 0.17');
+            assert.deepEqual(now.matches.map((m) => `${m.file}:${m.line}`), ['lib/factory.js:2', 'lib/math.js:9']);
+            write('lib/math.js', "'use strict';\n");
+            const gone = await ws.grep('TAX_RATE = 0.17');
+            assert.deepEqual(gone.matches.map((m) => `${m.file}:${m.line}`), ['lib/factory.js:2']);
         });
 
         it('without a store: the same answers from the working set', async () => {

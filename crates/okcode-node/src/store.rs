@@ -38,6 +38,11 @@ impl StoreHandle {
     pub fn content_fts(&self) -> bool {
         self.store.content_fts()
     }
+    /// store.contentTri — okdb trigram index over file content present (grep's pre-filter)
+    #[napi(getter)]
+    pub fn content_tri(&self) -> bool {
+        self.store.content_tri()
+    }
     #[napi(getter)]
     pub fn fts_mode(&self) -> String {
         self.store.fts_mode.as_str().to_string()

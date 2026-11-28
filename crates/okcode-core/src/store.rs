@@ -639,6 +639,14 @@ fn owner_read(acc: &Arc<dyn Access>, rels: Vec<String>) -> Vec<Option<Vec<u8>>> 
     out
 }
 
+/// okdb trigram `contains(.., {detail: true})`: candidates = keys ∪ unvouched ∪ pending.
+#[derive(Debug, Default, Clone)]
+pub struct TriCandidates {
+    pub keys: Vec<String>,
+    pub unvouched: Vec<String>,
+    pub pending: Vec<String>,
+}
+
 pub struct Store {
     pub id: String,
     pub env_name: String,
@@ -647,6 +655,8 @@ pub struct Store {
     access: Arc<dyn Access>,
     fts: bool,
     content_fts: bool,
+    /// the `tri` trigram index over file content is present (an okdb with trigram indexes, `fts: full`)
+    content_tri: bool,
     /// `db.role.processors !== false`: this process drains derived work (FTS, embeddings)
     drains: bool,
     /// `db.role.engines !== false`: this process may create/repair a profile's embedder and pipeline
@@ -675,30 +685,63 @@ fn shape(c: Option<&Value>) -> String {
     let join = |v: Option<&Value>| -> String {
         v.and_then(Value::as_array).map(|a| a.iter().map(|x| js_string(Some(x))).collect::<Vec<_>>().join(",")).unwrap_or_default()
     };
-    format!("{}|{}", join(c.and_then(|c| c.get("fields"))), join(c.and_then(|c| c.get("tokenizer")).and_then(|t| t.get("stopwords"))))
+    let kind = c.and_then(|c| c.get("kind")).and_then(Value::as_str).unwrap_or("word");
+    format!("{kind}|{}|{}", join(c.and_then(|c| c.get("fields"))), join(c.and_then(|c| c.get("tokenizer")).and_then(|t| t.get("stopwords"))))
 }
 
+/// The trigram index over file content (grep's sound substring pre-filter, okdb `kind: 'trigram'`).
+pub const TRI_NAME: &str = "tri";
 
-/// Make the `text` FTS index of `ty` match `config` (rebuild only on a real difference). The index
-/// builds in the background; a draining process waits for it. true = the index is present.
+/// Make the `tri` trigram index of FILES exist over CONTENT. false = this okdb has no trigram indexes, or
+/// the build failed; grep then narrows as before.
 ///
-/// Runs on the CALLING thread, one short owner job per step: a build that needs a resolver answer
-/// (FIELD_RESOLVER_PENDING / BUILD_CONTINUE) must let the owner loop run between steps, as okdb-node's
-/// own awaiting does, or the index is left `resetting`.
+/// Capability first, without creating anything (an older okdb may accept and BUILD an index that ignores
+/// `kind`, reading every file's content on each open): only an okdb with trigram indexes answers
+/// `contains(.., {detail: true})` with an object, here asked of the word index `text`. An existing `tri`
+/// must be `kind: trigram` and answer the same probe, else it is dropped.
+fn ensure_trigram(db: &Arc<DbHost>, env_name: &str, drains: bool, log: &LogFn) -> bool {
+    let probe = |name: &str| -> Option<Value> {
+        db.call("fts", None, "contains", vec![json!(FILES), json!(name), json!("\u{1}okcode-probe"), json!({ "detail": true }), json!(env_name)]).ok()
+    };
+    let entry = || {
+        db.call("fts", None, "list", vec![json!(FILES), json!(env_name)])
+            .ok()
+            .and_then(|l| l.as_array().and_then(|l| l.iter().find(|x| x.get("name").and_then(Value::as_str) == Some(TRI_NAME)).cloned()))
+    };
+    let is_tri = |e: &Value| e.get("config").and_then(|c| c.get("kind")).and_then(Value::as_str) == Some("trigram");
+    if let Some(e) = entry() {
+        if is_tri(&e) && probe(TRI_NAME).is_some_and(|v| v.is_object() || v.is_null()) {
+            // present: `ensure` below is a no-op for an unchanged config
+        } else {
+            let _ = db.call("fts", None, "drop", vec![json!(FILES), json!(TRI_NAME), json!(env_name)]);
+            log("[okcode] dropped a content index `tri` this okdb cannot use as a trigram index");
+            return false;
+        }
+    } else if !probe(FTS_NAME).is_some_and(|v| v.is_object()) {
+        return false;
+    }
+    let config = json!({ "kind": "trigram", "fields": [CONTENT] });
+    ensure_fts_named(db, env_name, FILES, TRI_NAME, &config, drains, log) && entry().is_some_and(|e| is_tri(&e))
+}
+
 fn ensure_fts(db: &Arc<DbHost>, env_name: &str, ty: &str, config: &Value, drains: bool, log: &LogFn) -> bool {
+    ensure_fts_named(db, env_name, ty, FTS_NAME, config, drains, log)
+}
+
+fn ensure_fts_named(db: &Arc<DbHost>, env_name: &str, ty: &str, name: &str, config: &Value, drains: bool, log: &LogFn) -> bool {
     let en = Some(env_name);
     let step = (|| -> Result<()> {
         let current = db
             .call("fts", None, "list", vec![json!(ty), json!(env_name)])?
             .as_array()
-            .and_then(|l| l.iter().find(|x| x.get("name").and_then(Value::as_str) == Some(FTS_NAME)).cloned());
+            .and_then(|l| l.iter().find(|x| x.get("name").and_then(Value::as_str) == Some(name)).cloned());
         let want = shape(Some(config));
         if let Some(cur) = &current {
             if shape(cur.get("config").filter(|c| !c.is_null())) != want {
-                let _ = db.call("fts", None, "drop", vec![json!(ty), json!(FTS_NAME), json!(env_name)]);
+                let _ = db.call("fts", None, "drop", vec![json!(ty), json!(name), json!(env_name)]);
             }
         }
-        db.call("fts", None, "ensure", vec![json!(ty), json!(FTS_NAME), config.clone(), json!(env_name)]).map(|_| ())
+        db.call("fts", None, "ensure", vec![json!(ty), json!(name), config.clone(), json!(env_name)]).map(|_| ())
     })();
     let _ = en;
     let mut outcome: std::result::Result<(), String> = match step {
@@ -707,20 +750,20 @@ fn ensure_fts(db: &Arc<DbHost>, env_name: &str, ty: &str, config: &Value, drains
             // The index is registered. okdb-node's `ensure` (the JS `await db.fts.ensure`) finishes the
             // build whatever the processor role, so every process drives it here, not only a draining one.
             let first = if e.code.as_deref() == Some("FIELD_RESOLVER_PENDING") { Some(Value::Bool(true)) } else { None };
-            crate::db::drive_build(db, ty, FTS_NAME, env_name, first).map_err(|e| e.message)
+            crate::db::drive_build(db, ty, name, env_name, first).map_err(|e| e.message)
         }
         Err(e) => Err(e.message),
     };
     if outcome.is_ok() && drains {
         // Searching before the index is ready looks exactly like "no such symbol", so a process that
         // drains waits for it. One that does not must not: nothing here would ever make it ready.
-        let _ = db.call("fts", Some(env_name), "ready", vec![json!(ty), json!(FTS_NAME), json!(env_name)]);
+        let _ = db.call("fts", Some(env_name), "ready", vec![json!(ty), json!(name), json!(env_name)]);
     }
     match std::mem::replace(&mut outcome, Ok(())) {
         Ok(()) => true,
         Err(m) => {
-            log(&format!("[okcode] full-text index on {ty} unavailable: {m}"));
-            db.call("fts", None, "has", vec![json!(ty), json!(FTS_NAME), json!(env_name)]).ok().and_then(|v| v.as_bool()).unwrap_or(false)
+            log(&format!("[okcode] {name} index on {ty} unavailable: {m}"));
+            db.call("fts", None, "has", vec![json!(ty), json!(name), json!(env_name)]).ok().and_then(|v| v.as_bool()).unwrap_or(false)
         }
     }
 }
@@ -888,13 +931,17 @@ impl Store {
         // `fts: 'symbols'` drops the full-text index over file CONTENT; 'full' builds it if absent.
         // Flipping the option on a workspace that already has one takes effect on this very open.
         let content_fts = if mode == FtsMode::Symbols {
-            if db.call("fts", None, "has", vec![json!(FILES), json!(FTS_NAME), json!(env_name)]).ok().and_then(|v| v.as_bool()).unwrap_or(false) {
-                let _ = db.call("fts", None, "drop", vec![json!(FILES), json!(FTS_NAME), json!(env_name)]);
+            for name in [FTS_NAME, TRI_NAME] {
+                if db.call("fts", None, "has", vec![json!(FILES), json!(name), json!(env_name)]).ok().and_then(|v| v.as_bool()).unwrap_or(false) {
+                    let _ = db.call("fts", None, "drop", vec![json!(FILES), json!(name), json!(env_name)]);
+                }
             }
             false
         } else {
             ensure_fts(&db, &env_name, FILES, &fts_config(&["rel", CONTENT]), drains, &log)
         };
+        // grep's trigram pre-filter rides on the content index (same type, so the docIds are shared).
+        let content_tri = content_fts && ensure_trigram(&db, &env_name, drains, &log);
 
         let store = Store {
             id: opts.id.clone(),
@@ -904,6 +951,7 @@ impl Store {
             access,
             fts,
             content_fts,
+            content_tri,
             drains,
             creates,
             text_source,
@@ -932,6 +980,10 @@ impl Store {
     /// `store.contentFts` — content FTS present
     pub fn content_fts(&self) -> bool {
         self.content_fts
+    }
+    /// The trigram index over file content is present.
+    pub fn content_tri(&self) -> bool {
+        self.content_tri
     }
 
     fn log(&self, msg: &str) {
@@ -2271,6 +2323,27 @@ impl Store {
     /// index, or an index that has not caught up with the files type. Keys only.
     pub fn content_candidates(&self, literal: &str) -> Result<Option<HashSet<String>>> {
         Ok(self.content_candidates_ordered(literal)?.map(|v| v.into_iter().collect()))
+    }
+
+    /// okdb trigram `contains(literal)`: a SOUND superset of the files with a line holding `literal`
+    /// (case-sensitively or under Unicode simple case folding), split as okdb answers it. None = unknown
+    /// (no trigram index, a piece too short, not ready, lagging, too many pending writes) or an okdb error.
+    pub fn trigram_candidates(&self, literal: &str) -> Option<TriCandidates> {
+        if !self.content_tri {
+            return None;
+        }
+        let opts = json!({ "limit": CONTAINS_LIMIT, "detail": true });
+        let v = self.db.call("fts", None, "contains", vec![json!(FILES), json!(TRI_NAME), json!(literal), opts, json!(self.env_name)]).ok()?;
+        if !v.is_object() {
+            return None;
+        }
+        let keys = |k: &str| -> Vec<String> { v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default() };
+        Some(TriCandidates { keys: keys("keys"), unvouched: keys("unvouched"), pending: keys("pending") })
+    }
+
+    /// The word index's answer alone (fts.contains or the term search): see `content_candidates`.
+    pub fn word_candidates(&self, literal: &str) -> Result<Option<HashSet<String>>> {
+        self.content_candidates(literal)
     }
 
     /// `content_candidates` in okdb's key order, de-duplicated (the order a JS `Set` would iterate in).

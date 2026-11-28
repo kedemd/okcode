@@ -1,0 +1,180 @@
+//! Required literals of a grep pattern, for okdb's trigram `contains` (which folds case itself, with
+//! Unicode simple case folding: the literals are passed as written, case-sensitive or not).
+//!
+//! `required_literals` → alternatives of needles: a matching LINE contains every needle of at least one
+//! alternative (as a substring, case-folded when the match ignores case). None = nothing can be required
+//! soundly: do not narrow.
+//!
+//! The regex source is okcode's JS syntax (`okcode_grep::compile_js` translates it). Only what is
+//! certainly literal is kept; anything doubtful ends a run (losing a requirement only widens):
+//!   - top-level alternatives split at `|` outside groups and classes;
+//!   - per alternative, the runs of plain chars and escaped punctuation OUTSIDE groups and classes;
+//!   - `?`, `*`, `{` drop the char before them; `+ . ^ $` end the run;
+//!   - an escape that takes an argument (`\x \u \c \p \P \k \N`, a digit: backreference / octal) or an
+//!     inline-flag group `(?i)`/`(?x)` gives up on the whole pattern.
+
+/// The longest needle wanted from one alternative is at least this long; shorter runs are dropped
+/// unless nothing longer exists (okdb answers 2-char pairs, 1-char → unknown).
+const MIN_CHARS: usize = 2;
+
+pub fn required_literals(literal: Option<&str>, source: &str) -> Option<Vec<Vec<String>>> {
+    if let Some(l) = literal {
+        return Some(vec![vec![l.to_string()]]);
+    }
+    let c: Vec<char> = source.chars().collect();
+    // inline flags: `(?` followed by a flag letter (JS has none; fancy-regex would honour `(?x)`).
+    for w in c.windows(3) {
+        if w[0] == '(' && w[1] == '?' && (w[2].is_ascii_alphabetic() || w[2] == '-') {
+            return None;
+        }
+    }
+    let mut alts = vec![];
+    for branch in top_level_branches(&c) {
+        alts.push(branch_needles(&branch)?);
+    }
+    Some(alts)
+}
+
+/// `c` split at '|' outside groups and classes.
+fn top_level_branches(c: &[char]) -> Vec<Vec<char>> {
+    let (mut out, mut cur, mut depth, mut i) = (vec![], vec![], 0usize, 0usize);
+    let mut in_class = false;
+    while i < c.len() {
+        let ch = c[i];
+        if ch == '\\' && i + 1 < c.len() {
+            cur.push(ch);
+            cur.push(c[i + 1]);
+            i += 2;
+            continue;
+        }
+        match ch {
+            '[' if !in_class => in_class = true,
+            ']' if in_class => in_class = false,
+            '(' if !in_class => depth += 1,
+            ')' if !in_class => depth = depth.saturating_sub(1),
+            '|' if !in_class && depth == 0 => {
+                out.push(std::mem::take(&mut cur));
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(ch);
+        i += 1;
+    }
+    out.push(cur);
+    out
+}
+
+fn branch_needles(c: &[char]) -> Option<Vec<String>> {
+    let mut runs: Vec<String> = vec![];
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    let flush = |cur: &mut String, runs: &mut Vec<String>| {
+        if !cur.is_empty() {
+            runs.push(std::mem::take(cur));
+        }
+    };
+    while i < c.len() {
+        let ch = c[i];
+        if ch == '\\' {
+            let e = *c.get(i + 1)?;
+            i += 2;
+            if matches!(e, 'x' | 'u' | 'c' | 'p' | 'P' | 'k' | 'N') || e.is_ascii_digit() {
+                return None;
+            }
+            if depth == 0 && e.is_ascii_punctuation() {
+                cur.push(e);
+            } else {
+                flush(&mut cur, &mut runs);
+            }
+            continue;
+        }
+        if ch == '[' {
+            // JS: the class ends at the first unescaped ']' (`[]` is empty, `[^]` is any char).
+            flush(&mut cur, &mut runs);
+            i += 1;
+            while i < c.len() && c[i] != ']' {
+                if c[i] == '\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '(' => {
+                flush(&mut cur, &mut runs);
+                depth += 1;
+            }
+            '|' => return None,
+            ')' => {
+                flush(&mut cur, &mut runs);
+                depth = depth.saturating_sub(1);
+            }
+            '?' | '*' => {
+                cur.pop();
+                flush(&mut cur, &mut runs);
+            }
+            '{' => {
+                // a quantifier (or a literal brace): drop the char before it and skip to the '}'
+                cur.pop();
+                flush(&mut cur, &mut runs);
+                while i < c.len() && c[i] != '}' {
+                    i += 1;
+                }
+            }
+            '+' | '.' | '^' | '$' | '}' | ']' => flush(&mut cur, &mut runs),
+            _ if depth == 0 => cur.push(ch),
+            _ => {}
+        }
+        i += 1;
+    }
+    flush(&mut cur, &mut runs);
+    let longest = runs.iter().map(|r| r.chars().count()).max().unwrap_or(0);
+    if longest < MIN_CHARS {
+        return None;
+    }
+    // Pair (2-char) needles only when nothing longer exists: they cost range scans in okdb.
+    let min = if longest >= 3 { 3 } else { 2 };
+    Some(runs.into_iter().filter(|r| r.chars().count() >= min).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn one(v: &[&str]) -> Option<Vec<Vec<String>>> {
+        Some(vec![v.iter().map(|s| s.to_string()).collect()])
+    }
+    #[test]
+    fn needles() {
+        let r = |s: &str| required_literals(None, s);
+        assert_eq!(r(r"foo\.bar\("), one(&["foo.bar("]));
+        assert_eq!(r(r"ab?cdef"), one(&["cdef"]));
+        assert_eq!(r(r"a|bcde"), None);
+        assert_eq!(r(r"TODO|FIXME"), Some(vec![vec!["TODO".into()], vec!["FIXME".into()]]));
+        assert_eq!(r(r"(TODO|FIXME)"), None);
+        assert_eq!(r(r"[|]abcd"), one(&["abcd"]));
+        assert_eq!(r(r"def\s+(\w+)_init"), one(&["def", "_init"]));
+        assert_eq!(r(r"(foo)?barbaz"), one(&["barbaz"]));
+        assert_eq!(r(r"maskable"), one(&["maskable"]));
+        assert_eq!(r(r"[abc]xyz{2}"), one(&["xy"]));
+        assert_eq!(r(r"abcd{2,3}efgh"), one(&["abc", "efgh"]));
+        assert_eq!(r(r"ab\d"), one(&["ab"]));
+        assert_eq!(r(r"a\d"), None);
+        // escapes with arguments: give up rather than read their argument as text
+        assert_eq!(r(r"\x41BCD"), None);
+        assert_eq!(r(r"\u0041BCD"), None);
+        assert_eq!(r(r"\cJabc"), None);
+        assert_eq!(r(r"\p{L}abc"), None);
+        assert_eq!(r(r"(a)\1bcd"), None);
+        assert_eq!(r(r"(?i)abcd"), None);
+        assert_eq!(r(r"(?:ab)cdef"), one(&["cdef"]));
+        assert_eq!(r(r"[]abcd"), one(&["abcd"]));
+        assert_eq!(r(r"[^]abcd"), one(&["abcd"]));
+        assert_eq!(r(r"KΣσς+x"), one(&["KΣσς"]));
+        assert_eq!(required_literals(Some("übermath"), "übermath"), one(&["übermath"]));
+    }
+}

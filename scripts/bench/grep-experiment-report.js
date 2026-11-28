@@ -16,7 +16,7 @@ for (const corpus of [...new Set(runs.map((r) => r.corpus))]) {
     console.log('|---|---|---|---|---|---|');
     for (const r of cs) {
         const ms = r.rows.map((x) => x.ms);
-        const tg = r.trigram ? `${r.trigram.docs} docs, ${(r.trigram.memoryBytes / 2 ** 20).toFixed(1)} MiB, build ${r.trigram.buildMs.toFixed(0)} ms` : '';
+        const tg = r.trigram && r.trigram.docs != null ? `${r.trigram.docs} docs, ${(r.trigram.memoryBytes / 2 ** 20).toFixed(1)} MiB, build ${r.trigram.buildMs.toFixed(0)} ms` : '';
         console.log(`| ${r.config} | ${r.indexMs} | ${f1(pct(ms, 0.5))} | ${f1(pct(ms, 0.95))} | ${f1(Math.max(...ms))} | ${tg} |`);
     }
     const A = cs.find((r) => r.config === 'A');

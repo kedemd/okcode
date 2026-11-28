@@ -68,9 +68,11 @@ pub struct Options {
     /// grep narrows with okdb's trigram index over file content when the store has one. Default true;
     /// false = the word index / target / scan chain only (comparison).
     pub trigram: bool,
-    /// Experiment (config F): intersect the trigram answer with the word index's `fts.contains` for
-    /// case-sensitive / ASCII ignore-case literals. Default false.
+    /// Intersect a large trigram answer with the word index's answer for case-sensitive / ASCII
+    /// ignore-case literals (bench config F). Default true.
     pub trigram_and: bool,
+    /// ... when the trigram answer has more than this many files. Default 64.
+    pub trigram_and_min: usize,
 }
 
 impl Default for Options {
@@ -92,7 +94,8 @@ impl Default for Options {
             text_max: None,
             trust_fresh: false,
             trigram: true,
-            trigram_and: false,
+            trigram_and: true,
+            trigram_and_min: 64,
         }
     }
 }

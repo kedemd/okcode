@@ -24,6 +24,9 @@ const LATENCY = Number(arg('latency', 5));
 const REPS = Number(arg('reps', 3));
 const outFile = arg('out');
 const dbBase = arg('db-dir', require('os').tmpdir());
+// --db PATH: a persistent store (kept); --cold: reopen it (a process restart) and time open → first grep.
+const dbKeep = arg('db');
+const cold = process.argv.includes('--cold');
 let LAT = 0; // full speed while indexing
 const sleep = (ms) => (ms ? new Promise((r) => setTimeout(r, ms)) : null);
 const queries = JSON.parse(fs.readFileSync(path.join(__dirname, 'grep-queries.json'), 'utf8'))[corpus];
@@ -54,11 +57,31 @@ if (!queries) throw new Error(`no queries for ${corpus}`);
         commit: (...a) => inner.commit(...a),
         filesContaining: async (p, t, o) => (await sleep(LAT), bump('filesContaining', p.length), target.filesContaining(p, t, o)),
     };
-    const base = fs.mkdtempSync(path.join(dbBase, 'okcode-exp-db-'));
+    const tStart = process.hrtime.bigint();
+    const since = () => Number(process.hrtime.bigint() - tStart) / 1e6;
+    const base = dbKeep ? path.resolve(dbKeep) : fs.mkdtempSync(path.join(dbBase, 'okcode-exp-db-'));
     const db = new OKDB(path.join(base, 'okdb'), { auth: { open: true } });
     await db.open();
     const store = await openStore({ db, id: 'x', access });
     const ws = await openWorkspace({ id: 'x', access, store, options });
+    if (cold) {
+        // index already built: open → first grep (no refresh; trustFresh) and open → refresh → grep
+        const opened = since();
+        const [kind, pattern, opts] = queries[0];
+        const r1 = await ws.grep(pattern, { ...opts, timing: true });
+        const first = since();
+        await ws.refresh();
+        const refreshed = since();
+        const r2 = await ws.grep(pattern, { ...opts, timing: true });
+        const second = since();
+        const out = { corpus, config, options, cold: true, contentTri: !!store.contentTri, openMs: opened, firstGrepMs: first - opened, openToFirstGrepMs: first,
+            refreshMs: refreshed - first, grepAfterRefreshMs: second - refreshed, query: [kind, pattern, opts], via1: r1.via, cand1: r1.candidates, via2: r2.via, total: r1.total };
+        console.error(JSON.stringify(out));
+        if (outFile) fs.writeFileSync(outFile, JSON.stringify(out, null, 1));
+        await ws.close();
+        await db.close();
+        return;
+    }
     const t0 = Date.now();
     await ws.refresh();
     const refreshMs = Date.now() - t0;
@@ -67,6 +90,10 @@ if (!queries) throw new Error(`no queries for ${corpus}`);
     const indexed = (await ws.glob('**/*', { limit: 1 })).total;
     console.error(`${corpus}/${config}: tracked ${tracked ? tracked.size : '-'} indexed files ${indexed}`);
     console.error(`${corpus}/${config}: refresh ${refreshMs} ms, +flush ${indexMs} ms`);
+    const du = (p) => Number(String(spawnSync('du', ['-sb', p]).stdout).split('\t')[0]);
+    const dbBytes = du(path.join(base, 'okdb'));
+    const ftsList = db.fts.list('files', store.envName).map((x) => ({ name: x.name, status: x.status, kind: x.config && x.config.kind, sizeBytes: x.sizeBytes }));
+    console.error(`${corpus}/${config}: db ${(dbBytes / 2 ** 20).toFixed(1)} MiB, contentTri ${!!store.contentTri} ${JSON.stringify(ftsList)}`);
     await ws.grep('zz-warm-up-zz', {});
     LAT = LATENCY;
     await ws.grep('zz-warm-up-zz', {});
@@ -88,7 +115,7 @@ if (!queries) throw new Error(`no queries for ${corpus}`);
         if (last.timing && last.timing.trigram) trigram = last.timing.trigram;
         const t = last.timing || {};
         rows.push({
-            kind, pattern, opts, ms, runs, via: last.via, candidates: last.candidates, searched: last.searched,
+            kind, pattern, opts, ms, runs, via: last.via, tri: t.trigram, candidates: last.candidates, searched: last.searched,
             total: last.total, calls: lastCalls,
             narrowMs: t.narrowMs, readMs: t.readMs, matchMs: t.countMatchMs, bytesMatched: t.bytesMatched,
             hits: {
@@ -99,8 +126,8 @@ if (!queries) throw new Error(`no queries for ${corpus}`);
         console.error(`${kind.padEnd(8)} ${JSON.stringify(pattern).padEnd(40)} ${ms.toFixed(1).padStart(8)} ms  via ${last.via} cand ${last.candidates} ${JSON.stringify(last.total)} ${JSON.stringify(lastCalls)}`);
     }
     const mem = process.memoryUsage();
-    if (outFile) fs.writeFileSync(outFile, JSON.stringify({ corpus, config, options, latency: LATENCY, refreshMs, indexMs, tracked: tracked && tracked.size, indexedFiles: indexed, trigram, rss: mem.rss, rows }, null, 1));
+    if (outFile) fs.writeFileSync(outFile, JSON.stringify({ corpus, config, options, latency: LATENCY, refreshMs, indexMs, dbBytes, ftsList, contentTri: !!store.contentTri, tracked: tracked && tracked.size, indexedFiles: indexed, trigram, rss: mem.rss, rows }, null, 1));
     await ws.close();
     await db.close();
-    fs.rmSync(base, { recursive: true, force: true });
+    if (!dbKeep) fs.rmSync(base, { recursive: true, force: true });
 })().catch((e) => { console.error(e); process.exit(1); });

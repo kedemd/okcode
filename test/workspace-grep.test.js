@@ -330,6 +330,41 @@ for (const fac of FACADES) {
             if (st.contentTri) assert.equal(after.timing.trigram.answered, true);
         });
 
+        it('trigram ∩ word index (trigramAnd, threshold 0 here): same answers as a scan', async () => {
+            const { ws, root, st } = await setup({ options: { trustFresh: true, trigramAndMin: 0 } });
+            const { ws: off } = await setup({ options: { trustFresh: true, trigramAnd: false } });
+            const { ws: plain } = await setup({ store: false });
+            const texts = [];
+            const walk = (d) => {
+                for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+                    if (e.name.startsWith('.') || e.name === 'dist' || e.name === 'node_modules') continue;
+                    const p = path.join(d, e.name);
+                    if (e.isDirectory()) walk(p);
+                    else texts.push(fs.readFileSync(p, 'utf8'));
+                }
+            };
+            walk(root);
+            let seed = 4242;
+            const rnd = (n) => ((seed = (seed * 1103515245 + 12345) % 2147483648) % n);
+            const full = { maxMatches: 100000, maxPerFile: 100000 };
+            let asked = 0;
+            for (let i = 0; i < 80; i++) {
+                const t = texts[rnd(texts.length)];
+                if (t.length < 4) continue;
+                const len = 3 + rnd(12);
+                const at = rnd(Math.max(1, t.length - len));
+                const lit = t.slice(at, at + len);
+                if (!lit.trim() || /[\r\n]/.test(lit)) continue;
+                const o = { ...full, caseSensitive: rnd(2) === 0, timing: true };
+                const r = await ws.grep(lit, o);
+                if (r.timing.trigram && r.timing.trigram.word != null) asked++;
+                assert.deepEqual(key(r), key(await plain.grep(lit, o)), JSON.stringify(lit));
+                assert.deepEqual(key(r), key(await off.grep(lit, o)), JSON.stringify(lit));
+                assert.ok(r.candidates <= (await off.grep(lit, o)).candidates, 'an intersection never widens');
+            }
+            if (st.contentTri && hasContains(st)) assert.ok(asked > 20, `word index asked ${asked} times`);
+        });
+
         it('soundness: the index path finds exactly what a scan finds, for random substrings', async () => {
             const { ws, root, st } = await setup({ options: { trigram: false } });
             const { ws: plain } = await setup({ store: false });

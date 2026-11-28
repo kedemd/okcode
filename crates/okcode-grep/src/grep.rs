@@ -41,7 +41,13 @@ fn is_quant(chars: &[char], i: usize) -> bool {
 }
 
 /// Translate JS RegExp syntax to something fancy-regex accepts, where it is cheap.
+/// `ascii_wb`: emit `\b`/`\B` as regex-syntax's ASCII word boundary `(?-u:\b)` (only the `regex`
+/// crate takes that; fancy-regex rejects `(?-u`), instead of a lookaround alternation.
 fn translate(src: &str, ignore_case: bool) -> String {
+    translate_with(src, ignore_case, false)
+}
+
+fn translate_with(src: &str, ignore_case: bool, ascii_wb: bool) -> String {
     let c: Vec<char> = src.chars().collect();
     let mut out = String::new();
     if ignore_case {
@@ -60,6 +66,8 @@ fn translate(src: &str, ignore_case: bool) -> String {
                 'D' if !in_class => out.push_str("[^0-9]"),
                 'W' if !in_class => out.push_str("[^0-9A-Za-z_]"),
                 'b' if in_class => out.push_str("\\x08"),
+                'b' if ascii_wb => out.push_str("(?-u:\\b)"),
+                'B' if ascii_wb && !in_class => out.push_str("(?-u:\\B)"),
                 'b' => out.push_str("(?:(?<=[0-9A-Za-z_])(?![0-9A-Za-z_])|(?<![0-9A-Za-z_])(?=[0-9A-Za-z_]))"),
                 'B' if !in_class => out.push_str("(?:(?<=[0-9A-Za-z_])(?=[0-9A-Za-z_])|(?<![0-9A-Za-z_])(?![0-9A-Za-z_]))"),
                 'u' => {
@@ -282,11 +290,64 @@ fn reason(msg: &str) -> String {
     }
 }
 
-fn compile_js(src: &str, ignore_case: bool) -> Result<Regex, String> {
+/// A compiled JS regex. `slow` is the reference (fancy-regex over `translate`): it decides
+/// errors and is the semantics. `fast` is the same pattern on the `regex` crate (`\b` as
+/// `(?-u:\b)`), present only when that crate accepts it — i.e. no lookaround/backref.
+pub struct JsRe {
+    slow: Regex,
+    fast: Option<regex::Regex>,
+    /// ignore-case with \b/\B: under (?i) the old `[0-9A-Za-z_]` lookaround class also matches
+    /// U+017F ſ and U+212A K (simple case folding), which `(?-u:\b)` does not — lines containing
+    /// either go to `slow`.
+    fold_hazard: bool,
+}
+
+impl JsRe {
+    #[inline]
+    fn pick_fast(&self, s: &str) -> Option<&regex::Regex> {
+        let f = self.fast.as_ref()?;
+        if self.fold_hazard && s.contains(['\u{17F}', '\u{212A}']) {
+            return None;
+        }
+        Some(f)
+    }
+    pub fn is_match(&self, s: &str) -> bool {
+        match self.pick_fast(s) {
+            Some(f) => f.is_match(s),
+            None => self.slow.is_match(s).unwrap_or(false),
+        }
+    }
+    /// (start, end) byte offsets of the first match.
+    pub fn find(&self, s: &str) -> Option<(usize, usize)> {
+        match self.pick_fast(s) {
+            Some(f) => f.find(s).map(|m| (m.start(), m.end())),
+            None => self.slow.find(s).ok().flatten().map(|m| (m.start(), m.end())),
+        }
+    }
+    pub fn find_all(&self, s: &str) -> Vec<(usize, usize)> {
+        match self.pick_fast(s) {
+            Some(f) => f.find_iter(s).map(|m| (m.start(), m.end())).collect(),
+            None => self.slow.find_iter(s).flatten().map(|m| (m.start(), m.end())).collect(),
+        }
+    }
+    #[cfg(test)]
+    fn is_fast(&self) -> bool {
+        self.fast.is_some()
+    }
+    #[cfg(test)]
+    fn slow_only(&self) -> &Regex {
+        &self.slow
+    }
+}
+
+fn compile_js(src: &str, ignore_case: bool) -> Result<JsRe, String> {
     if let Some(m) = precheck(src) {
         return Err(m.into());
     }
-    Regex::new(&translate(src, ignore_case)).map_err(|e| reason(&e.to_string()))
+    let slow = Regex::new(&translate(src, ignore_case)).map_err(|e| reason(&e.to_string()))?;
+    let fast = regex::Regex::new(&translate_with(src, ignore_case, true)).ok();
+    // superset of "has \b/\B outside a class": a false positive only costs a scan
+    Ok(JsRe { slow, fast, fold_hazard: ignore_case && (src.contains("\\b") || src.contains("\\B")) })
 }
 
 // ── globs ───────────────────────────────────────────────────────────────
@@ -412,12 +473,12 @@ pub fn glob_to_regexp_source(glob: &str) -> String {
 
 pub struct GlobRe {
     pub source: String,
-    re: Regex,
+    re: JsRe,
 }
 
 impl GlobRe {
     pub fn is_match(&self, s: &str) -> bool {
-        self.re.is_match(s).unwrap_or(false)
+        self.re.is_match(s)
     }
 }
 
@@ -528,7 +589,7 @@ pub struct Matcher {
     pub ignore_case: bool,
     pub regex: bool,
     pub source: String,
-    re: Regex,
+    re: JsRe,
 }
 
 fn utf16_col(s: &str, byte: usize) -> usize {
@@ -562,8 +623,11 @@ pub fn matcher_from_parts(literal: Option<String>, ignore_case: bool, source: &s
 
 fn build(literal: Option<String>, ignore_case: bool, p: &str) -> Result<Matcher, String> {
     let re = match &literal {
-        Some(l) => Regex::new(&format!("{}{}", if ignore_case { "(?i)" } else { "" }, escape_literal(l)))
-            .map_err(|e| e.to_string())?,
+        Some(l) => {
+            let src = format!("{}{}", if ignore_case { "(?i)" } else { "" }, escape_literal(l));
+            let slow = Regex::new(&src).map_err(|e| e.to_string())?;
+            JsRe { slow, fast: regex::Regex::new(&src).ok(), fold_hazard: false }
+        }
         None => compile_js(p, ignore_case).map_err(|e| {
             format!("invalid regular expression: Invalid regular expression: /{p}/{}: {e}", if ignore_case { "i" } else { "" })
         })?,
@@ -583,17 +647,17 @@ impl Matcher {
             }
         }
         match self.re.find(line) {
-            Ok(Some(m)) => utf16_col(line, m.start()) as i64,
-            _ => -1,
+            Some((b, _)) => utf16_col(line, b) as i64,
+            None => -1,
         }
     }
 
     /// Every non-empty matched string of a line, left to right (rg -o).
     pub fn all(&self, line: &str) -> Vec<String> {
         let mut out = vec![];
-        for m in self.re.find_iter(line).flatten() {
-            if !m.as_str().is_empty() {
-                out.push(m.as_str().to_string());
+        for (a, b) in self.re.find_all(line) {
+            if b > a {
+                out.push(line[a..b].to_string());
             }
         }
         out
@@ -999,3 +1063,154 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
 }
 
 
+
+#[cfg(test)]
+mod fast_path_tests {
+    //! Differential: the `regex`-crate fast path must agree with the fancy-regex reference
+    //! (the pre-existing translation) on every line, for every pattern it accepts.
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn pick<'a, T>(&mut self, xs: &'a [T]) -> &'a T {
+            &xs[(self.next() % xs.len() as u64) as usize]
+        }
+    }
+
+    const TOKENS: &[&str] = &[
+        "\\b", "\\B", "\\b", "\\B", "\\w", "\\W", "\\d", "\\D", "\\s", "\\S", ".", "a", "Z", "k", "s", "K", "S", "_",
+        "1", "é", "É", "ſ", "\u{212A}", "ß", "ä", "中", "😀", " ", "-", "\\.", "[a-z]", "[^a-z]", "[\\w]", "[\\b]", "[^\\w]",
+        "[\\d_]", "[^]", "[]", "\\u00e9", "\\x41", "\\u{1F600}", "\\t", "\\r", "^", "$", "+", "*", "?", "+?", "*?",
+        "{2}", "{1,3}", "(", ")", "(?:", "|", "(?=a)", "(?!\\w)", "(?<=\\d)", "(?<!_)", "\\1", "(a)", "\\p{L}",
+        "\\p{Lu}", "\\P{L}", "\\<", "\\>", "\\cJ", "\\0", "I[A-Z]\\w+Service", "class \\w+Mixin", "\\$", "\\/", "{", "}",
+    ];
+    const LINE_PARTS: &[&str] = &[
+        "a", "A", "z", "Z", "k", "K", "s", "S", "_", "0", "9", " ", "  ", "\t", "\r", "-", ".", "é", "É", "ſ", "\u{212A}",
+        "ß", "ẞ", "ä", "Ä", "中", "😀", "\u{2028}", "\u{0301}", "IFooService", "class FooMixin:", "Mixin", "__init__",
+        "x1_y", "$", "/", "\u{0}", "\u{8}", "İ", "ı", "Ω", "\u{2126}",
+    ];
+
+    fn reference(re: &Regex, s: &str) -> (bool, Option<(usize, usize)>, Vec<(usize, usize)>) {
+        (
+            re.is_match(s).unwrap_or(false),
+            re.find(s).ok().flatten().map(|m| (m.start(), m.end())),
+            re.find_iter(s).flatten().map(|m| (m.start(), m.end())).collect(),
+        )
+    }
+
+    fn check(pat: &str, ic: bool, lines: &[String]) -> bool {
+        let Ok(js) = compile_js(pat, ic) else { return false };
+        for l in lines {
+            let want = reference(js.slow_only(), l);
+            let got = (js.is_match(l), js.find(l), js.find_all(l));
+            assert_eq!(got, want, "pattern {pat:?} ic={ic} line {l:?} (fast={})", js.is_fast());
+        }
+        js.is_fast()
+    }
+
+    fn lines(r: &mut Rng, n: usize) -> Vec<String> {
+        (0..n)
+            .map(|_| {
+                let k = r.next() % 9;
+                (0..k).map(|_| *r.pick(LINE_PARTS)).collect::<String>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fuzz_fast_equals_reference() {
+        let mut r = Rng(0x9E37_79B9_7F4A_7C15);
+        let (mut fast, mut total) = (0, 0);
+        for _ in 0..8000 {
+            let k = 1 + r.next() % 6;
+            let pat: String = (0..k).map(|_| *r.pick(TOKENS)).collect();
+            let ls = lines(&mut r, 24);
+            for ic in [false, true] {
+                if compile_js(&pat, ic).is_ok() {
+                    total += 1;
+                    if check(&pat, ic, &ls) {
+                        fast += 1;
+                    }
+                }
+            }
+        }
+        assert!(total > 4000 && fast > total / 3, "fast {fast} of {total}");
+    }
+
+    #[test]
+    fn targeted_word_boundaries() {
+        let ls: Vec<String> = [
+            "", "a", "é", "aé", "éa", "a_é", "_", "1", "1é", "é1", "x\r", "\rx", "foo bar", "fooébar", "中a中", "a😀b",
+            "K", "aK", "\u{212A}", "a\u{212A}", "\u{212A}a", "ſ", "aſ", "ſa", "s\u{17F}s", "IFooService", "IFooServiceé",
+            "IFooService_", "IFooService1", "class FooMixin(", "class FooMixinX", "class FooMixin", "ä\u{0301}b",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        for p in [
+            "\\b", "\\B", "\\ba", "a\\b", "\\Ba", "a\\B", "\\b\\w+\\b", "\\B\\w\\B", "\\bk\\b", "\\bs\\b", "\\bK", "K\\b",
+            "\\b.", ".\\b", "\\b\\W", "^\\b", "\\b$", "I[A-Z]\\w+Service\\b", "class \\w+Mixin\\b", "[\\b]", "é\\b",
+            "\\bé", "\\b1", "_\\b", "\\B$", "^\\B",
+        ] {
+            for ic in [false, true] {
+                assert!(check(p, ic, &ls), "{p} ic={ic} should take the fast path");
+            }
+        }
+        // JS-visible semantics, pinned (JS without the u flag: \w and \b are ASCII-only).
+        let m = compile_js("\\bfoo\\b", false).unwrap();
+        assert_eq!(m.find("éfooé"), Some((2, 5)));
+        assert_eq!(m.find("_foo"), None);
+        assert_eq!(m.find("1foo"), None);
+        let m = compile_js("\\Bfoo", false).unwrap();
+        assert_eq!(m.find("éfoo"), None);
+        // the fold hazard: (?i) [0-9A-Za-z_] matches U+212A, so the reference sees no boundary in
+        // "a\u{212A}"; the fast engine alone would — such lines go to the reference.
+        let m = compile_js("a\\b", true).unwrap();
+        assert_eq!(m.find("a\u{212A}"), None);
+        assert_eq!(regex::Regex::new(&translate_with("a\\b", true, true)).unwrap().find("a\u{212A}").map(|m| m.start()), Some(0));
+    }
+
+    #[test]
+    fn lookaround_and_backref_stay_on_reference() {
+        for p in ["(?=a)", "(?<!_)x", "(a)\\1", "\\b(?=x)"] {
+            assert!(!compile_js(p, false).unwrap().is_fast(), "{p}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod fast_path_bench {
+    /// `OKCODE_BENCH_LINES=file-of-lines cargo test --release -p okcode-grep fast_path_bench -- --ignored --nocapture`
+    /// Interleaves the reference (fancy-regex) and the JsRe dispatch on the same lines.
+    #[test]
+    #[ignore]
+    fn ab() {
+        let Ok(path) = std::env::var("OKCODE_BENCH_LINES") else { return };
+        let text = std::fs::read_to_string(path).unwrap();
+        let lines: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+        let pats = std::env::var("OKCODE_BENCH_PATS").unwrap();
+        for spec in pats.split('\n').filter(|s| !s.is_empty()) {
+            let (p, ic) = match spec.strip_suffix("\t/i") { Some(p) => (p, true), None => (spec, false) };
+            let js = super::compile_js(p, ic).unwrap();
+            let (mut ts, mut tf, mut ns, mut nf) = (vec![], vec![], 0, 0);
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                ns = lines.iter().filter(|l| js.slow_only().find(l).ok().flatten().is_some()).count();
+                ts.push(t.elapsed().as_secs_f64() * 1e3);
+                let t = std::time::Instant::now();
+                nf = lines.iter().filter(|l| js.find(l).is_some()).count();
+                tf.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            assert_eq!(ns, nf);
+            ts.sort_by(f64::total_cmp);
+            tf.sort_by(f64::total_cmp);
+            println!("{p:?}{} fast={} lines={ns}: before {:.0} ms, after {:.0} ms", if ic { " /i" } else { "" }, js.is_fast(), ts[2], tf[2]);
+        }
+    }
+}

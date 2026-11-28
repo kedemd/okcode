@@ -306,7 +306,8 @@ impl JsRe {
     #[inline]
     fn pick_fast(&self, s: &str) -> Option<&regex::Regex> {
         let f = self.fast.as_ref()?;
-        if self.fold_hazard && s.contains(['\u{17F}', '\u{212A}']) {
+        // ſ = C5 BF, K = E2 84 AA: a byte prefilter before the char scan
+        if self.fold_hazard && memchr::memchr2(0xC5, 0xE2, s.as_bytes()).is_some() && s.contains(['\u{17F}', '\u{212A}']) {
             return None;
         }
         Some(f)
@@ -346,8 +347,20 @@ fn compile_js(src: &str, ignore_case: bool) -> Result<JsRe, String> {
     }
     let slow = Regex::new(&translate(src, ignore_case)).map_err(|e| reason(&e.to_string()))?;
     let fast = regex::Regex::new(&translate_with(src, ignore_case, true)).ok();
-    // superset of "has \b/\B outside a class": a false positive only costs a scan
-    Ok(JsRe { slow, fast, fold_hazard: ignore_case && (src.contains("\\b") || src.contains("\\B")) })
+    // supersets: "has \b/\B outside a class", and "folds" = the flag or any inline `(?` group
+    // naming flags with i (`(?i)`, `(?i:`, `(?-i)`…); a false positive only costs a scan
+    let folds = ignore_case || has_inline_i(src);
+    Ok(JsRe { slow, fast, fold_hazard: folds && (src.contains("\\b") || src.contains("\\B")) })
+}
+
+fn has_inline_i(src: &str) -> bool {
+    let b = src.as_bytes();
+    (0..b.len().saturating_sub(1)).any(|k| {
+        b[k] == b'(' && b[k + 1] == b'?' && {
+            let flags = b[k + 2..].iter().take_while(|c| c.is_ascii_alphabetic() || **c == b'-');
+            flags.clone().any(|c| *c == b'i')
+        }
+    })
 }
 
 // ── globs ───────────────────────────────────────────────────────────────
@@ -1088,7 +1101,7 @@ mod fast_path_tests {
         "1", "é", "É", "ſ", "\u{212A}", "ß", "ä", "中", "😀", " ", "-", "\\.", "[a-z]", "[^a-z]", "[\\w]", "[\\b]", "[^\\w]",
         "[\\d_]", "[^]", "[]", "\\u00e9", "\\x41", "\\u{1F600}", "\\t", "\\r", "^", "$", "+", "*", "?", "+?", "*?",
         "{2}", "{1,3}", "(", ")", "(?:", "|", "(?=a)", "(?!\\w)", "(?<=\\d)", "(?<!_)", "\\1", "(a)", "\\p{L}",
-        "\\p{Lu}", "\\P{L}", "\\<", "\\>", "\\cJ", "\\0", "I[A-Z]\\w+Service", "class \\w+Mixin", "\\$", "\\/", "{", "}",
+        "\\p{Lu}", "\\P{L}", "(?i)", "(?i:", "\\<", "\\>", "\\cJ", "\\0", "I[A-Z]\\w+Service", "class \\w+Mixin", "\\$", "\\/", "{", "}",
     ];
     const LINE_PARTS: &[&str] = &[
         "a", "A", "z", "Z", "k", "K", "s", "S", "_", "0", "9", " ", "  ", "\t", "\r", "-", ".", "é", "É", "ſ", "\u{212A}",
@@ -1173,6 +1186,9 @@ mod fast_path_tests {
         // "a\u{212A}"; the fast engine alone would — such lines go to the reference.
         let m = compile_js("a\\b", true).unwrap();
         assert_eq!(m.find("a\u{212A}"), None);
+        // the same via inline flags (reviewer repros)
+        assert_eq!(compile_js("(?i)\\b", false).unwrap().find(">ſ\u{feff}ß_").map(|m| m.0), Some(1));
+        assert_eq!(compile_js("(?i:a\\b)", false).unwrap().find("a\u{212A}"), None);
         assert_eq!(regex::Regex::new(&translate_with("a\\b", true, true)).unwrap().find("a\u{212A}").map(|m| m.start()), Some(0));
     }
 

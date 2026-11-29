@@ -372,3 +372,113 @@ describe('every question settles what is pending', () => {
             console.log(`# close() left ${pendingAtClose} file(s) pending`);
         }));
 });
+
+describe('the background relink: when it runs, and how it stops', () => {
+    const OKDB = require('@kedem/okdb');
+    const marker = async (x) => (await x.env('okcode_w').get('linkfiles', '//sync'))?.hash ?? null;
+    const linked = async (x, rel) => !!(await x.env('okcode_w').get('linkfiles', rel));
+    const many = (n) => {
+        const files = { 'o.ts': 'export function other() {}\n' };
+        for (let i = 0; i < n; i++) files[`c${i}.ts`] = `import { util } from './util';\nimport { other } from './o';\nexport function c${i}() { util(); other(); }\n`;
+        return files;
+    };
+    // the workspace, and the okdb under it (to read the link table's own rows)
+    async function open(root, dir) {
+        const { openWorkspace } = require('../lib/workspace');
+        const { openStore } = require('../lib/store');
+        const { localFs } = require('../lib/access');
+        const access = localFs(root);
+        const db = new OKDB(dir, { auth: { open: true } });
+        await db.open();
+        const st = await openStore({ db, id: 'w', access });
+        const ws = await openWorkspace({ id: 'w', access, store: st });
+        await ws.refresh();
+        return { ws, db };
+    }
+    const until = async (f, ms = 30000) => {
+        for (const t0 = Date.now(); Date.now() - t0 < ms; ) {
+            if (await f()) return true;
+            await new Promise((r) => setTimeout(r, 25));
+        }
+        return false;
+    };
+
+    it('starts only after this process answered a call-graph question', () =>
+        withEnv({ OKCODE_TEST_SYNC_BUDGET: '50', OKCODE_TEST_SYNC_STEPS: undefined, OKCODE_TEST_NO_BACKGROUND: undefined }, async () => {
+            const base = area('bgstart');
+            const root = path.join(base, 'root');
+            put(root, many(20));
+            await child(root, path.join(base, 'db'));
+            const { ws, db } = await open(root, path.join(base, 'db'));
+            put(root, { 'util.ts': 'export function util() {}\n' });
+            await ws.refresh({ force: true });
+            assert.equal(await until(() => linked(db, 'util.ts'), 1500), false, 'no question yet: nothing relinked');
+            assert.equal((await ws.callers('util')).total, 20);
+            put(root, { 'util2.ts': 'export function util2() {}\n' });
+            await ws.refresh({ force: true });
+            assert.equal(await until(() => linked(db, 'util2.ts')), true, 'after a question: kept up to date');
+            await ws.close();
+            await db.close();
+        }));
+
+    it('leaves a table without its own row to the first question', () =>
+        withEnv({ OKCODE_TEST_SYNC_BUDGET: '50', OKCODE_TEST_SYNC_STEPS: undefined, OKCODE_TEST_NO_BACKGROUND: undefined }, async () => {
+            const base = area('bgall');
+            const root = path.join(base, 'root');
+            put(root, many(120));
+            const dir = path.join(base, 'db');
+            let { ws, db } = await open(root, dir);
+            await ws.callers('zz');
+            // as an older okcode leaves it
+            await db.env('okcode_w').remove('linkfiles', '//sync');
+            put(root, { 'util.ts': 'export function util() {}\n' });
+            await ws.refresh({ force: true });
+            const t0 = Date.now();
+            await ws.close();
+            const closeMs = Date.now() - t0;
+            assert.equal(await linked(db, 'util.ts'), false, 'the background did not take it on');
+            assert.equal(await marker(db), null);
+            await db.close();
+            console.log(`# close() with an untrusted table: ${closeMs} ms`);
+            ({ ws, db } = await open(root, dir));
+            const got = said(await ws.callers('util'));
+            await ws.close();
+            await db.close();
+            assert.deepEqual([got], await freshAnswers(base, root, [['callers', 'util']], 'all'));
+        }));
+
+    it('close() stops a step between chunks, and a question settling then gets a clear error', () =>
+        withEnv({ OKCODE_TEST_SYNC_BUDGET: '1000', OKCODE_TEST_SYNC_CHUNK: '5', OKCODE_TEST_CHUNK_DELAY_MS: '100', OKCODE_TEST_SYNC_STEPS: undefined, OKCODE_TEST_NO_BACKGROUND: undefined }, async () => {
+            const base = area('bgstop');
+            const root = path.join(base, 'root');
+            put(root, many(150));
+            const dir = path.join(base, 'db');
+            let { ws, db } = await open(root, dir);
+            await ws.callers('zz');
+            put(root, { 'util.ts': 'export function util() {}\n' });
+            await ws.refresh({ force: true });
+            // the step has listed its work (151 files, 31 chunks of 5) and is resolving it
+            assert.ok(await until(async () => String(await marker(db)).startsWith('q:')));
+            await new Promise((r) => setTimeout(r, 350));
+            await ws.close();
+            const m = await marker(db);
+            const left = JSON.parse(m.slice(2)).p.length;
+            const done = 151 - left;
+            console.log(`# close() mid-step: ${done} file(s) resolved, ${left} left pending`);
+            assert.ok(left > 0 && left < 151, m.slice(0, 80));
+            assert.equal(done % 5, 0, 'stopped at a chunk boundary');
+            assert.ok(done <= 5 * 12, `${done} resolved: it did not run on after close`);
+            await db.close();
+            // a question's own settle, stopped by close
+            ({ ws, db } = await open(root, dir));
+            put(root, { 'util.ts': null });
+            await ws.refresh({ force: true });
+            const q = ws.callers('other').then(() => 'answered', (e) => e.code);
+            await new Promise((r) => setTimeout(r, 400));
+            await ws.close();
+            assert.equal(await q, 'OKCODE_CLOSED');
+            await db.close();
+            // the next process answers as a fresh build does
+            assert.deepEqual(await withEnv({ OKCODE_TEST_CHUNK_DELAY_MS: undefined }, () => child(root, dir)), await fresh(base, root, 'stop'));
+        }));
+});

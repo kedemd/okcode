@@ -938,6 +938,8 @@ struct BgState {
     /// a change came while it ran: look again before stopping
     again: bool,
     stopped: bool,
+    /// this process has answered a question that reads link rows: only then is the table kept up to date
+    asked: bool,
 }
 
 /// An `import` row back as the edge it was written from.
@@ -1268,24 +1270,35 @@ impl Workspace {
     /// process included: every question that reads link rows calls this first. A background step running
     /// now finishes its step; this then takes the rest over.
     pub fn calls_sync(&self) -> Result<Value> {
-        self.sync_inner(Mode::All)
+        let r = self.sync_inner(Mode::All)?;
+        self.calls.bg.st.lock().unwrap_or_else(|e| e.into_inner()).asked = true;
+        Ok(r)
     }
 
     /// What this branch has of the close gate (fix-facade-deadlock's `Gate`): a background step runs only
     /// while it holds one. On merge: `self.gate.enter()` (None once closing), and `stop_relink` runs in
     /// `close_now`, after the gate has let the running step finish.
     fn admit(&self) -> Option<()> {
-        (!self.calls.bg.st.lock().unwrap_or_else(|e| e.into_inner()).stopped).then_some(())
+        (!self.closing()).then_some(())
+    }
+
+    /// `close()` has begun (a sync stops at its next chunk). On merge: set before the gate waits for the
+    /// calls in flight, so a question settling the call graph ends within a chunk.
+    fn closing(&self) -> bool {
+        self.calls.bg.st.lock().unwrap_or_else(|e| e.into_inner()).stopped
     }
 
     /// Relink what a change reaches, in steps, on a thread of its own (one at a time). Called after a
-    /// refresh or an edit. Only a link table that exists is kept up to date: the first build waits for
-    /// the first question that needs it.
+    /// refresh or an edit, once this process has answered a question that reads link rows (before that,
+    /// and for a table that cannot be trusted or is not built, the first such question does the work).
     pub(crate) fn relink_soon(&self) {
         if self.store.is_none() || std::env::var("OKCODE_TEST_NO_BACKGROUND").is_ok() {
             return;
         }
         // test hook: exactly this many steps, here and now, leaving the rest pending
+        if !self.calls.bg.st.lock().unwrap_or_else(|e| e.into_inner()).asked {
+            return;
+        }
         if let Some(k) = std::env::var("OKCODE_TEST_SYNC_STEPS").ok().and_then(|v| v.parse::<usize>().ok()) {
             for _ in 0..k {
                 let _ = self.sync_inner(Mode::Step(sync_budget()));
@@ -1294,7 +1307,7 @@ impl Workspace {
         }
         let Some(me) = self.calls.me.get().cloned() else { return };
         let mut g = self.calls.bg.st.lock().unwrap_or_else(|e| e.into_inner());
-        if g.stopped {
+        if g.stopped || !g.asked {
             return;
         }
         if g.handle.as_ref().is_some_and(|h| !h.is_finished()) {
@@ -1362,7 +1375,12 @@ impl Workspace {
         // again by the next step), and of what is pending. One that cannot be trusted at all is done whole.
         let mut cap = usize::MAX;
         if let Mode::Step(n) = mode {
-            if !st.all && !done.is_empty() {
+            // A table that cannot be trusted at all (no row of its own, `p:*`), a first build, or a change
+            // too large to list: not for the background. The first question that needs it does it whole.
+            if st.all || done.is_empty() || dirty.len() >= PENDING_MAX {
+                return Ok(json!({ "resolved": 0, "pending": st.later.len() }));
+            }
+            {
                 cap = n.max(1);
                 dirty.truncate(cap);
                 if dirty.is_empty() && removed.is_empty() && !pending.is_empty() {
@@ -1713,7 +1731,27 @@ impl Workspace {
         let mut exports: HashMap<String, HashMap<String, String>> = HashMap::new();
         let first_build = done.is_empty();
         let (mut t_refs, mut t_edges, mut t_rows, mut t_docs, mut t_write) = (0.0, 0.0, 0.0, 0.0, 0.0);
-        for chunk in dirty.chunks(sync_chunk()) {
+        let listed = total < PENDING_MAX && !done.is_empty();
+        for (ci, chunk) in dirty.chunks(sync_chunk()).enumerate() {
+            // `close()`: stop here; what this sync had not reached stays pending (or, a table that cannot be
+            // trusted at all, keeps saying so). A question gets a clear error; the next one does the rest.
+            if ci > 0 && self.closing() {
+                if listed {
+                    let mut rest: Vec<String> = dirty[ci * sync_chunk()..].to_vec();
+                    rest.extend(pending.iter().cloned());
+                    sync_state(&store, &State::write(&rest))?;
+                }
+                if trace {
+                    eprintln!("calls_sync {} files, stopped by close", ci * sync_chunk());
+                }
+                return match mode {
+                    Mode::Step(_) => Ok(json!({ "resolved": 0, "pending": total - ci * sync_chunk() + pending.len(), "stopped": true })),
+                    Mode::All => Err(Error::code("OKCODE_CLOSED", format!("workspace \"{}\" was closed while its call graph was being brought up to date; the next question does the rest", self.id))),
+                };
+            }
+            if let Some(ms) = std::env::var("OKCODE_TEST_CHUNK_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
             lap();
             // Call sites: a freshly parsed record carries its own; the rest are read from the store.
             let need: Vec<String> = {

@@ -656,13 +656,55 @@ fn resolve_php_fqn(fqn: &str, roots: &[PhpRoot], index: &HashSet<String>) -> Opt
     index.contains(&cand).then_some(cand)
 }
 
+/// `a/../b` made plain; None when it leaves the workspace.
+fn inside(p: &str) -> Option<String> {
+    let mut out: Vec<&str> = Vec::new();
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop()?;
+            }
+            s => out.push(s),
+        }
+    }
+    Some(out.join("/"))
+}
+
+/// A literal include path. PHP looks a plain relative one up in include_path (unknown here) before the
+/// including file's own directory; it is read as relative to that directory. An absolute path, or one
+/// that leaves the workspace, names no file of it.
 fn resolve_php_require(from_file: &str, spec: &str, index: &HashSet<String>) -> Option<String> {
-    let norm = norm_join(&dirname(from_file), spec);
+    if spec.starts_with('/') {
+        return None;
+    }
+    let norm = inside(&format!("{}/{spec}", dir_or_root(from_file)))?;
     if index.contains(&norm) {
         return Some(norm);
     }
     let with = format!("{norm}.php");
     (!norm.ends_with(".php") && index.contains(&with)).then_some(with)
+}
+
+/// A path anchored at the including file (php.rs: `__DIR__/x`, `dirname(__DIR__, 2)/x`, `__FILE__x`), the
+/// text after the anchor appended verbatim as PHP does: exactly that file or nothing.
+fn resolve_php_anchored(from_file: &str, spec: &str, index: &HashSet<String>) -> Option<String> {
+    let (ups, rest) = if let Some(r) = spec.strip_prefix("__FILE__") {
+        (0, r)
+    } else if let Some(r) = spec.strip_prefix("__DIR__") {
+        (1, r)
+    } else {
+        let (n, r) = spec.strip_prefix("dirname(__DIR__, ")?.split_once(')')?;
+        (n.parse::<usize>().ok()? + 1, r)
+    };
+    let segs: Vec<&str> = from_file.split('/').collect();
+    let keep = segs.len().checked_sub(ups)?;
+    // at the root itself the anchor's own name is unknown: only a path below it can be followed
+    if keep == 0 && !rest.starts_with('/') {
+        return None;
+    }
+    let p = inside(&format!("{}{rest}", segs[..keep].join("/")))?;
+    (!rest.ends_with('/') && index.contains(&p)).then_some(p)
 }
 
 // ── Java / C# ───────────────────────────────────────────────────────────
@@ -824,7 +866,7 @@ fn resolve_file(
                     to,
                     name,
                     line: imp.line,
-                    kind: imp.kind.clone(),
+                    kind: if imp.kind.as_deref() == Some("requiredir") { Some("require".into()) } else { imp.kind.clone() },
                     reexport: imp.reexport,
                     names: imp.names.clone(),
                 });
@@ -882,6 +924,8 @@ fn resolve_file(
             Some("php") => {
                 if imp.kind.as_deref() == Some("require") {
                     push(resolve_php_require(&f.rel, from, index), None);
+                } else if imp.kind.as_deref() == Some("requiredir") {
+                    push(resolve_php_anchored(&f.rel, from, index), None);
                 } else {
                     for n in imp.names.iter().flatten() {
                         let imported = n.imported.clone().filter(|s| !s.is_empty());

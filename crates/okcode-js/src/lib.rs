@@ -4,6 +4,7 @@ pub mod parse;
 pub mod template_balance;
 pub mod text;
 pub mod validate;
+pub mod values;
 
 use serde_json::Value;
 

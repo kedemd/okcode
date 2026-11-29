@@ -123,7 +123,14 @@ pub fn extract_generic(path: &str, src: Option<&str>) -> Value {
     // 2. tree-sitter languages
     if okcode_treesitter::lang_id_for_path(path).is_some() {
         return match okcode_treesitter::extract(path, Some(src)) {
-            Ok(v) => v,
+            Ok(mut v) => {
+                if lang == "typescript" {
+                    if let Some(a) = v["references"].as_array_mut() {
+                        a.extend(okcode_js::values::typescript_facts(path, src));
+                    }
+                }
+                v
+            }
             Err(e) => {
                 let mut m = record(path, lang, lines, false, true);
                 m.insert("reason".into(), json!(slice160(&e)));
@@ -144,8 +151,19 @@ pub fn extract_generic(path: &str, src: Option<&str>) -> Value {
             if v["extractor"] == "treesitter-tsx" {
                 if let Ok(fb) = okcode_treesitter::extract_jsx_fallback(src) {
                     if fb["hasErrors"] != Value::Bool(true) {
+                        // the value facts (values.rs) are the JS parser's either way
+                        let values: Vec<Value> = v["references"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|r| r["kind"] == "bind" && r["of"].as_str().is_some_and(|o| o.starts_with('=')))
+                            .cloned()
+                            .collect();
                         for k in ["symbols", "imports", "exports", "references"] {
                             v[k] = fb[k].clone();
+                        }
+                        if let Some(a) = v["references"].as_array_mut() {
+                            a.extend(values);
                         }
                     }
                 }

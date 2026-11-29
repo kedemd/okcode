@@ -568,7 +568,7 @@ pub fn read_at(w: &Ws) -> R {
     // Number(positional[2] || positional[1])
     let to = num_pos(a.positional.get(2).filter(|x| !x.is_empty()).or(a.positional.get(1)));
     if from.is_null() || to.is_null() {
-        return Err(Exit::fail("InvalidArg: Failed to convert js number to serde_json::Number".into()));
+        return Err(Exit::fail("read-at needs <file> <a> <b>".into()));
     }
     let at = fv(a, "at").filter(truthy).unwrap_or(Value::Null);
     let r = w.call("readAt", vec![json!(file), from, to, at])?;
@@ -784,7 +784,7 @@ fn impact_symbol(w: &Ws, q: &str) -> R {
     }
     if r["declarations"].as_u64().unwrap_or(1) > 1 {
         let lines: Vec<String> = items(&r["lines"]).iter().map(js_str).collect();
-        out(&format!("  ({} declarations of this path taken together, lines {})", u(&r, "declarations"), lines.join(", ")));
+        out(&format!("  ({} declarations of this path taken together, lines {})", u(&r, "declarations"), lines.iter().take(10).cloned().collect::<Vec<_>>().join(", ") + if lines.len() > 10 { ", …" } else { "" }));
     }
     let imp = items(&r["impacted"]);
     for l in items(&r["levels"]) {
@@ -799,7 +799,7 @@ fn impact_symbol(w: &Ws, q: &str) -> R {
     let n = &r["nameOnly"];
     let sites = n["sites"].as_u64().unwrap_or(0);
     if sites > 0 {
-        let shown = items(&n["shown"]);
+        let shown: Vec<Value> = items(&n["shown"]).into_iter().take(20).collect();
         out(&format!(
             "\n{sites}{} call site(s) by name only — not bound to this definition, not counted above ({}{} definition(s) carry the name):",
             if truthy(&n["atLeast"]) { "+" } else { "" },
@@ -815,7 +815,9 @@ fn impact_symbol(w: &Ws, q: &str) -> R {
         }
     }
     let deep = &n["deeper"];
-    if deep["sites"].as_u64().unwrap_or(0) > 0 {
+    if truthy(&deep["skipped"]) {
+        out("\ncall sites by name only of the walked callers: not looked at (the walk stopped at its limit)");
+    } else if deep["sites"].as_u64().unwrap_or(0) > 0 {
         out(&format!(
             "\n{}{} call site(s) by name only of {} walked caller(s) — not followed",
             u(deep, "sites"),
@@ -826,8 +828,11 @@ fn impact_symbol(w: &Ws, q: &str) -> R {
     let ov = items(&r["overrides"]);
     if !ov.is_empty() {
         out(&format!("\n{} override(s) in subtypes — a call through the base may land there:", ov.len()));
-        for x in &ov {
+        for x in ov.iter().take(20) {
             out(&format!("  {}", s(x)));
+        }
+        if ov.len() > 20 {
+            out(&format!("  [showing 20 of {}]", ov.len()));
         }
     }
     let up = items(&r["overridden"]);
@@ -843,29 +848,41 @@ fn impact_symbol(w: &Ws, q: &str) -> R {
     } else {
         out(&format!("\n{} test file(s) to run:", tests.len()));
     }
-    let base_tests: Vec<Value> = up.iter().flat_map(|x| items(&x["tests"])).collect();
-    let list = |v: &[Value]| v.iter().for_each(|t| out(&format!("  {}", s(t))));
-    list(&tests);
-    for (v, what) in [
-        (items(&n["tests"]), "more test file(s) with name-only calls"),
-        (items(&deep["tests"]), "more test file(s) with name-only calls of its callers"),
-        (base_tests, "test file(s) calling an overridden base member"),
-    ] {
-        if !v.is_empty() {
-            out(&format!("\n{} {what}:", v.len()));
-            list(&v);
+    for t in &tests {
+        out(&format!("  {}", s(t)));
+    }
+    // name-only test files: a count and the first 20
+    let maybe = |x: &Value, what: &str| {
+        let t = items(&x["tests"]);
+        if t.is_empty() {
+            return;
         }
+        let total = x["testsTotal"].as_u64().unwrap_or(t.len() as u64);
+        out(&format!("\n{total}{} {what}:", if truthy(&x["testsAtLeast"]) { "+" } else { "" }));
+        for x in &t {
+            out(&format!("  {}", s(x)));
+        }
+        if total > t.len() as u64 {
+            out(&format!("  [showing {} of {total}]", t.len()));
+        }
+    };
+    maybe(n, "more test file(s) with name-only calls");
+    maybe(deep, "more test file(s) with name-only calls of its callers");
+    for x in &up {
+        maybe(x, &format!("test file(s) calling {}", u(x, "symbol")));
     }
     let docs = items(&r["docs"]);
     if !docs.is_empty() {
         out(&format!("\n{} doc(s) to update:", items(&r["docFiles"]).len()));
-        for d in &docs {
+        if docs.len() > 20 {
+            out(&format!("  [showing 20 of {} mentions]", docs.len()));
+        }
+        for d in docs.iter().take(20) {
             let sec = if d["section"].is_null() { String::new() } else { format!("  § {}", s(&d["section"])) };
             out(&format!("  {}:{}{sec}  → {}", u(d, "file"), u(d, "line"), u(d, "target")));
         }
     }
-    let walked: Vec<String> = items(&r["scope"]["walked"]).iter().map(js_str).collect();
-    out(&format!("\nscope: resolved {} edges within depth {}", walked.join(", "), u(&r, "depth")));
+    out(&format!("\nscope: {}", u(&r["scope"], "text")));
     for x in items(&r["reasons"]) {
         out(&format!("  incomplete: {}", u(&x, "text")));
     }

@@ -3,10 +3,10 @@
 //! merged: the candidates come back and the caller picks one. Call sites bound only by name are in
 //! `nameOnly`, apart from the callers.
 //!
-//! What the answer does NOT hold is part of it: `complete` is false with `reasons` ({ code, text })
-//! whenever a caller or a test may be missing, and `scope` names the edge kinds walked and not walked.
-//! A new edge kind (value references, say) joins by moving from `SCOPE_MISSING` to `SCOPE_WALKED`; its
-//! standing reason then goes with it.
+//! What the answer does NOT hold is part of it: `reasons` ({ code, text }) are what may be missing for
+//! THIS symbol, `scope` the edge kinds walked and not walked for any; `complete` is true only with no
+//! reason and nothing left out of the scope, so it is false as long as a kind is not covered.
+//! A new edge kind (value references, say) joins by moving from `SCOPE_MISSING` to `SCOPE_WALKED`.
 use super::calls::{expand_calls, is_test_file, mentions_of, walk_callers, ImpactOpts};
 use super::coverage::{state_of, State};
 use super::Workspace;
@@ -25,11 +25,18 @@ const SCOPE_MISSING: &[(&str, &str)] = &[
 
 /// Candidates and name-only sites listed (both are counted further).
 const CANDIDATES_SHOWN: usize = 50;
+/// Test files of name-only sites listed (`testsTotal` counts them all).
+const TESTS_SHOWN: usize = 20;
+/// The look at the walked callers' names: names, rows of one, rows in all (more: "at least").
+const DEEP_NAMES: usize = 200;
+const DEEP_ROWS_OF_A_NAME: usize = 500;
+const DEEP_ROWS: usize = 5000;
 /// Walked callers whose supertypes are read (more: "at least").
 const MEMBERS_CHECKED: usize = 200;
 const NAME_ONLY_SHOWN: usize = 100;
 /// Stored rows of one name read (more: reported as "at least").
 const ROWS_OF_A_NAME: usize = 5000;
+
 
 /// The refusal of a depth that is not a whole number >= 1 (more than 5 is 5, as for callers); None = fine.
 pub(crate) fn bad_depth(symbol: &str, opts: &Value) -> Option<Value> {
@@ -168,10 +175,10 @@ impl Workspace {
                 "sites": n.sites, "via": n.via, "calls": n.calls, "test": test,
             }));
         }
-        // Callers past the depth: any resolved caller of the last level that the walk has not seen.
+        // Callers past the depth (a walk that stopped at its limit has none to ask): any resolved caller of the last level that the walk has not seen.
         let walked: HashSet<String> = callers.iter().filter_map(|n| n.caller.as_ref().map(|c| format!("{}#{c}", n.file))).collect();
         let mut depth_cut = false;
-        for n in callers.iter().filter(|n| n.depth == o.depth) {
+        for n in callers.iter().filter(|n| !capped && n.depth == o.depth) {
             let Some(c) = &n.caller else { continue };
             let rows = expand_calls(store.calls_where("target", &format!("{}#{c}", n.file), None)?.0);
             let seen = |r: &Value| {
@@ -202,19 +209,27 @@ impl Workspace {
                 json!({ "caller": who(f, r["caller"].as_str()), "file": f, "line": r["line"], "recv": r["recv"], "test": is_test_file(f) })
             })
             .collect();
-        // The same for every caller walked, each NAME read once: counted, never followed.
+        // The same for every caller walked, each NAME read once: counted, never followed, and bounded (names,
+        // rows a name, rows in all). A walk that stopped at its limit is incomplete already: not looked at.
         let mut by_name: indexmap::IndexMap<String, usize> = indexmap::IndexMap::new();
-        for k in &walked {
+        for k in walked.iter().filter(|_| !capped) {
             let name = k.split_once('#').map_or("", |(_, p)| p).rsplit('.').next().unwrap_or("").to_string();
             if name != d.name {
                 *by_name.entry(name).or_default() += 1;
             }
         }
         by_name.sort_keys();
-        let (mut deep_sites, mut deep_callers, mut deep_cut) = (0usize, 0usize, false);
+        let (mut deep_sites, mut deep_callers, mut deep_rows) = (0usize, 0usize, 0usize);
+        let mut deep_cut = by_name.len() > DEEP_NAMES;
         let mut deep_tests: indexmap::IndexSet<String> = indexmap::IndexSet::new();
-        for (name, n) in &by_name {
-            let (rows, cut) = store.calls_where("name", name, Some(ROWS_OF_A_NAME))?;
+        for (name, n) in by_name.iter().take(DEEP_NAMES) {
+            let room = DEEP_ROWS.saturating_sub(deep_rows).min(DEEP_ROWS_OF_A_NAME);
+            if room == 0 {
+                deep_cut = true;
+                break;
+            }
+            let (rows, cut) = store.calls_where("name", name, Some(room))?;
+            deep_rows += rows.len();
             deep_cut |= cut;
             let sites: Vec<Value> = expand_calls(rows).into_iter().filter(|r| r["status"] == "ambiguous").collect();
             if !sites.is_empty() {
@@ -234,10 +249,10 @@ impl Workspace {
             let rows = expand_calls(store.calls_where("target", b, None)?.0);
             let by: HashSet<String> = rows.iter().map(|r| who(r["file"].as_str().unwrap_or(""), r["caller"].as_str())).collect();
             let t: std::collections::BTreeSet<&str> = rows.iter().filter_map(|r| r["file"].as_str()).filter(|f| is_test_file(f)).collect();
-            overridden.push(json!({ "symbol": b, "callers": by.len(), "sites": rows.len(), "tests": t }));
+            overridden.push(json!({ "symbol": b, "callers": by.len(), "sites": rows.len(), "tests": t.iter().take(TESTS_SHOWN).collect::<Vec<_>>(), "testsTotal": t.len() }));
         }
         // The same for the callers walked: how many override a base member (counted, not followed).
-        let mut members: Vec<&String> = walked.iter().filter(|k| k.split_once('#').is_some_and(|(_, p)| p.contains('.'))).collect();
+        let mut members: Vec<&String> = walked.iter().filter(|k| !capped && k.split_once('#').is_some_and(|(_, p)| p.contains('.'))).collect();
         members.sort();
         let deep_over_cut = members.len() > MEMBERS_CHECKED;
         let mut deep_over = 0usize;
@@ -252,7 +267,7 @@ impl Workspace {
             reasons.push(("name-only-deeper", format!("{deep_sites}{} call site(s) name one of {deep_callers} walked caller(s) without being bound; they are not followed", if deep_cut { "+" } else { "" })));
         }
         if capped {
-            reasons.push(("limit", format!("the walk stopped at {} callers", o.limit)));
+            reasons.push(("limit", format!("the walk stopped at {} callers; its callers' own name-only sites and overridden members were not looked at", o.limit)));
         }
         if depth_cut {
             reasons.push(("depth", format!("there are callers beyond depth {}", o.depth)));
@@ -283,7 +298,12 @@ impl Workspace {
         if v.unverified {
             reasons.push(("unverified", "the workspace could not be reached to check its files".into()));
         }
-        reasons.push(("scope", format!("not covered: {}", SCOPE_MISSING.iter().map(|(_, t)| *t).collect::<Vec<_>>().join("; "))));
+        let scope_text = format!(
+            "resolved {} edges within depth {}; not {}",
+            SCOPE_WALKED.join(", "),
+            o.depth,
+            SCOPE_MISSING.iter().map(|(_, t)| *t).collect::<Vec<_>>().join("; not ")
+        );
         let reasons: Vec<Value> = reasons.into_iter().map(|(c, t)| json!({ "code": c, "text": t })).collect();
         let docs = mentions_of(&store, &[key.clone()])?;
         let doc_files: indexmap::IndexSet<String> = docs.iter().filter_map(|r| r["file"].as_str().map(String::from)).collect();
@@ -299,9 +319,9 @@ impl Workspace {
             "levels": levels,
             "impacted": impacted,
             "recursive": recursive,
-            "complete": reasons.is_empty(),
+            "complete": reasons.is_empty() && SCOPE_MISSING.is_empty(),
             "reasons": reasons,
-            "scope": { "walked": SCOPE_WALKED, "notCovered": SCOPE_MISSING.iter().map(|(k, _)| *k).collect::<Vec<_>>() },
+            "scope": { "walked": SCOPE_WALKED, "notCovered": SCOPE_MISSING.iter().map(|(k, _)| *k).collect::<Vec<_>>(), "text": scope_text },
             "declarations": d.lines.len(),
             "depthCut": depth_cut,
             "capped": capped,
@@ -313,8 +333,13 @@ impl Workspace {
                 "shown": shown,
                 "definitions": named.len(),
                 "definitionsAtLeast": named_cut,
-                "tests": loose_tests.into_iter().collect::<Vec<_>>(),
-                "deeper": { "sites": deep_sites, "callers": deep_callers, "atLeast": deep_cut, "tests": deep_tests.into_iter().collect::<Vec<_>>() },
+                "tests": loose_tests.iter().take(TESTS_SHOWN).collect::<Vec<_>>(),
+                "testsTotal": loose_tests.len(),
+                "testsAtLeast": rows_cut,
+                "deeper": {
+                    "skipped": capped, "sites": deep_sites, "callers": deep_callers, "atLeast": deep_cut || capped,
+                    "tests": deep_tests.iter().take(TESTS_SHOWN).collect::<Vec<_>>(), "testsTotal": deep_tests.len(), "testsAtLeast": deep_cut || capped,
+                },
             },
             "overridden": overridden,
             "overrides": overrides,

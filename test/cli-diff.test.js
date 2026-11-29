@@ -28,6 +28,8 @@ const KNOWN = process.env.OKCODE_DIFF_JS
           'bad embedder config JSON': 'the JSON parser words its own syntax error',
           'edit-batch bad JSON': 'the JSON parser words its own syntax error',
           'embedder config missing': 'the OS error is worded by Node / by Rust',
+          'read-at lib/math.js': 'the old error was an internal one',
+          'read-at lib/math.js --json': 'the old error was an internal one',
           'license missing file': 'the OS error is worded by Node / by Rust',
       }
     : {};

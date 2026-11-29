@@ -51,6 +51,9 @@ const FILES = {
     'README.md': '# R\n\nUse `helper` here.\n',
 };
 
+FILES['hub.ts'] = 'export class Hub {\n  hit() {\n    return hubMid();\n  }\n}\nexport function hubMid() { return 1; }\nexport function hubFn() { return 1; }\n';
+for (let i = 0; i < 60; i++) FILES[`tests/hub${i}.test.ts`] = `import { hubFn } from '../hub';\nexport function t${i}(x: any) {\n  x.hit();\n  return hubFn();\n}\n`;
+
 describe('impact of one symbol', () => {
     let base;
     let root;
@@ -136,9 +139,9 @@ describe('impact of one symbol', () => {
         const r = await ws.impact('deepTarget', { depth: 3 });
         assert.deepEqual(r.impacted.map((c) => c.caller), ['deep.ts#deepMid']);
         assert.equal(r.nameOnly.sites, 0);
-        assert.deepEqual(r.nameOnly.deeper, { sites: 2, callers: 1, atLeast: false, tests: ['tests/far.test.ts'] });
+        assert.deepEqual(r.nameOnly.deeper, { skipped: false, sites: 2, callers: 1, atLeast: false, tests: ['tests/far.test.ts'], testsTotal: 1, testsAtLeast: false });
         assert.equal(r.complete, false);
-        assert.deepEqual(codes(r), ['name-only-deeper', 'scope']);
+        assert.deepEqual(codes(r), ['name-only-deeper']);
         const out = cli('deepTarget', '--depth', '3').stdout;
         assert.match(out, /2 call site\(s\) by name only of 1 walked caller\(s\) — not followed/);
         assert.match(out, /no test file among these resolved callers — tests may still reach it/);
@@ -147,7 +150,7 @@ describe('impact of one symbol', () => {
 
     it('overridden: the base members a method overrides, with their callers and tests', async () => {
         const r = await ws.impact('SubRun.go');
-        assert.deepEqual(r.overridden, [{ symbol: 'deep.ts#BaseRun.go', callers: 1, sites: 1, tests: [] }]);
+        assert.deepEqual(r.overridden, [{ symbol: 'deep.ts#BaseRun.go', callers: 1, sites: 1, tests: [], testsTotal: 0 }]);
         assert.ok(codes(r).includes('overridden'));
         assert.deepEqual((await ws.impact('BaseRun.go')).overridden, []);
         const under = await ws.impact('under');
@@ -162,17 +165,19 @@ describe('impact of one symbol', () => {
 
     it('every answer carries its scope; complete and reasons follow what was cut', async () => {
         const alone = await ws.impact('alone');
-        assert.deepEqual([alone.complete, codes(alone)], [false, ['scope']], 'value references are never covered');
-        assert.deepEqual(alone.scope, { walked: ['call'], notCovered: ['value-reference', 'dynamic', 'other-reference'] });
+        assert.deepEqual([alone.complete, codes(alone)], [false, []], 'value references are never covered');
+        assert.deepEqual([alone.scope.walked, alone.scope.notCovered], [['call'], ['value-reference', 'dynamic', 'other-reference']]);
         assert.ok(codes(await ws.impact('helper', { depth: 1 })).includes('depth'));
         assert.ok(codes(await ws.impact('helper', { depth: 5, limit: 1 })).includes('limit'));
         assert.ok(codes(await ws.impact('lib/util.ts#Repo')).includes('members'));
         const out = cli('alone').stdout;
-        assert.match(out, /scope: resolved call edges within depth 2\n {2}incomplete: not covered: a function passed, stored or aliased as a value/);
+        assert.match(out, /scope: resolved call edges within depth 2; not a function passed, stored or aliased as a value/);
+        assert.doesNotMatch(out, /incomplete:/);
         assert.doesNotMatch(out, /none found|0 test/);
         const tools = createTools({ workspace: async () => ws, workspaces: () => [{ id: 'impact', root }] });
         const t = await tools.render('code_impact', { symbol: 'alone' });
-        assert.match(t, /no test file among these resolved callers[^]*scope: resolved call edges within depth 2\n {2}incomplete: not covered/);
+        assert.match(t, /no test file among these resolved callers[^]*scope: resolved call edges within depth 2; not a function/);
+        assert.doesNotMatch(t, /incomplete:/);
         assert.doesNotMatch(t, /none found|tests to run/);
     });
 
@@ -180,6 +185,28 @@ describe('impact of one symbol', () => {
         const r = await ws.impact('over');
         assert.deepEqual([r.ok, r.declarations], [true, 2]);
         assert.match(cli('over').stdout, /\(2 declarations of this path taken together, lines \d+-\d+, \d+-\d+\)/);
+    });
+
+    it('a hub is bounded: name-only lists, the tool text, a capped walk', async () => {
+        const r = await ws.impact('Hub.hit', { limit: 1000 });
+        assert.deepEqual([r.nameOnly.sites, r.nameOnly.tests.length, r.nameOnly.testsTotal, r.nameOnly.testsAtLeast], [60, 20, 60, false]);
+        const out = cli('Hub.hit').stdout;
+        assert.match(out, /60 more test file\(s\) with name-only calls:/);
+        assert.match(out, /\[showing 20 of 60\]/);
+        assert.ok(out.split('\n').length < 70, out);
+        const deep = (await ws.impact('hubMid')).nameOnly.deeper;
+        assert.deepEqual([deep.sites, deep.tests.length, deep.testsTotal], [60, 20, 60]);
+        const cut = await ws.impact('hubFn', { limit: 3 });
+        assert.deepEqual([cut.capped, cut.nameOnly.deeper.skipped, cut.nameOnly.deeper.atLeast], [true, true, true]);
+        assert.match(cut.reasons.find((x) => x.code === 'limit').text, /not looked at/);
+        assert.match(cli('hubFn', '--limit', '3').stdout, /not looked at \(the walk stopped at its limit\)/);
+        const tools = createTools({ workspace: async () => ws, workspaces: () => [{ id: 'impact', root }], grepMaxChars: 3000 });
+        for (const symbol of ['hubFn', 'Hub.hit', 'hubMid']) {
+            const t = await tools.render('code_impact', { symbol });
+            assert.ok(t.length <= 3000, `${symbol} ${t.length}`);
+            assert.match(t, /\nscope: resolved call edges/);
+        }
+        assert.match(await tools.render('code_impact', { symbol: 'hubFn' }), /\[showing \d+ of 60 callers/);
     });
 
     it('a bad depth and a misplaced symbol are errors', async () => {

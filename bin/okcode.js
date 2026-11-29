@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 'use strict';
 // okcode — the command npm links. It only starts the native CLI binary in the package (native/<key>/okcode), which IS the
-// CLI: commands, help and output live there. The binary gets this process's arguments, environment, cwd and stdio as they are
-// (no shell), and replaces this process where Node can do that (process.execve); elsewhere it runs as a child whose signals
-// and exit code pass through.
+// CLI: commands, help and output live there. It runs as a child with this process's arguments, environment, cwd and stdio as
+// they are (no shell); signals and the exit code pass through.
 //
 // Which binary: $OKCODE_CLI_BINARY; else `okcode` beside $OKCODE_NATIVE_BINARY; else the bundled one.
 // Which okdb: $OKDB_NATIVE_BINARY; else the @kedem/okdb Node resolves from this package (hoisted, nested, pnpm, linked);
@@ -151,22 +150,7 @@ function main() {
     }
     delete env.OKCODE_LAUNCHER_PID;
     const args = process.argv.slice(2);
-    if (process.env.OKCODE_LAUNCHER_SPAWN !== '1' && typeof process.execve === 'function' && !what.script && settled(file, args)) {
-        try {
-            process.execve(file, [file, ...args], env);
-        } catch {
-            /* refused here (worker, permission model, unsupported): run it as a child */
-        }
-    }
     runChild(file, args, env);
-}
-
-// A refused execve aborts Node, so it is used only where the kernel has no reason left to refuse: not for a file that
-// changed in the last ten minutes (it may still be open for writing) nor near the argument size limit.
-function settled(file, args) {
-    const s = fs.statSync(file);
-    if (Date.now() - Math.max(s.mtimeMs, s.ctimeMs) < 600000) return false;
-    return args.reduce((n, a) => n + a.length * 3, 0) < 100000;
 }
 
 function runChild(file, args, env) {

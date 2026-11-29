@@ -147,8 +147,11 @@ new `version` re-analyses those files on the next scan); every other path keeps 
 `okcode impact` maps the uncommitted changes (or `--since REF`) to the functions they touch, their callers and the tests
 among them; `okcode impact <symbol|file#symbol> [--depth N]` asks the same about one definition before it is changed. A
 name several definitions share lists them and exits 1 (pick one as `file#symbol`); call sites bound only by name are
-listed apart. The answer always ends with its scope and why it may be incomplete (JSON: `complete`, `reasons`, `scope`);
-only resolved calls are walked, so a function passed or stored as a value is not covered.
+listed apart. The answer always ends with its scope (only resolved calls are walked: not a function passed or stored as
+a value, nor dynamic calls) and an `incomplete:` line for each thing that may be missing for this symbol. In JSON,
+`reasons` are those lines, `scope` the rest, and `complete` is true only when there is no reason and the scope leaves
+nothing out, so it is `false` today; check `reasons` to tell one answer from another. Name-only test lists are cut to 20
+(`testsTotal`, `testsAtLeast`).
 
 There is one CLI: the native binary in the package. npm's `okcode` starts it, and it runs without Node as well
 ([docs/NATIVE.md](docs/NATIVE.md)).

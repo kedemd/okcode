@@ -1174,20 +1174,37 @@ impl<'a> Cx<'a> {
             lines.push(format!("  ({})", sg(&r, "note")));
         }
         if get(&r, "declarations").as_u64().unwrap_or(1) > 1 {
-            lines.push(format!("  ({} declarations of this path taken together, lines {})", sg(&r, "declarations"), list(&r, "lines").iter().map(js_str).collect::<Vec<_>>().join(", ")));
+            lines.push(format!("  ({} declarations of this path taken together, lines {})", sg(&r, "declarations"), list(&r, "lines").iter().take(10).map(js_str).collect::<Vec<_>>().join(", ")));
         }
+        let mut callers: Vec<String> = Vec::new();
         let mut level = 0;
         for c in list(&r, "impacted") {
             let d = get(c, "depth").as_u64().unwrap_or(1);
             if d != level {
                 level = d;
-                lines.push(format!("level {d}:"));
+                callers.push(format!("level {d}:"));
             }
-            lines.push(format!("  {}  {}:{}{}", sg(c, "caller"), sg(c, "file"), sg(c, "line"), if truthy(get(c, "test")) { "  [test]" } else { "" }));
+            callers.push(format!("  {}  {}:{}{}", sg(c, "caller"), sg(c, "file"), sg(c, "line"), if truthy(get(c, "test")) { "  [test]" } else { "" }));
+        }
+        // Callers take at most half of the size budget, so the rest is always there.
+        let max = self.t.opts.grep_max_chars.max(2000);
+        let mut used = 0;
+        let mut shown_callers = 0;
+        for l in &callers {
+            used += l.len() + 1;
+            if used > max / 2 {
+                break;
+            }
+            shown_callers += usize::from(l.starts_with("  "));
+            lines.push(l.clone());
+        }
+        let all = list(&r, "impacted").len();
+        if shown_callers < all {
+            lines.push(format!("  [showing {shown_callers} of {all} callers: pass a smaller depth]"));
         }
         let n = get(&r, "nameOnly").clone();
         if get(&n, "sites").as_u64().unwrap_or(0) > 0 {
-            let shown = list(&n, "shown");
+            let shown: Vec<&Value> = list(&n, "shown").iter().take(20).collect();
             lines.push(format!(
                 "{}{} call site(s) by NAME ONLY (not counted above; {}{} definition(s) carry the name):",
                 sg(&n, "sites"),
@@ -1201,7 +1218,9 @@ impl<'a> Cx<'a> {
             }
         }
         let deep = get(&n, "deeper").clone();
-        if get(&deep, "sites").as_u64().unwrap_or(0) > 0 {
+        if truthy(get(&deep, "skipped")) {
+            lines.push("call sites by name only of the walked callers: not looked at (the walk stopped at its limit)".to_string());
+        } else if get(&deep, "sites").as_u64().unwrap_or(0) > 0 {
             lines.push(format!(
                 "{}{} call site(s) by NAME ONLY of {} walked caller(s) (not followed)",
                 sg(&deep, "sites"),
@@ -1212,44 +1231,62 @@ impl<'a> Cx<'a> {
         let ov = list(&r, "overrides");
         if !ov.is_empty() {
             lines.push(format!("{} override(s) in subtypes (a call through the base may land there):", ov.len()));
-            lines.extend(ov.iter().map(|o| format!("  {}", js_str(o))));
+            lines.extend(ov.iter().take(20).map(|o| format!("  {}", js_str(o))));
+            if ov.len() > 20 {
+                lines.push(format!("  [showing 20 of {}]", ov.len()));
+            }
         }
         let up = list(&r, "overridden");
         if !up.is_empty() {
             lines.push(format!("overrides {} base member(s) (a call through the base may land here; not followed):", up.len()));
-            lines.extend(up.iter().map(|o| format!("  {}  {} caller(s)", sg(o, "symbol"), sg(o, "callers"))));
+            lines.extend(up.iter().take(20).map(|o| format!("  {}  {} caller(s)", sg(o, "symbol"), sg(o, "callers"))));
         }
         let tests = list(&r, "tests");
         let join = |v: &[Value]| v.iter().map(js_str).collect::<Vec<_>>().join(", ");
         lines.push(if tests.is_empty() {
             "tests: no test file among these resolved callers — tests may still reach it (see incomplete / scope)".to_string()
         } else {
-            format!("tests to run ({}): {}", tests.len(), join(&tests))
+            format!("tests to run ({}): {}{}", tests.len(), join(&tests[..tests.len().min(20)]), if tests.len() > 20 { " … [first 20]" } else { "" })
         });
-        let maybe = list(&n, "tests");
-        if !maybe.is_empty() {
-            lines.push(format!("tests with name-only calls ({}): {}", maybe.len(), join(&maybe)));
-        }
-        let maybe = list(&deep, "tests");
-        if !maybe.is_empty() {
-            lines.push(format!("tests with name-only calls of its callers ({}): {}", maybe.len(), join(&maybe)));
-        }
-        let base_tests: Vec<Value> = up.iter().flat_map(|o| list(o, "tests").to_vec()).collect();
-        if !base_tests.is_empty() {
-            lines.push(format!("tests calling an overridden base member ({}): {}", base_tests.len(), join(&base_tests)));
+        let mut maybe = |x: &Value, what: &str| {
+            let t = list(x, "tests");
+            let total = get(x, "testsTotal").as_u64().unwrap_or(t.len() as u64);
+            if !t.is_empty() {
+                let plus = if truthy(get(x, "testsAtLeast")) { "+" } else { "" };
+                lines.push(format!("{what} ({total}{plus}): {}{}", join(t), if total > t.len() as u64 { format!(" … [first {}]", t.len()) } else { String::new() }));
+            }
+        };
+        maybe(&n, "tests with name-only calls");
+        maybe(&deep, "tests with name-only calls of its callers");
+        for x in up {
+            maybe(x, &format!("tests calling {}", sg(x, "symbol")));
         }
         let docs = list(&r, "docs");
         if !docs.is_empty() {
             lines.push(format!("docs to update ({}):", list(&r, "docFiles").len()));
-            for d in docs {
+            if docs.len() > 20 {
+                lines.push(format!("  [showing 20 of {} mentions]", docs.len()));
+            }
+            for d in docs.iter().take(20) {
                 let sec = if truthy(get(d, "section")) { format!("  § {}", sg(d, "section")) } else { String::new() };
                 lines.push(format!("  {}:{}{sec}  → {}", sg(d, "file"), sg(d, "line"), sg(d, "target")));
             }
         }
-        lines.push(format!("scope: resolved {} edges within depth {}", list(&get(&r, "scope").clone(), "walked").iter().map(js_str).collect::<Vec<_>>().join(", "), sg(&r, "depth")));
-        for x in list(&r, "reasons") {
-            lines.push(format!("  incomplete: {}", sg(x, "text")));
+        // The scope and the reasons are never what is cut.
+        let mut tail = vec![format!("scope: {}", sg(get(&r, "scope"), "text"))];
+        tail.extend(list(&r, "reasons").iter().map(|x| format!("  incomplete: {}", sg(x, "text"))));
+        let room = max.saturating_sub(tail.iter().map(|l| l.len() + 1).sum::<usize>() + 60);
+        let mut used = 0;
+        let keep = lines.iter().take_while(|l| {
+            used += l.len() + 1;
+            used <= room
+        });
+        let keep = keep.count();
+        if keep < lines.len() {
+            lines.truncate(keep);
+            lines.push("[cut at the size limit: pass a smaller depth]".to_string());
         }
+        lines.extend(tail);
         Ok(lines.join("\n"))
     }
 

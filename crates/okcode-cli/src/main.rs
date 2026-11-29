@@ -92,7 +92,7 @@ pub const COMMANDS: &[(&str, Run)] = &[
     ("stats", Run::Ws(|w, o| mgmt::stats(o, w.a))),
 ];
 
-/// Under the npm launcher's fallback (a child process, OKCODE_LAUNCHER_PID): die with it, so a killed
+/// Under the npm launcher (OKCODE_LAUNCHER_PID): die with it, so a killed
 /// launcher leaves nothing running.
 #[cfg(target_os = "linux")]
 fn die_with_launcher() {

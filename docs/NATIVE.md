@@ -22,9 +22,8 @@ turns results back into Maps, Buffers and Float32Arrays.
 ## The standalone CLI — `okcode`
 
 `native/<platform>/okcode` is the `okcode` command as one executable, with no Node runtime needed. It is the only CLI:
-`bin/okcode.js`, which npm links as `okcode`, starts it with the same arguments, environment and stdio (no shell). Where
-Node has `process.execve` the binary replaces the Node process; elsewhere it runs as a child whose signals and exit code
-pass through. The launcher runs `$OKCODE_CLI_BINARY`, else an `okcode` beside `$OKCODE_NATIVE_BINARY`, else the bundled
+`bin/okcode.js`, which npm links as `okcode`, runs it as a child with the same arguments, environment and stdio (no
+shell); signals and the exit code pass through. The launcher runs `$OKCODE_CLI_BINARY`, else an `okcode` beside `$OKCODE_NATIVE_BINARY`, else the bundled
 binary, and hands it the okdb addon Node resolves from the package (so every `node_modules` layout works).
 A binary that is empty, truncated, or not for this machine is refused (`OKCODE_NO_NATIVE`); a script is run only when
 `OKCODE_CLI_BINARY` names it. An `OKCODE_NATIVE_BINARY` with no `okcode` beside it leaves the CLI on the bundled binary:

@@ -115,7 +115,10 @@ okcode find retry --store /data/okcode --id api   # a shared store holding many 
 
 `close()` is final, for `oc` and for a workspace: calls already in flight finish first, later calls reject with
 `OKCODE_CLOSED`, and once it resolves nothing of it runs any more (no pending store writes, no flusher). A host that
-passes its own okdb (`db`, or `openStore`) awaits `close()` before `db.close()`.
+passes its own okdb (`db`, or `openStore`) awaits `close()` before `db.close()`. Because close waits for calls in flight,
+never await a workspace's `close()` (or `oc.removeWorkspace(id)` / `oc.reset(id)`) from inside that workspace's own
+access-facade method or embedder callback: it would wait for itself. From a facade method this rejects with
+`OKCODE_CLOSE_IN_CALLBACK`; from an embedder callback it hangs.
 
 `ws.store` (null when `index: 'none'`) is the workspace's okdb side: `envName`, `env` (the okdb env), `ask(q, { profile, limit })`
 (one profile's raw vector hits), `search(q, limit, mode)` (the symbol full-text index), `profiles()`, and `settle({ profile })`,

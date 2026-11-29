@@ -56,6 +56,28 @@ describe('close() is final', () => {
         }
     });
 
+    it('closing a workspace from inside its own facade method is refused (it would wait for itself)', async () => {
+        const { base, root } = tmpRoot('close-cb');
+        writeFixture(root);
+        try {
+            const inner = localFs(root);
+            const access = { ...inner };
+            let ws;
+            let seen = null;
+            access.read = async (...a) => {
+                if (!seen) seen = await ws.close().then(() => 'closed', (e) => e.code);
+                return inner.read(...a);
+            };
+            ws = await openWorkspace({ id: 'cb', access });
+            await ws.refresh();
+            await ws.read('lib/math.js').catch(() => {});
+            assert.equal(seen, 'OKCODE_CLOSE_IN_CALLBACK');
+            await ws.close(); // from outside: fine
+        } finally {
+            fs.rmSync(base, { recursive: true, force: true });
+        }
+    });
+
     it('okcode: close refuses later calls', async () => {
         const { base, root } = tmpRoot('close-oc');
         writeFixture(root);

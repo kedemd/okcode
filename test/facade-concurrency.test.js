@@ -21,9 +21,9 @@ const READS = ['ask', 'grep', 'find', 'read'];
 // JS thread while workers write, flush and query (the resolver/lock/flush hangs fixed after 72b126c)
 const ALL = ['grep', 'find', 'read', 'edit', 'sync', 'ask'];
 
-function run(cfg, env = {}, timeoutMs = 60000, script = HELPER) {
+function run(cfg, env = {}, timeoutMs = 60000, script = HELPER, more = []) {
     return new Promise((resolve) => {
-        const child = spawn(process.execPath, [script, typeof cfg === 'string' ? cfg : JSON.stringify(cfg)], {
+        const child = spawn(process.execPath, [script, typeof cfg === 'string' ? cfg : JSON.stringify(cfg), ...more], {
             env: { ...process.env, OKCODE_THREAD_IDLE_MS: '200', FC_WATCHDOG_MS: String(timeoutMs - 10000), ...env },
             stdio: ['ignore', 'pipe', 'ignore'],
             detached: true, // its own process group: a timeout kills everything it started
@@ -38,7 +38,11 @@ function run(cfg, env = {}, timeoutMs = 60000, script = HELPER) {
         child.on('close', (code, signal) => {
             clearTimeout(timer);
             const line = out.split('\n').find((l) => l.startsWith('{'));
-            resolve({ code, signal, r: line ? JSON.parse(line) : null, out });
+            let r = null;
+            try {
+                r = line ? JSON.parse(line) : null;
+            } catch {}
+            resolve({ code, signal, r, out });
         });
     });
 }
@@ -81,6 +85,14 @@ describe('concurrent calls over a JS facade', { concurrency: 4 }, () => {
 
     it('ask with a slow embedder waits for the query vector (EMBED_PENDING is retried off the JS thread)', async () => {
         check(await run({ n: 4, facade: 'wrapped', embedDelay: 40, phases: [['ask']] }, { UV_THREADPOOL_SIZE: '2' }), 'slow embedder');
+    });
+
+    it('workers waiting on JS (slow-embedder asks: okdb submits, PENDING retries) do not starve quick calls', async () => {
+        const { r, out, code } = await run('3000', {}, 60000, path.join(__dirname, 'helpers', 'starve-load.js'), ['48', '32']);
+        assert.equal(code, 0, out.slice(-300));
+        const m = out.match(/MEDIAN (\d+)/);
+        assert.ok(m && Number(m[1]) < 500, `32 reads behind 48 slow asks: ${out.split('\n').find((l) => l.startsWith('MEDIAN'))}`);
+        void r;
     });
 
     it('worker threads are bounded: OKCODE_MAX_THREADS is a soft cap, the rest queue and still finish', async () => {

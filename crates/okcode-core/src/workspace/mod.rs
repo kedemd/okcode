@@ -173,10 +173,16 @@ impl Gate {
             st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
         drop(st);
-        let r = f();
-        self.st.lock().unwrap_or_else(|e| e.into_inner()).done = true;
-        self.cv.notify_all();
-        Some(r)
+        // done even if `f` panics: a second close must never wait forever
+        struct Done<'a>(&'a Gate);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.st.lock().unwrap_or_else(|e| e.into_inner()).done = true;
+                self.0.cv.notify_all();
+            }
+        }
+        let _done = Done(self);
+        Some(f())
     }
 }
 

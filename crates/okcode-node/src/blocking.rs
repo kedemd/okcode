@@ -138,7 +138,9 @@ fn grower(p: &'static Pool) {
             st = p.grow.wait_timeout(st, wait).unwrap_or_else(|e| e.into_inner()).0;
             continue;
         }
-        let running = (st.live - st.idle).saturating_sub(BLOCKED.load(Ordering::Relaxed));
+        // parked = waiting on the JS thread: our round trips, and okcode-core's okdb submits and retry sleeps
+        let parked = BLOCKED.load(Ordering::Relaxed) + okcode_core::db::PARKED.load(Ordering::Relaxed);
+        let running = (st.live - st.idle).saturating_sub(parked);
         if st.live >= p.max || running >= p.cores {
             // CPU-bound (enough workers running) or at the soft cap: grow only when nothing has been
             // dequeued for STALL (calls blocked on each other: a facade or host calling back into okcode)
@@ -184,9 +186,18 @@ fn take_by_id(st: &mut State, id: u64) -> Option<Job> {
 
 const NO_THREAD: &str = "okcode: cannot start a worker thread";
 
+/// Start the grower once; if the thread cannot start, try again on a later submit (the floor works
+/// meanwhile).
 fn ensure_grower(p: &'static Pool) {
-    static G: OnceLock<bool> = OnceLock::new();
-    G.get_or_init(|| std::thread::Builder::new().name("okcode-grow".into()).spawn(move || grower(p)).is_ok());
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    static STARTING: Mutex<()> = Mutex::new(());
+    if STARTED.load(Ordering::Acquire) {
+        return;
+    }
+    let _g = lock(&STARTING);
+    if !STARTED.load(Ordering::Acquire) && std::thread::Builder::new().name("okcode-grow".into()).spawn(move || grower(p)).is_ok() {
+        STARTED.store(true, Ordering::Release);
+    }
 }
 
 /// Run `job` on a pool worker (never the libuv pool, never the JS thread). The job is always either run

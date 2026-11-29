@@ -9,7 +9,7 @@ if command -v sha1sum >/dev/null 2>&1; then sha1cmd='sha1sum'; else sha1cmd='sha
 # Lowercase on the wire; the caller uppercases.
 hashf() {
     local o
-    o=$($sha1cmd < "$1" 2>/dev/null) || return 1
+    o=$($sha1cmd < "$1" 2>/dev/null) || return
     o=${o%% *}
     [ ${#o} -eq 40 ] || return 1
     printf '%s' "$o"

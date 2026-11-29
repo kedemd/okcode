@@ -199,3 +199,177 @@ fn rejects_empty_root() {
     // Dialect is an enum and run is mandatory in Rust, so only the root check remains.
     assert!(Shell::new("", local_runner(ShellDialect::Bash), ShellDialect::Bash).is_err());
 }
+
+// ── stat.sh: its branches, and answers that are not whole ─────────────────
+
+type Edits = &'static [(&'static str, &'static str)];
+const BRANCHES: [(&str, Edits); 4] = [
+    ("files0", &[]),
+    ("xargs", &[("find -files0-from", "false")]),
+    ("loop", &[("find -files0-from", "false"), ("xargs -0 -n 500 true", "false")]),
+    ("loop, no mapfile", &[("find -files0-from", "false"), ("xargs -0 -n 500 true", "false"), ("mapfile", "false")]),
+];
+
+/// `prefix` goes before the script (a PATH with shims), `edits` take a branch away.
+fn edited(prefix: String, edits: Edits) -> Runner {
+    let local = local_runner(ShellDialect::Bash);
+    Arc::new(move |s: &str, i: &[u8]| {
+        let mut s = format!("{prefix}{s}");
+        for (a, b) in edits {
+            assert!(s.contains(a), "{a}");
+            s = s.replace(a, b);
+        }
+        local(&s, i)
+    })
+}
+
+/// What the script of 15281a2 answers for the same paths.
+fn old_stat(root: &PathBuf, names: &[String], hash: bool) -> Vec<(String, StatRow)> {
+    use base64::Engine;
+    let mut input = format!("{}\0{}\0", root.display(), if hash { 1 } else { 0 }).into_bytes();
+    for n in names {
+        input.extend_from_slice(n.as_bytes());
+        input.push(0);
+    }
+    let raw = local_runner(ShellDialect::Bash)(include_str!("stat-15281a2.sh"), &input).unwrap();
+    let clean: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    let bytes = base64::engine::general_purpose::STANDARD.decode(clean).unwrap();
+    let t: Vec<String> = String::from_utf8(bytes).unwrap().split('\0').map(String::from).collect();
+    let (mut meta, mut hashes, mut i) = (std::collections::HashMap::new(), std::collections::HashMap::new(), 0);
+    while i + 1 < t.len() {
+        if t[i] == "S" {
+            meta.insert(t[i + 1].clone(), t[i + 2].clone());
+            i += 3;
+        } else {
+            hashes.insert(t[i][42..].to_string(), t[i][..40].to_uppercase());
+            i += 1;
+        }
+    }
+    names
+        .iter()
+        .map(|n| {
+            let k = format!("./{n}");
+            let row = match meta.get(&k) {
+                Some(m) if !hash || hashes.contains_key(&k) => {
+                    let (size, mtime) = m.split_once(' ').unwrap();
+                    StatRow::Found { size: size.parse().unwrap(), mtime: mtime.parse().unwrap(), hash: hashes.get(&k).cloned() }
+                }
+                _ => StatRow::Missing,
+            };
+            (n.clone(), row)
+        })
+        .collect()
+}
+
+#[test]
+fn stat_branches_answer_as_15281a2() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let mut names: Vec<String> = (0..1201).map(|i| format!("d{}/{}f{i}.js", i % 7, "long".repeat(i % 40))).collect();
+    let odd = ["-x", "-odd\nname", "sp ace ", "q'uo\"te", "back\\slash", "\u{5d0}\u{1F600}", "123", "tab\t", "$(id)", "*", "%s%n", "S", "E", "T", "ok", "!", "(", "d0/-type", "n\nl/x"];
+    names.extend(odd.map(String::from));
+    let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), n.as_bytes())).collect();
+    let root = ws(&files);
+    for (i, secs) in [0i64, 1, 499_162_500, 4_000_000_000, -5].into_iter().enumerate() {
+        let at = if secs < 0 { std::time::UNIX_EPOCH - std::time::Duration::from_millis(1500) } else { std::time::UNIX_EPOCH + std::time::Duration::new(secs as u64, 123_456_789) };
+        fs::File::options().write(true).open(root.join(&names[i])).unwrap().set_modified(at).unwrap();
+    }
+    for (to, n) in [("123", "link"), ("nowhere", "broken"), ("self", "self"), ("d0", "dirlink"), ("/etc/passwd", "out")] {
+        symlink(to, root.join(n)).unwrap();
+        names.push(n.into());
+    }
+    names.extend(["nope", "d0", "d0/f0.js/below", "dirlink/f0.js", "no-dir/x", "noaccess/x", "unreadable"].map(String::from));
+    names.push("x".repeat(300));
+    fs::write(root.join("unreadable"), "u").unwrap();
+    fs::set_permissions(root.join("unreadable"), fs::Permissions::from_mode(0)).unwrap();
+    fs::create_dir(root.join("noaccess")).unwrap();
+    fs::write(root.join("noaccess/x"), "u").unwrap();
+    fs::set_permissions(root.join("noaccess"), fs::Permissions::from_mode(0)).unwrap();
+    for hash in [false, true] {
+        let want = old_stat(&root, &names, hash);
+        assert!(want.iter().filter(|(_, r)| *r != StatRow::Missing).count() > 1200);
+        assert_eq!(want, LocalFs::new(&root).unwrap().stat(&names, hash).unwrap());
+        for (b, e) in BRANCHES {
+            assert_eq!(sh(&root, edited(String::new(), e)).stat(&names, hash).unwrap(), want, "{b} hash {hash}");
+        }
+    }
+    // every path missing, one path, all the same path
+    for ns in [v(&["nope"]), v(&["123"]), v(&["123", "123"]), vec!["nope".to_string(); 700]] {
+        for (b, e) in BRANCHES {
+            assert_eq!(sh(&root, edited(String::new(), e)).stat(&ns, false).unwrap(), old_stat(&root, &ns, false), "{b}");
+        }
+    }
+    fs::set_permissions(root.join("noaccess"), fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_stat_that_died_on_the_way_is_an_error_never_missing_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let names: Vec<String> = (0..4001).map(|i| format!("d{}/a-rather-long-file-name-{i}.js", i % 7)).collect();
+    let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), n.as_bytes())).collect();
+    let root = ws(&files);
+    let bin = ws(&[]);
+    let shim = |dir: &str, prog: &str, body: &str| -> String {
+        let d = bin.join(dir);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join(prog), format!("#!/bin/bash\n{body}")).unwrap();
+        fs::set_permissions(d.join(prog), fs::Permissions::from_mode(0o755)).unwrap();
+        format!("PATH={}:$PATH\n", d.display())
+    };
+    // The capability probes pass; the real find dies part way (`%T@` is only in the real one).
+    let partial = |sig: &str| {
+        format!("case \"$*\" in *%T@*) n=$(cat {c} 2>/dev/null || echo 0); echo $((n+1)) > {c}; [ $n -ge $SKIP ] || exec /usr/bin/find \"$@\"; /usr/bin/find \"$@\" | head -c 10000; {sig};; *) exec /usr/bin/find \"$@\";; esac\n", c = bin.join("count").display())
+    };
+    let reset = || { let _ = fs::remove_file(bin.join("count")); };
+    let mut cases: Vec<(String, String)> = vec![];
+    for (i, (name, sig)) in [("killed", "kill -9 $$"), ("segv", "kill -SEGV $$"), ("exit 1 half way", "exit 1"), ("exit 0 half way", "exit 0"), ("exit 2", "exit 2"), ("cannot exec", "exit 127")].into_iter().enumerate() {
+        let p = shim(&format!("f{i}"), "find", &partial(sig));
+        cases.push((format!("find {name}"), format!("{p}export SKIP=0\n")));
+        if sig != "kill -SEGV $$" {
+            cases.push((format!("later find {name}"), format!("{p}export SKIP=2\n")));
+        }
+    }
+    for (b, e) in BRANCHES {
+        for hash in [false, true] {
+            for (name, prefix) in &cases {
+                let one_find = b == "files0" && !hash;
+                if one_find && name.starts_with("later") {
+                    continue; // one find, no later one
+                }
+                reset();
+                let r = sh(&root, edited(prefix.clone(), e)).stat(&names, hash);
+                assert!(r.is_err(), "{b} hash {hash}: {name}");
+            }
+        }
+        // base64 dies; the answer is cut in transit; the request is cut in transit
+        // (5 bytes = the end marker; less leaves every path whole, and the answer good)
+        let p = shim("b64", "base64", "head -c 5000 | /usr/bin/base64; kill -9 $$\n");
+        assert!(sh(&root, edited(p, e)).stat(&names, false).is_err(), "{b}: base64");
+        for cut in [5usize, 6, 80, 5000] {
+            let inner = edited(String::new(), e);
+            let run: Runner = Arc::new(move |s, i| inner(s, i).map(|o| o.trim_end()[..o.trim_end().len() - cut * 4].to_string()));
+            assert!(sh(&root, run).stat(&names, false).is_err(), "{b}: answer cut {cut}");
+            let inner = edited(String::new(), e);
+            let run: Runner = Arc::new(move |s, i| inner(s, &i[..i.len() - cut]));
+            assert!(sh(&root, run).stat(&names, false).is_err(), "{b}: request cut {cut}");
+        }
+        for out in ["", "\n", "T\n", "!!!"] {
+            let run: Runner = Arc::new(move |_, _| Ok(out.to_string()));
+            assert!(sh(&root, run).stat(&names, false).is_err());
+        }
+        // a slow reader (a full pipe) is only slow
+        let p = shim("slow", "base64", "sleep 0.3; exec /usr/bin/base64 \"$@\"\n");
+        let got = sh(&root, edited(p, e)).stat(&names, false).unwrap();
+        assert!(got.iter().all(|(_, r)| *r != StatRow::Missing), "{b}: slow reader");
+    }
+    // xargs itself, and the sh it runs
+    let p = shim("xa", "xargs", "case \"$*\" in *true) exec /usr/bin/xargs \"$@\";; esac\nhead -c 60000 | /usr/bin/xargs \"$@\"; kill -9 $$\n");
+    assert!(sh(&root, edited(p, BRANCHES[1].1)).stat(&names, false).is_err(), "xargs killed");
+    let p = shim("xs", "sh", "kill -9 $$\n");
+    assert!(sh(&root, edited(p, BRANCHES[1].1)).stat(&names, false).is_err(), "xargs' sh killed");
+    // hashing: killed is an error, unreadable is missing (contract tests)
+    let p = shim("sha", "sha1sum", "[ $# -lt 5 ] && exec /usr/bin/sha1sum \"$@\"; /usr/bin/sha1sum \"$@\" | head -c 1000; kill -9 $$\n");
+    assert!(sh(&root, edited(p, &[])).stat(&names, true).is_err(), "sha1sum killed");
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&bin);
+}

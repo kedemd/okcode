@@ -98,13 +98,26 @@ fn parse_sha_line(s: &str) -> Option<(&str, &str)> {
 
 type Rows = HashMap<usize, StatRow>;
 
-fn parse_stat_records(raw: &str, clean: &[String], hash: bool) -> Rows {
+/// Err unless the answer is whole (stat.sh: E covers every path and T comes last): a file that a cut
+/// answer does not mention would read as missing.
+fn parse_stat_records(raw: &str, clean: &[String], hash: bool) -> Result<Rows, String> {
     let t = nul_fields(raw);
     let mut meta: HashMap<&str, &str> = HashMap::new();
     let mut hashes: HashMap<&str, &str> = HashMap::new();
+    let whole = matches!(&t[..], [.., k, v, end] if k == "T" && v == "ok" && end.is_empty());
+    let t = if whole { &t[..t.len() - 3] } else { &t[..] };
+    let (mut seen, mut all) = (0usize, false);
     let mut i = 0;
     while i < t.len() {
-        if (t[i] == "S" || t[i] == "H") && i + 2 < t.len() + 0 {
+        if t[i] == "E" && i + 1 < t.len() {
+            match t[i + 1].as_str() {
+                "*" => all = true,
+                n => seen += n.parse::<usize>().map_err(|_| "stat: malformed answer")?,
+            }
+            i += 2;
+            continue;
+        }
+        if (t[i] == "S" || t[i] == "H") && i + 2 < t.len() {
             let m = if t[i] == "S" { &mut meta } else { &mut hashes };
             m.insert(&t[i + 1], &t[i + 2]);
             i += 3;
@@ -114,6 +127,9 @@ fn parse_stat_records(raw: &str, clean: &[String], hash: bool) -> Rows {
             hashes.insert(p, h);
         }
         i += 1;
+    }
+    if !whole || !(all || seen == clean.len() + 1) {
+        return Err("stat: incomplete answer from the target".into());
     }
     let mut rows = Rows::new();
     for (i, rel) in clean.iter().enumerate() {
@@ -134,7 +150,7 @@ fn parse_stat_records(raw: &str, clean: &[String], hash: bool) -> Rows {
         };
         rows.insert(i, row);
     }
-    rows
+    Ok(rows)
 }
 
 fn parse_stat_lines(raw: &str, _clean: &[String], hash: bool) -> Rows {
@@ -388,10 +404,16 @@ impl Access for Shell {
             return Ok(vec![]);
         }
         let mut fields = vec![if hash { "1" } else { "0" }.to_string()];
-        fields.extend(clean.iter().cloned());
+        match self.inner.dialect {
+            ShellDialect::Bash => {
+                fields.extend(clean.iter().map(|p| format!("./{p}")));
+                fields.push("./.".into()); // the end: stat.sh proves it got this far
+            }
+            ShellDialect::PowerShell => fields.extend(clean.iter().cloned()),
+        }
         let raw = self.call("stat", &fields, None)?;
         let mut rows = match self.inner.dialect {
-            ShellDialect::Bash => parse_stat_records(&raw, &clean, hash),
+            ShellDialect::Bash => parse_stat_records(&raw, &clean, hash)?,
             ShellDialect::PowerShell => parse_stat_lines(&raw, &clean, hash),
         };
         Ok(paths.iter().enumerate().map(|(i, p)| (p.clone(), rows.remove(&i).unwrap_or(StatRow::Missing))).collect())

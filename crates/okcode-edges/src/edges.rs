@@ -672,13 +672,22 @@ fn inside(p: &str) -> Option<String> {
 }
 
 /// A literal include path. PHP looks a plain relative one up in include_path (unknown here) before the
-/// including file's own directory; it is read as relative to that directory. An absolute path, or one
+/// including file's own directory; it is read as relative to that directory, unless a directory above has
+/// the same path too (then which one runs is unknown). An absolute path, or one
 /// that leaves the workspace, names no file of it.
 fn resolve_php_require(from_file: &str, spec: &str, index: &HashSet<String>) -> Option<String> {
     if spec.starts_with('/') {
         return None;
     }
     let norm = inside(&format!("{}/{spec}", dir_or_root(from_file)))?;
+    let has = |n: &str| index.contains(n) || (!n.ends_with(".php") && index.contains(&format!("{n}.php")));
+    let mut dir = dir_or_root(from_file);
+    while !dir.is_empty() {
+        dir = dir_or_root(&dir);
+        if inside(&format!("{dir}/{spec}")).is_some_and(|n| n != norm && has(&n)) {
+            return None;
+        }
+    }
     if index.contains(&norm) {
         return Some(norm);
     }

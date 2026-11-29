@@ -34,6 +34,9 @@ enum Val {
 struct P<'t, 's> {
     a: Arena<'t>,
     s: &'s [u8],
+    /// nearest enclosing scope / class-like, per node (NONE at the top)
+    scope: Vec<usize>,
+    class: Vec<usize>,
     /// the file's one namespace ("" = global); None = several, nothing about names is certain
     ns: Option<String>,
     /// functions and constants this file declares or imports under a name (lowercase): they shadow the global ones
@@ -65,8 +68,15 @@ fn is_loop(k: &str) -> bool {
 fn is_include(k: &str) -> bool {
     matches!(k, "include_expression" | "include_once_expression" | "require_expression" | "require_once_expression")
 }
-fn is_call(k: &str) -> bool {
-    matches!(k, "function_call_expression" | "member_call_expression" | "nullsafe_member_call_expression" | "scoped_call_expression" | "object_creation_expression")
+/// Anything that may run code this file does not show (calls, but also magic property access, string
+/// conversion, iteration, a destructor): all but plain reads of variables and literals.
+fn is_effect(k: &str) -> bool {
+    !matches!(
+        k,
+        "program" | "php_tag" | "comment" | "name" | "variable_name" | "string" | "string_content" | "escape_sequence" | "integer" | "float" | "boolean" | "null"
+            | "parenthesized_expression" | "expression_statement" | "compound_statement" | "colon_block" | "if_statement" | "function_definition" | "namespace_definition"
+            | "namespace_name" | "case_statement" | "default_statement" | "switch_block"
+    )
 }
 
 /// dirname() of a path anchored at the file.
@@ -82,6 +92,9 @@ fn dirname_at(ups: u32, rest: &str) -> Val {
 impl<'t, 's> P<'t, 's> {
     fn t(&self, i: usize) -> &'s str {
         txt(self.a.n[i], self.s)
+    }
+    fn namespaced(&self) -> bool {
+        self.ns.as_deref() != Some("")
     }
     fn expr_of_parens(&self, mut i: usize) -> usize {
         while self.a.kind(i) == "parenthesized_expression" {
@@ -119,12 +132,14 @@ impl<'t, 's> P<'t, 's> {
         }
     }
     /// The global function a call names (lowercase), unless this file gives that name another meaning.
-    fn global_fn(&self, call: usize) -> Option<String> {
+    /// `certain`: nor may another file: an unqualified name inside a namespace is that namespace's
+    /// function when one exists anywhere.
+    fn global_fn(&self, call: usize, certain: bool) -> Option<String> {
         let f = self.a.field(call, "function")?;
-        let t = self.t(f).to_ascii_lowercase();
+        let t = || self.t(f).to_ascii_lowercase();
         match self.a.kind(f) {
-            "name" => (!self.shadow.contains(&t)).then_some(t),
-            "qualified_name" => t.strip_prefix('\\').filter(|x| !x.contains('\\')).map(String::from),
+            "name" => Some(t()).filter(|t| !self.shadow.contains(t) && !(certain && self.namespaced())),
+            "qualified_name" => t().strip_prefix('\\').filter(|x| !x.contains('\\')).map(String::from),
             _ => None,
         }
     }
@@ -161,7 +176,7 @@ impl<'t, 's> P<'t, 's> {
                     return Some(Val::At(if t.len() == 7 { 1 } else { 0 }, String::new()));
                 }
                 let bare = t.strip_prefix('\\').unwrap_or(t);
-                (bare == "DIRECTORY_SEPARATOR" && (t != bare || !self.shadow.contains("directory_separator"))).then(|| Val::Lit("/".into()))
+                (bare == "DIRECTORY_SEPARATOR" && (t != bare || !(self.namespaced() || self.shadow.contains("directory_separator")))).then(|| Val::Lit("/".into()))
             }
             "binary_expression" => {
                 let op = self.a.n[i].child_by_field_name("operator")?;
@@ -176,13 +191,13 @@ impl<'t, 's> P<'t, 's> {
                 })
             }
             "function_call_expression" => {
-                let f = self.global_fn(i)?;
+                let f = self.global_fn(i, true)?;
                 let args = self.args(i)?;
                 let Val::At(u, rest) = self.eval(*args.first()?, depth + 1)? else { return None };
                 match (f.as_str(), args.len()) {
                     ("dirname", 1) => Some(dirname_at(u, &rest)),
                     ("dirname", 2) => {
-                        let n: u32 = (self.a.kind(args[1]) == "integer").then(|| self.t(args[1]).parse().ok())??;
+                        let n: u32 = (self.a.kind(args[1]) == "integer").then(|| self.t(args[1])).filter(|t| !t.starts_with('0'))?.parse().ok()?; // 010 is octal
                         if !(1..=64).contains(&n) {
                             return None;
                         }
@@ -209,7 +224,10 @@ impl<'t, 's> P<'t, 's> {
     /// How a class written here is found: `local:C` (declared unconditionally, once, in this file) or `use:C`.
     fn class_key(&self, i: usize) -> Option<String> {
         let ns = self.ns.as_deref()?;
-        let t = self.t(i);
+        let t = match self.a.kind(i) {
+            "name" | "qualified_name" => self.t(i),
+            _ => return None,
+        };
         match self.a.kind(i) {
             "name" => {
                 if matches!(t.to_ascii_lowercase().as_str(), "self" | "static" | "parent") {
@@ -230,14 +248,14 @@ impl<'t, 's> P<'t, 's> {
     }
     /// The class whose method a closure-free position is in, when it is a plain class of this file.
     fn enclosing_class(&self, i: usize, need_this: bool) -> Option<String> {
-        let f = self.a.up(i, is_scope)?;
+        let f = Some(self.scope[i]).filter(|&f| f != NONE)?;
         if self.a.kind(f) != "method_declaration" {
             return None;
         }
         if need_this && self.a.children(f).iter().any(|&c| self.a.kind(c) == "static_modifier") {
             return None;
         }
-        let c = self.a.up(f, is_class_like)?;
+        let c = Some(self.class[f]).filter(|&c| c != NONE)?;
         if self.a.kind(c) != "class_declaration" {
             return None;
         }
@@ -255,7 +273,7 @@ impl<'t, 's> P<'t, 's> {
             "binary_expression" => {
                 // __NAMESPACE__ . '\f'
                 let (l, r) = (self.a.field(i, "left")?, self.a.field(i, "right")?);
-                if txt(self.a.n[i].child_by_field_name("operator")?, self.s) != "." || self.t(l) != "__NAMESPACE__" {
+                if txt(self.a.n[i].child_by_field_name("operator")?, self.s) != "." || self.a.kind(l) != "name" || self.t(l) != "__NAMESPACE__" {
                     return None;
                 }
                 self.callable_text(&format!("{ns}{}", self.lit(r)?), ns)
@@ -283,6 +301,9 @@ impl<'t, 's> P<'t, 's> {
                     "class_constant_access_expression" => {
                         let k = self.a.children(who);
                         let [c, n] = k[..] else { return None };
+                        if !matches!(self.a.kind(c), "name" | "qualified_name" | "relative_scope") || self.a.kind(n) != "name" {
+                            return None;
+                        }
                         if !self.t(n).eq_ignore_ascii_case("class") {
                             return None;
                         }
@@ -305,144 +326,184 @@ impl<'t, 's> P<'t, 's> {
         (n == ns && self.funcs.contains(base)).then(|| (base.to_string(), "=fn".to_string()))
     }
 
-    /// The variables of one scope certainly holding `new C()` at a `$v->m()` call: (call, variable, class key).
-    fn receivers(&self, scope: usize, out: &mut Vec<(usize, String, String)>) {
+    /// Every `$v->m()` call whose variable certainly holds `new C()`: (call, variable, class key).
+    /// One pass gathers each scope's variables and what may interfere, in source order; each call is
+    /// then answered by position (binary searches), so the cost is n log n.
+    fn receivers(&self, out: &mut Vec<(usize, String, String)>) {
         let a = &self.a;
-        let mut occ: HashMap<&str, Vec<usize>> = HashMap::new();
-        let mut captured: HashSet<&str> = HashSet::new();
-        let mut poison: Vec<usize> = Vec::new();
-        let mut calls: Vec<usize> = Vec::new();
-        let mut i = scope + 1;
-        while i < a.z[scope] {
+        let len = a.n.len();
+        #[derive(Default)]
+        struct Scope<'s> {
+            occ: HashMap<&'s str, Vec<usize>>,
+            captured: HashSet<&'s str>,
+            by_ref: HashSet<&'s str>,
+            /// includes, eval, extract: may write any variable here
+            poison: Vec<usize>,
+            /// file level only: whatever may run other code
+            effects: Vec<usize>,
+            bail: bool,
+        }
+        let mut scopes: HashMap<usize, Scope<'s>> = HashMap::new();
+        // the scope or class-like a node belongs to; the first that is no arrow function (one reads its
+        // surroundings' variables); inside its header (1 parameters, 2 `use`); inside `new class(…)` arguments
+        let mut home = vec![NONE; len];
+        let mut base = vec![NONE; len];
+        let mut head = vec![0u8; len];
+        let mut forced = vec![false; len];
+        // proper ancestors that are effects / loops; loops by how many contain them
+        let mut eff_depth = vec![0u32; len];
+        let mut loop_depth = vec![0u32; len];
+        let mut loops: Vec<Vec<usize>> = Vec::new();
+        for i in 0..len {
+            let p = a.p[i];
             let k = a.kind(i);
-            if is_scope(k) || is_class_like(k) {
-                // an arrow function reads everything, a closure what its `use` names
-                if matches!(k, "arrow_function" | "anonymous_function") {
-                    let within = if k == "arrow_function" { i..a.z[i] } else { a.children(i).into_iter().find(|&c| a.kind(c) == "anonymous_function_use_clause").map_or(0..0, |c| c..a.z[c]) };
-                    captured.extend(within.filter(|&x| a.kind(x) == "variable_name").map(|x| self.t(x)));
-                }
-                // `new class($g)`: the constructor may take it by reference
-                if k == "anonymous_class" {
-                    for c in a.children(i).into_iter().filter(|&c| a.kind(c) == "arguments") {
-                        captured.extend((c..a.z[c]).filter(|&x| a.kind(x) == "variable_name").map(|x| self.t(x)));
-                    }
-                }
-                i = a.z[i];
+            if p != NONE {
+                let pk = a.kind(p);
+                let opens = is_scope(pk) || is_class_like(pk);
+                let anon_args = pk == "anonymous_class" && k == "arguments";
+                home[i] = if opens && !anon_args { p } else { home[p] };
+                base[i] = if a.kind(home[i]) == "arrow_function" { base[home[i]] } else { home[i] };
+                head[i] = match k {
+                    "formal_parameters" if opens => 1,
+                    "anonymous_function_use_clause" if opens => 2,
+                    _ if opens => 0,
+                    _ => head[p],
+                };
+                forced[i] = anon_args || (forced[p] && !opens);
+                eff_depth[i] = eff_depth[p] + u32::from(is_effect(pk));
+                loop_depth[i] = loop_depth[p] + u32::from(is_loop(pk));
+            }
+            if is_loop(k) {
+                let d = loop_depth[i] as usize;
+                loops.resize(loops.len().max(d + 1), Vec::new());
+                loops[d].push(i);
+            }
+            let h = home[i];
+            if h == NONE || is_class_like(a.kind(h)) {
                 continue;
             }
             match k {
-                "goto_statement" | "named_label_statement" => return,
-                // both can create any variable in this scope, at any time
-                "dynamic_variable_name" => return,
-                "variable_name" => occ.entry(self.t(i)).or_default().push(i),
-                _ if is_include(k) => {
-                    poison.push(i);
-                    calls.push(i);
+                "goto_statement" | "named_label_statement" | "dynamic_variable_name" => scopes.entry(h).or_default().bail = true,
+                "variable_name" => {
+                    let v = self.t(i);
+                    match head[i] {
+                        // a parameter; its default cannot read variables
+                        1 => {
+                            let mut x = i;
+                            while a.parent_kind(x) != "formal_parameters" && a.p[x] != h {
+                                x = a.p[x];
+                            }
+                            if a.children(x).iter().any(|&c| matches!(a.kind(c), "reference_modifier" | "by_ref")) {
+                                scopes.entry(h).or_default().by_ref.insert(v);
+                            }
+                        }
+                        2 => {
+                            if a.parent_kind(i) == "by_ref" {
+                                scopes.entry(h).or_default().by_ref.insert(v);
+                            }
+                            let outer = base[h];
+                            if outer != NONE {
+                                scopes.entry(outer).or_default().captured.insert(v);
+                            }
+                        }
+                        _ if forced[i] || base[i] != h => {
+                            scopes.entry(base[i]).or_default().captured.insert(v);
+                        }
+                        _ => scopes.entry(h).or_default().occ.entry(v).or_default().push(i),
+                    }
                 }
-                _ if is_call(k) => {
-                    calls.push(i);
-                    if let Some(f) = a.field(i, "function").filter(|_| k == "function_call_expression") {
+                _ => {}
+            }
+            let writes_any = is_include(k)
+                || (k == "function_call_expression"
+                    && a.field(i, "function").filter(|&f| matches!(a.kind(f), "name" | "qualified_name")).is_some_and(|f| {
                         let n = self.t(f).to_ascii_lowercase();
-                        if matches!(n.rsplit('\\').next().unwrap_or(""), "eval" | "extract" | "parse_str" | "mb_parse_str") {
-                            poison.push(i);
-                        }
-                    }
-                }
-                _ => {}
+                        matches!(n.rsplit('\\').next().unwrap_or(""), "eval" | "extract" | "parse_str" | "mb_parse_str")
+                    }));
+            if writes_any {
+                scopes.entry(h).or_default().poison.push(i);
             }
-            i += 1;
-        }
-        // by-reference parameters and captures alias the variable to something outside
-        let mut by_ref: HashSet<&str> = HashSet::new();
-        for c in a.children(scope) {
-            match a.kind(c) {
-                "formal_parameters" => {
-                    for p in a.children(c) {
-                        let name = (p..a.z[p]).find(|&x| a.kind(x) == "variable_name");
-                        let refd = a.children(p).iter().any(|&x| matches!(a.kind(x), "reference_modifier" | "by_ref"));
-                        if let (Some(n), true) = (name, refd) {
-                            by_ref.insert(self.t(n));
-                        }
-                    }
-                }
-                "anonymous_function_use_clause" => {
-                    by_ref.extend((c..a.z[c]).filter(|&x| a.kind(x) == "variable_name" && a.parent_kind(x) == "by_ref").map(|x| self.t(x)));
-                }
-                _ => {}
+            if a.kind(h) == "program" && is_effect(k) {
+                scopes.entry(h).or_default().effects.push(i);
             }
         }
-        for (var, at) in occ {
-            if var == "$this" || captured.contains(var) || by_ref.contains(var) {
+        // how many of `v` (ascending) lie in lo..hi
+        let count = |v: &[usize], lo: usize, hi: usize| v.partition_point(|&x| x < hi).saturating_sub(v.partition_point(|&x| x < lo));
+        for (scope, sc) in &scopes {
+            if sc.bail {
                 continue;
             }
-            let mut write: Option<usize> = None;
-            let mut ok = true;
-            for &v in &at {
-                // parameters and `use` names are handled above
-                if a.up(v, |k| matches!(k, "formal_parameters" | "anonymous_function_use_clause")).is_some_and(|x| a.p[x] == scope) {
+            for (var, at) in &sc.occ {
+                if *var == "$this" || sc.captured.contains(var) || sc.by_ref.contains(var) {
                     continue;
                 }
-                let p = a.p[v];
-                let is = |f: &str| a.field(p, f) == Some(v);
-                match a.kind(p) {
-                    "assignment_expression" if is("left") && write.is_none() => write = Some(p),
-                    "assignment_expression" if is("right") => {}
-                    "member_call_expression" | "nullsafe_member_call_expression" | "member_access_expression" | "nullsafe_member_access_expression" if is("object") => {}
-                    "binary_expression" | "return_statement" | "encapsed_string" => {}
-                    _ => ok = false,
-                }
-            }
-            let Some(w) = write.filter(|_| ok) else { continue };
-            let stmt = a.p[w];
-            if a.kind(stmt) != "expression_statement" {
-                continue;
-            }
-            let block = a.p[stmt];
-            if !matches!(a.kind(block), "compound_statement" | "program" | "colon_block" | "case_statement" | "default_statement") {
-                continue;
-            }
-            let Some(new) = a.field(w, "right").filter(|&r| a.kind(r) == "object_creation_expression") else { continue };
-            let Some(class) = a.children(new).into_iter().find(|&c| a.kind(c) != "comment").and_then(|c| self.class_key(c)) else { continue };
-            let is_top = a.kind(scope) == "program";
-            for &v in &at {
-                let call = a.p[v];
-                if a.kind(call) != "member_call_expression" || a.field(call, "object") != Some(v) || a.field(call, "name").map_or(true, |n| a.kind(n) != "name") {
-                    continue;
-                }
-                if !a.within(call, block) || call < a.z[stmt] {
-                    continue;
-                }
-                // something that may run between the assignment and this call
-                let between = |e: usize| {
-                    if e == call || a.within(e, stmt) || (is_call(a.kind(e)) && a.within(call, e) && !poison.contains(&e)) {
-                        return false;
-                    }
-                    if e >= a.z[stmt] && e < call {
-                        return true;
-                    }
-                    let mut x = a.p[call];
-                    while x != NONE && x != block {
-                        if is_loop(a.kind(x)) && a.within(e, x) {
-                            return true;
+                let mut write: Option<usize> = None;
+                let mut ok = true;
+                for &v in at {
+                    let p = a.p[v];
+                    let is = |f: &str| a.field(p, f) == Some(v);
+                    match a.kind(p) {
+                        "assignment_expression" if is("left") && write.is_none() => write = Some(p),
+                        "assignment_expression" if is("right") => {}
+                        "member_call_expression" | "nullsafe_member_call_expression" | "member_access_expression" | "nullsafe_member_access_expression" if is("object") => {}
+                        "binary_expression" | "return_statement" | "encapsed_string" => {}
+                        _ => {
+                            ok = false;
+                            break;
                         }
-                        x = a.p[x];
                     }
-                    false
-                };
-                // at file level the variable is a global: any call may rebind it
-                if poison.iter().any(|&e| between(e)) || (is_top && calls.iter().any(|&e| between(e))) {
+                }
+                let Some(w) = write.filter(|_| ok) else { continue };
+                let stmt = a.p[w];
+                if a.kind(stmt) != "expression_statement" {
                     continue;
                 }
-                out.push((call, var.to_string(), class.clone()));
+                let block = a.p[stmt];
+                if !matches!(a.kind(block), "compound_statement" | "program" | "colon_block" | "case_statement" | "default_statement") {
+                    continue;
+                }
+                let Some(new) = a.field(w, "right").filter(|&r| a.kind(r) == "object_creation_expression") else { continue };
+                let Some(class) = a.children(new).into_iter().find(|&c| a.kind(c) != "comment").and_then(|c| self.class_key(c)) else { continue };
+                let is_top = a.kind(*scope) == "program";
+                let after = a.z[stmt];
+                for &v in at {
+                    let call = a.p[v];
+                    if a.kind(call) != "member_call_expression" || a.field(call, "object") != Some(v) || a.field(call, "name").map_or(true, |n| a.kind(n) != "name") {
+                        continue;
+                    }
+                    if !a.within(call, block) || call < after {
+                        continue;
+                    }
+                    // the outermost loop around the call that does not hold the assignment
+                    let d = loop_depth[block] as usize + usize::from(is_loop(a.kind(block)));
+                    let around = loops.get(d).and_then(|l| l[..l.partition_point(|&x| x < call)].last().copied()).filter(|&l| a.within(call, l));
+                    if count(&sc.poison, after, call) > 0 || around.is_some_and(|l| count(&sc.poison, l, a.z[l]) > 0) {
+                        continue;
+                    }
+                    // At file level the variable is a global: any code that runs in between may rebind it
+                    // (a loop runs the call itself again). What encloses the call runs after it.
+                    if is_top && (around.is_some() || count(&sc.effects, after, call) > (eff_depth[call] - eff_depth[block]) as usize - usize::from(is_effect(a.kind(block)))) {
+                        continue;
+                    }
+                    out.push((call, var.to_string(), class.clone()));
+                }
             }
         }
     }
 }
 
 pub fn facts(root: Node, s: &[u8]) -> Facts {
-    let mut p = P { a: Arena::new(root), s, ns: Some(String::new()), shadow: HashSet::new(), uses: HashSet::new(), classes: HashSet::new(), funcs: HashSet::new() };
+    let mut p = P { a: Arena::new(root), s, scope: vec![], class: vec![], ns: Some(String::new()), shadow: HashSet::new(), uses: HashSet::new(), classes: HashSet::new(), funcs: HashSet::new() };
     let mut out = Facts::default();
     let len = p.a.n.len();
+    (p.scope, p.class) = (vec![NONE; len], vec![NONE; len]);
+    for i in 1..len {
+        let up = p.a.p[i];
+        if up != NONE {
+            p.scope[i] = if is_scope(p.a.kind(up)) { up } else { p.scope[up] };
+            p.class[i] = if is_class_like(p.a.kind(up)) { up } else { p.class[up] };
+        }
+    }
     // names
     let mut n_ns = 0;
     let mut count: HashMap<(bool, String), (usize, bool)> = HashMap::new();
@@ -524,7 +585,7 @@ pub fn facts(root: Node, s: &[u8]) -> Facts {
                 if let Some(f) = f.filter(|&f| p.a.kind(f) == "name" && p.ns.is_some() && p.funcs.contains(p.t(f))) {
                     out.binds.push((range.0, p.t(f).to_string(), "=fn".into()));
                 }
-            } else if let Some(n) = p.global_fn(i) {
+            } else if let Some(n) = p.global_fn(i, false) {
                 if let Some(&(_, pos)) = CALLABLE_ARG.iter().find(|x| x.0 == n) {
                     if let Some((name, of)) = p.args(i).and_then(|v| v.get(pos).copied()).and_then(|x| p.callable(x)) {
                         out.binds.push((range.0, name, of));
@@ -532,10 +593,8 @@ pub fn facts(root: Node, s: &[u8]) -> Facts {
                 }
             }
         }
-        if is_scope(k) {
-            p.receivers(i, &mut sites);
-        }
     }
+    p.receivers(&mut sites);
     // One bind answers for its variable on its line: only when every such call there agrees.
     let breaks: Vec<usize> = s.iter().enumerate().filter(|x| *x.1 == b'\n').map(|x| x.0).collect();
     let line = |b: usize| breaks.partition_point(|&x| x < b);
@@ -564,4 +623,72 @@ pub fn facts(root: Node, s: &[u8]) -> Facts {
         out.binds.extend(v);
     }
     out
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Time of `f` at n and 4n (the best of several, so a busy machine only ever hides a ratio): linear
+    /// is 4, n log n under 5, quadratic 16.
+    pub fn scales(what: &str, n: usize, f: &dyn Fn(usize) -> Box<dyn Fn()>) {
+        let (one, four) = (f(n), f(4 * n));
+        let (mut a, mut b) = (f64::MAX, f64::MAX);
+        let time = |g: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            g();
+            t.elapsed().as_secs_f64()
+        };
+        for _ in 0..8 {
+            a = a.min(time(&*one));
+            b = b.min(time(&*four));
+            if b / a < 7.0 {
+                return;
+            }
+        }
+        panic!("{what}: {:.1} ms at {n}, {:.1} ms at {} — x{:.1} for 4x the input", a * 1e3, b * 1e3, 4 * n, b / a);
+    }
+
+    pub fn scales_on(what: &str, lang: tree_sitter::Language, n: usize, text: &dyn Fn(usize) -> String, pass: fn(Node, &[u8])) {
+        scales(what, n, &|n| {
+            let mut p = tree_sitter::Parser::new();
+            p.set_language(&lang).unwrap();
+            let src = text(n);
+            let tree = p.parse(&src, None).unwrap();
+            Box::new(move || pass(tree.root_node(), src.as_bytes()))
+        });
+    }
+
+    #[test]
+    fn php_passes_scale() {
+        let each = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<String>();
+        let g = "<?php\nclass G { function run() {} }\n";
+        let cases: Vec<(&str, Box<dyn Fn(usize) -> String>)> = vec![
+            ("top-level new/run", Box::new(move |n| format!("{g}{}", each(n, &|i| format!("$g{i} = new G(); $g{i}->run();\n"))))),
+            ("includes", Box::new(move |n| format!("{g}function t() {{ {} }}", each(n, &|i| format!("include 'x{i}.php'; $g{i} = new G(); $g{i}->run();\n"))))),
+            ("one variable", Box::new(move |n| format!("{g}function t() {{ $g = new G(); {} }}", "$g->run();\n".repeat(n)))),
+            ("one variable, top level", Box::new(move |n| format!("{g}$g = new G(); {}", "$g->run();\n".repeat(n)))),
+            ("calls in a loop", Box::new(move |n| format!("{g}function t() {{ $g = new G(); while (c()) {{ {} }} }}", "$g->run(); f(); include $x;\n".repeat(n)))),
+            ("many loops", Box::new(move |n| format!("{g}function t() {{ $g = new G(); {} }}", "while ($x) { $g->run(); }\n".repeat(n)))),
+            ("nested loops", Box::new(move |n| format!("{g}function t() {{ {} {}{} }}", each(n, &|i| format!("$g{i} = new G();")), each(n, &|i| format!("while ($x) {{ $g{i}->run();")), "}".repeat(n)))),
+            ("nested blocks", Box::new(move |n| format!("{g}function t() {{ $g = new G(); {}{} }}", "if ($x) { $g->run();".repeat(n), "}".repeat(n)))),
+            ("long concatenation", Box::new(|n| format!("<?php\nfunction t($v) {{ $s = {}'x'; }}", "$v . ".repeat(n)))),
+            ("long include path", Box::new(|n| format!("<?php\nrequire __DIR__ {};", ". '/a'".repeat(n)))),
+            ("nested includes", Box::new(|n| format!("<?php\n{}1{};", "include (__DIR__ . ".repeat(n), ")".repeat(n)))),
+            ("nested dirname", Box::new(|n| format!("<?php\nrequire {}__FILE__{};", "dirname(".repeat(n), ")".repeat(n)))),
+            ("nested arrows", Box::new(|n| format!("<?php\n$f = {}1{};", "fn($a) => [$b, ".repeat(n), "]".repeat(n)))),
+            ("nested closures", Box::new(move |n| format!("{g}$f = {}1{};", "function () use ($x) { $g = new G(); $g->run(); return ".repeat(n), "; }".repeat(n)))),
+            ("callables in a concatenation", Box::new(|n| format!("<?php\nclass C {{ function m() {{ return {}1; }} }}", "add_action('i', [$this, 'm']) . ".repeat(n)))),
+            ("nested callables", Box::new(|n| format!("<?php\n$x = {}1{};", "array_map(1 . ".repeat(n), ")".repeat(n)))),
+            ("call chain", Box::new(|n| format!("<?php\n$x = f{};", "()".repeat(n)))),
+            ("many callables", Box::new(move |n| format!("<?php\n{}{}", each(n, &|i| format!("function f{i}() {{}}\n")), each(n, &|i| format!("add_action('i', 'f{i}');\n"))))),
+            ("many parameters", Box::new(move |n| format!("<?php\nfunction t({}) {{}}", each(n, &|i| format!("&$a{i}, "))))),
+            ("calls on one line", Box::new(move |n| format!("{g}function t() {{ $g = new G(); {} }}", "$g->run();".repeat(n)))),
+        ];
+        for (what, text) in cases {
+            scales_on(what, tree_sitter_php::LANGUAGE_PHP.into(), 2500, &*text, |r, s| {
+                facts(r, s);
+            });
+        }
+    }
 }

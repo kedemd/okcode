@@ -113,6 +113,61 @@ struct Ctx<'a> {
     defined: Option<&'a dyn Fn(&str) -> bool>,
     /// per file: exported name → the function it certainly is (see `exports_in`)
     exports: &'a HashMap<String, HashMap<String, String>>,
+    /// per file, built when first asked: its symbols by path (`only`, `php_method`)
+    index: std::cell::RefCell<HashMap<String, std::rc::Rc<PathIndex>>>,
+}
+
+/// A file's symbols by path: how many share it and whether all are top-level, the first one's kind and position.
+type PathIndex = HashMap<String, (usize, bool, String, usize)>;
+
+/// The innermost symbol on each line, for a file asked about many lines (`owner_of`, which scans).
+struct Owners(Vec<usize>);
+impl Owners {
+    fn new(f: &FileRecord, last: i64) -> Owners {
+        let mut at: Vec<(i64, usize, i64)> = Vec::new();
+        for (i, s) in f.symbols.iter().enumerate() {
+            if let (Some(a), Some(b)) = (s.line_start(), s.line_end()) {
+                let (a, b) = (a as i64, b as i64);
+                at.push((b - a, i, a));
+            }
+        }
+        at.sort();
+        let n = last.max(0) as usize + 1;
+        let mut own = vec![usize::MAX; n];
+        // next line not painted yet (path-compressed), so every line is painted once
+        let mut next: Vec<usize> = (0..=n).collect();
+        for (span, i, a) in at {
+            let (lo, hi) = (a.max(0) as usize, (a + span).min(last));
+            let mut l = lo.min(n);
+            loop {
+                let mut r = l;
+                while next[r] != r {
+                    next[r] = next[next[r]];
+                    r = next[r];
+                }
+                if r >= n || r as i64 > hi {
+                    break;
+                }
+                own[r] = i;
+                next[r] = r + 1;
+                l = r + 1;
+            }
+        }
+        Owners(own)
+    }
+    fn of<'f>(&self, f: &'f FileRecord, line: i64) -> Option<&'f Sym> {
+        let i = *self.0.get(usize::try_from(line).ok()?)?;
+        f.symbols.get(i)
+    }
+}
+
+/// A file's `bind` references by name.
+#[derive(Default)]
+struct Binds {
+    /// `x = new C()`: name → (line, class)
+    locals: HashMap<String, Vec<(i64, String)>>,
+    /// PHP: (`$g`, line of a `$g->…()`) → class key
+    php: HashMap<(String, i64), String>,
 }
 
 /// A `bind` reference that is an extractor's proven fact, not a local's class: its `of` without the `=`.
@@ -142,13 +197,33 @@ fn sym_path(s: &Sym) -> String {
 }
 
 impl<'a> Ctx<'a> {
+    fn paths(&self, rel: &str) -> Option<std::rc::Rc<PathIndex>> {
+        if let Some(x) = self.index.borrow().get(rel) {
+            return Some(x.clone());
+        }
+        let mut m: PathIndex = HashMap::new();
+        for (i, s) in self.files.get(rel)?.symbols.iter().enumerate() {
+            let e = m.entry(sym_path(s)).or_insert_with(|| (0, true, s.kind().unwrap_or("").to_string(), i));
+            e.0 += 1;
+            e.1 &= is_top(s);
+        }
+        let m = std::rc::Rc::new(m);
+        self.index.borrow_mut().insert(rel.to_string(), m.clone());
+        Some(m)
+    }
     fn top_def(&self, rel: &str, name: &str) -> Option<&'a Sym> {
-        self.files.get(rel)?.symbols.iter().find(|s| is_top(s) && s.name() == Some(name))
+        let f = self.files.get(rel)?;
+        // a top-level symbol's path is its name (any other shape is found by looking)
+        match self.paths(rel)?.get(name) {
+            Some(&(_, true, _, i)) if f.symbols[i].name() == Some(name) => Some(&f.symbols[i]),
+            None if !name.contains('.') => None,
+            _ => f.symbols.iter().find(|s| is_top(s) && s.name() == Some(name)),
+        }
     }
     /// `class.name` in `rel` (a method or static member).
     fn member(&self, rel: &str, class: &str, name: &str) -> Option<String> {
         let want = format!("{class}.{name}");
-        self.files.get(rel)?.symbols.iter().find(|s| sym_path(s) == want).map(|_| want)
+        self.paths(rel)?.contains_key(&want).then_some(want)
     }
 
     /// What the local name `local` is bound to by this file's imports: Some((target rel or "" when the
@@ -205,8 +280,7 @@ impl<'a> Ctx<'a> {
         self.exported(&to, &imported)
     }
 
-    fn resolve(&self, f: &FileRecord, name: &str, line: i64, recv: Option<&str>, binds: &[(String, i64, String)]) -> Resolved {
-        let owner = owner_of(f, line);
+    fn resolve(&self, f: &FileRecord, name: &str, line: i64, recv: Option<&str>, binds: &Binds, owner: Option<&Sym>) -> Resolved {
         match recv {
             Some(r) if f.lang == "php" && !r.starts_with('$') => ("ambiguous", "receiver", None),
             None => {
@@ -264,8 +338,8 @@ impl<'a> Ctx<'a> {
                 }
                 // PHP: the extractor decides per call site which class `$g` holds, or nothing does
                 if f.lang == "php" {
-                    let class = binds.iter().find(|(n, l, of)| n == r && *l == line && of.starts_with("=new:"));
-                    return match class.and_then(|(_, _, of)| self.php_method(f, &of[5..], name)) {
+                    let class = binds.php.get(&(r.to_string(), line));
+                    return match class.and_then(|key| self.php_method(f, key, name)) {
                         Some(t) => ("resolved", "new", Some(t)),
                         None => ("ambiguous", "receiver", None),
                     };
@@ -278,8 +352,8 @@ impl<'a> Ctx<'a> {
                 }
                 // a local bound by `x = new C()` / `x = C()` earlier in the same function
                 let (lo, hi) = owner.map_or((1, line), |o| (o.line_start().unwrap_or(1.0) as i64, line));
-                let bound = binds.iter().filter(|(n, l, of)| n == r && *l >= lo && *l <= hi && !of.starts_with('=')).max_by_key(|(_, l, _)| *l);
-                if let Some((_, _, class)) = bound {
+                let bound = binds.locals.get(r).into_iter().flatten().filter(|(l, _)| *l >= lo && *l <= hi).max_by_key(|(l, _)| *l);
+                if let Some((_, class)) = bound {
                     if let Some((cr, cp)) = self.class_seen_from(&f.rel, class) {
                         if let Some(p) = self.member(&cr, &cp, name) {
                             return ("resolved", "new", Some(format!("{cr}#{p}")));
@@ -327,9 +401,9 @@ impl<'a> Ctx<'a> {
 
     /// The one top-level symbol `name` of `rel`, when it is a `kind`.
     fn only(&self, rel: &str, name: &str, kind: &str) -> Option<String> {
-        let mut it = self.files.get(rel)?.symbols.iter().filter(|s| is_top(s) && s.name() == Some(name));
-        let s = it.next().filter(|s| s.kind() == Some(kind))?;
-        it.next().is_none().then(|| sym_path(s))
+        let ix = self.paths(rel)?;
+        let (n, top, k, _) = ix.get(name)?;
+        (*n == 1 && *top && k == kind).then(|| name.to_string())
     }
 
     /// PHP: the method `name` the class itself declares; `key` = `local:C` (this file) or `use:C` (an alias).
@@ -356,14 +430,14 @@ impl<'a> Ctx<'a> {
         };
         let class = self.only(&rel, &class, "class")?;
         let want = format!("{class}.{name}");
-        let mut it = self.files.get(&rel)?.symbols.iter().filter(|s| sym_path(s) == want);
-        it.next().filter(|s| s.kind() == Some("method"))?;
-        it.next().is_none().then(|| format!("{rel}#{want}"))
+        let ix = self.paths(&rel)?;
+        let (n, _, k, _) = ix.get(&want)?;
+        (*n == 1 && k == "method").then(|| format!("{rel}#{want}"))
     }
 
     /// A function passed as a value (`fact` as the extractor wrote it): (status, via, target), or None
     /// when nothing here can ever be it.
-    fn resolve_value(&self, f: &FileRecord, name: &str, fact: &str) -> Option<Resolved> {
+    fn resolve_value(&self, f: &FileRecord, name: &str, fact: &str, by_from: &HashMap<&str, Vec<&Edge>>) -> Option<Resolved> {
         if fact == "fn" {
             return Some(("resolved", "local", Some(format!("{}#{}", f.rel, self.only(&f.rel, name, "function")?))));
         }
@@ -378,7 +452,7 @@ impl<'a> Ctx<'a> {
             None => ("module", name, fact.strip_prefix("mod:")?),
         };
         let mut to: Option<&str> = None;
-        for e in self.edges.imports_of(&f.rel).iter().filter(|e| !e.reexport && !e.to.is_empty() && e.from.as_deref() == Some(from)) {
+        for e in by_from.get(from).into_iter().flatten() {
             // Python: `from pkg import name` may name a submodule (no edge name); `import m` is its own kind
             if f.lang == "python" && (via == "module") != (e.kind.as_deref() == Some("modimport")) {
                 continue;
@@ -402,11 +476,25 @@ impl<'a> Ctx<'a> {
     /// Every link row of one file, from its call sites and supertypes (`refs`: the record's own when
     /// freshly parsed, else the stored ones).
     fn rows_of(&self, f: &FileRecord, refs: Vec<Value>) -> Vec<Value> {
-        let binds: Vec<(String, i64, String)> = refs
-            .iter()
-            .filter(|r| r.get("kind").and_then(Value::as_str) == Some("bind"))
-            .filter_map(|r| Some((r.get("name")?.as_str()?.to_string(), r.get("line")?.as_i64()?, r.get("of")?.as_str()?.to_string())))
-            .collect();
+        let mut binds = Binds::default();
+        for r in refs.iter().filter(|r| r.get("kind").and_then(Value::as_str) == Some("bind")) {
+            let (Some(n), Some(l), Some(of)) = (r.get("name").and_then(Value::as_str), r.get("line").and_then(Value::as_i64), r.get("of").and_then(Value::as_str)) else { continue };
+            match of.strip_prefix('=') {
+                None => binds.locals.entry(n.to_string()).or_default().push((l, of.to_string())),
+                Some(x) => {
+                    if let Some(key) = x.strip_prefix("new:") {
+                        binds.php.entry((n.to_string(), l)).or_insert_with(|| key.to_string());
+                    }
+                }
+            }
+        }
+        let last = refs.iter().filter_map(|r| r.get("line").and_then(Value::as_i64)).max().unwrap_or(0).min(10_000_000);
+        let owners = Owners::new(f, last);
+        // edges by specifier, for the value references
+        let mut by_from: HashMap<&str, Vec<&Edge>> = HashMap::new();
+        for e in self.edges.imports_of(&f.rel).iter().filter(|e| !e.reexport && !e.to.is_empty()) {
+            by_from.entry(e.from.as_deref().unwrap_or("")).or_default().push(e);
+        }
         // One row per (kind, caller, name, target, status, via, receiver), its lines listed: a function
         // that calls the same thing many times is one row (sites = lines.len()). An `extends` row's
         // caller is the subtype.
@@ -423,8 +511,8 @@ impl<'a> Ctx<'a> {
             let (Some(name), Some(line)) = (r.get("name").and_then(Value::as_str), r.get("line").and_then(Value::as_i64)) else { continue };
             let recv = r.get("recv").and_then(Value::as_str);
             if kind == "value" {
-                if let Some((st, via, t)) = self.resolve_value(f, name, fact.unwrap_or("")) {
-                    let caller = owner_of(f, line).map(sym_path);
+                if let Some((st, via, t)) = self.resolve_value(f, name, fact.unwrap_or(""), &by_from) {
+                    let caller = owners.of(f, line).map(sym_path);
                     groups.entry((kind, caller, format!("&{name}"), t, st, via, None)).or_default().push(line);
                 }
                 continue;
@@ -433,8 +521,8 @@ impl<'a> Ctx<'a> {
                 let (st, via, t) = self.resolve_type(f, name, recv);
                 (st, via, t, r.get("of").and_then(Value::as_str).map(|of| subtype_path(f, of, line)))
             } else {
-                let (st, via, t) = self.resolve(f, name, line, recv, &binds);
-                (st, via, t, owner_of(f, line).map(sym_path))
+                let (st, via, t) = self.resolve(f, name, line, recv, &binds, owners.of(f, line));
+                (st, via, t, owners.of(f, line).map(sym_path))
             };
             groups.entry((kind, caller, name.to_string(), target, status, via, recv.map(String::from))).or_default().push(line);
         }
@@ -857,9 +945,10 @@ impl Workspace {
             // value reference into a file whose bytes changed resolve again. (An analyser upgrade brings
             // every file of the language here by itself.)
             let analyser = |v: &str| v.split_once('|').map(|x| x.1.to_string());
+            let moved_set: HashSet<&String> = moved.iter().collect();
             let edited: Vec<&String> = dirty
                 .iter()
-                .filter(|r| !moved.contains(r))
+                .filter(|r| !moved_set.contains(r))
                 .filter(|r| matches!((done.get(*r), cur.get(*r)), (Some(d), Some(c)) if analyser(&d.0) == analyser(&c.0)))
                 .collect();
             for rel in edited {
@@ -1032,7 +1121,7 @@ impl Workspace {
                 }
                 self.ensure_file_symbols(&need)?;
                 let ix = self.read_ix();
-                let ctx = Ctx { files: &ix.files, edges: &edges, defined: Some(&defined), exports: &exports };
+                let ctx = Ctx { files: &ix.files, edges: &edges, defined: Some(&defined), exports: &exports, index: Default::default() };
                 let out = chunk
                     .iter()
                     .filter(|rel| !is_doc(rel))
@@ -1530,7 +1619,7 @@ mod tests {
         let rows: Vec<_> = ix.values().map(crate::workspace::graph::file_row).collect();
         edges.ensure(&rows, 1);
         let exports: HashMap<String, HashMap<String, String>> = ix.values().map(|f| (f.rel.clone(), exports_in(&refs_in(f)))).collect();
-        let ctx = Ctx { files: &ix, edges: &edges, defined: None, exports: &exports };
+        let ctx = Ctx { files: &ix, edges: &edges, defined: None, exports: &exports, index: Default::default() };
         let mut out = Vec::new();
         for f in ix.values() {
             for r in expand_all(ctx.rows_of(f, refs_in(f))).into_iter().filter(|r| r["kind"] == kind) {
@@ -1609,6 +1698,9 @@ mod tests {
             assert_eq!(php_calls(body), ["a.php#t → a.php#Guarded.run"], "{body}");
         }
         assert_eq!(php_calls("$g = new Guarded();\n$g->run();"), ["a.php# → a.php#Guarded.run"]);
+        for body in ["$g = new Guarded(); /* c */ if ($x) { echo 'a' . $g->run(); }", "$g = new Guarded(); f($g->run());"] {
+            assert!(php_calls(body).contains(&"a.php# → a.php#Guarded.run".to_string()), "{body}");
+        }
         assert_eq!(php_calls("function t() { $g = new Guarded(); $g->run(); $g->stop(); }"), ["a.php#t → a.php#Guarded.run", "a.php#t → a.php#Guarded.stop"]);
     }
 
@@ -1652,6 +1744,16 @@ mod tests {
             "$g = new Guarded(); rebind(); $g->run();",
             "$g = new Guarded(); require 'x.php'; $g->run();",
             "while (1) { $g->run(); $g = new Guarded(); }",
+            "$g = new Guarded(); echo $o; $g->run();",
+            "$g = new Guarded(); $x = \"a$o\"; $g->run();",
+            "$g = new Guarded(); $o . 'x'; $g->run();",
+            "$g = new Guarded(); $o->p; $g->run();",
+            "$g = new Guarded(); (string) $o; $g->run();",
+            "$g = new Guarded(); $o['k']; $g->run();",
+            "$g = new Guarded(); $old = null; $g->run();",
+            "$g = new Guarded(); foreach ($o as $v) {} $g->run();",
+            "$g = new Guarded(); while ($x) { $g->run(); }",
+            "$g = new Guarded(); while ($x) { echo $g->run(); }",
         ] {
             assert_eq!(php_calls(body), Vec::<String>::new(), "{body}");
         }
@@ -1681,7 +1783,7 @@ mod tests {
     /// The include edges of `main` in a small workspace.
     fn includes(main: &str, body: &str) -> Vec<String> {
         let mut rows: Vec<FileRecord> = Vec::new();
-        for (rel, text) in [(main, body), ("inc/x.php", "<?php"), ("p/inc/x.php", "<?php"), ("p/x.php", "<?php"), ("x.php", "<?php"), ("px.php", "<?php")] {
+        for (rel, text) in [(main, body), ("inc/x.php", "<?php"), ("p/inc/x.php", "<?php"), ("p/x.php", "<?php"), ("p/inc/only.php", "<?php"), ("x.php", "<?php"), ("px.php", "<?php")] {
             if rows.iter().any(|r| r.rel == rel) {
                 continue;
             }
@@ -1701,9 +1803,9 @@ mod tests {
     #[test]
     fn php_includes() {
         for (e, want) in [
-            ("'inc/x.php'", "p/inc/x.php"),
-            ("'inc' . '/x.php'", "p/inc/x.php"),
-            ("('inc/x.php')", "p/inc/x.php"),
+            ("'inc/only.php'", "p/inc/only.php"),
+            ("'inc' . '/only.php'", "p/inc/only.php"),
+            ("('./inc/only.php')", "p/inc/only.php"),
             ("'../inc/x.php'", "inc/x.php"),
             ("__DIR__ . '/x.php'", "p/x.php"),
             ("(__DIR__) . ('/inc' . \"/x.php\")", "p/inc/x.php"),
@@ -1734,6 +1836,10 @@ mod tests {
             "__DIR__ . '/../../p/x.php'",
             "'../../x.php'",
             "'/x.php'",
+            "'inc/x.php'", // the root has inc/x.php too: include_path decides
+            "'./x.php'",
+            "dirname(__DIR__, 01) . '/x.php'",
+            "dirname(__DIR__, 0x1) . '/x.php'",
             "dirname(__DIR__, 2) . '/x.php'",
             "dirname(__DIR__, 3) . '/p/x.php'",
             "dirname(__DIR__, $n) . '/x.php'",
@@ -1759,6 +1865,10 @@ mod tests {
         // the name means something else in this file
         assert_eq!(includes("p/m.php", "<?php\nnamespace N;\nfunction dirname($x) { return '/'; }\nrequire dirname(__FILE__) . '/x.php';\n"), Vec::<String>::new());
         assert_eq!(includes("p/m.php", "<?php\nuse function N\\dirname;\nrequire dirname(__FILE__) . '/x.php';\n"), Vec::<String>::new());
+        for (e, want) in [("dirname(__FILE__)", false), ("plugin_dir_path(__FILE__)", false), ("__DIR__ . DIRECTORY_SEPARATOR", false), ("__DIR__", true), ("\\dirname(__FILE__)", true), ("__DIR__ . \\DIRECTORY_SEPARATOR", true)] {
+            let got = includes("p/m.php", &format!("<?php\nnamespace N;\nrequire {e} . '/x.php';\n"));
+            assert_eq!(got.len(), usize::from(want), "in a namespace: {e}");
+        }
         // a file at the root: its own directory has no name here
         assert_eq!(includes("m.php", "<?php\nrequire __DIR__ . '/x.php';\n"), ["x.php"]);
         assert_eq!(includes("m.php", "<?php\nrequire __DIR__ . 'x.php';\n"), Vec::<String>::new());
@@ -1843,12 +1953,77 @@ mod tests {
             "import pkg.m as mm\ndef t(mm):\n    apply(mm.target)\n",
             "from pkg.m import target\ndef t():\n    apply(x.target)\n    apply(target())\n    apply(*target)\n    apply(target.x)\n",
             "class K: pass\ndef t():\n    apply(K)\n",
+            "def target(): pass\nvars()['target'] = 1\ndef t():\n    apply(target)\n",
+            "def target(): pass\nlocals()['target'] = 1\ndef t():\n    apply(target)\n",
+            "def target(): pass\neval(x)\ndef t():\n    apply(target)\n",
+            "def target(): pass\nsetattr(sys.modules[__name__], 'target', 1)\ndef t():\n    apply(target)\n",
+            "def target(): pass\nsys.modules[__name__].target = 1\ndef t():\n    apply(target)\n",
+            "import pkg.m as mm\nsetattr(mm, 'target', 1)\ndef t():\n    apply(mm.target)\n",
             "from pkg.m import target\ndef t(:\n    apply(target)\n",
         ] {
             assert_eq!(v(body), Vec::<String>::new(), "{body}");
         }
         // an import inside another function must not lend its module to the module-level name
         assert_eq!(v("from ext import target\ndef u():\n    from pkg.n import target\ndef t():\n    apply(target)\n"), Vec::<String>::new());
+    }
+
+    /// rows_of at n and 4n: linear is 4, quadratic 16.
+    #[test]
+    fn rows_scale() {
+        // records built directly: extraction has its own costs
+        let sym = |p: &str, kind: &str, a: usize, b: usize| json!({ "name": p.rsplit('.').next(), "path": p, "kind": kind, "lineStart": a, "lineEnd": b, "parent": p.rsplit_once('.').map(|x| x.0) });
+        let record = |rel: &str, lang: &str, n: usize| {
+            let mut syms: Vec<Value> = (0..n).map(|i| sym(&format!("f{i}"), "function", i + 1, i + 1)).collect();
+            let mut refs: Vec<Value> = Vec::new();
+            for i in 0..n {
+                if lang == "php" {
+                    syms.push(sym(&format!("C{i}"), "class", n + i + 1, n + i + 1));
+                    syms.push(sym(&format!("C{i}.run"), "method", n + i + 1, n + i + 1));
+                    refs.push(json!({ "kind": "call", "name": "run", "line": i + 1, "recv": format!("$g{i}") }));
+                    refs.push(json!({ "kind": "bind", "name": format!("$g{i}"), "line": i + 1, "of": format!("=new:local:C{i}") }));
+                    refs.push(json!({ "kind": "bind", "name": "run", "line": i + 1, "of": format!("=fn:local:C{i}") }));
+                } else {
+                    refs.push(json!({ "kind": "call", "name": "run", "line": i + 1, "recv": format!("x{i}") }));
+                    refs.push(json!({ "kind": "bind", "name": format!("x{i}"), "line": i + 1, "of": format!("f{i}") }));
+                    refs.push(json!({ "kind": "call", "name": format!("f{i}"), "line": i + 1 }));
+                    refs.push(json!({ "kind": "bind", "name": format!("u{i}"), "line": i + 1, "of": format!("=use:u{i}:./m{i}") }));
+                }
+                refs.push(json!({ "kind": "bind", "name": format!("f{i}"), "line": i + 1, "of": "=fn" }));
+            }
+            (FileRecord::from_value(rel, json!({ "lang": lang, "symbols": syms })), refs)
+        };
+        for lang in ["php", "javascript", "python"] {
+            let time = |n: usize| {
+                let (f, refs) = record("a.x", lang, n);
+                let mut ix: indexmap::IndexMap<String, FileRecord> = indexmap::IndexMap::new();
+                ix.insert("a.x".into(), f);
+                let edges: HashMap<String, Vec<Edge>> = HashMap::new();
+                let exports = HashMap::new();
+                (0..5)
+                    .map(|_| {
+                        let ctx = Ctx { files: &ix, edges: &edges, defined: None, exports: &exports, index: Default::default() };
+                        let r = refs.clone();
+                        let t = std::time::Instant::now();
+                        ctx.rows_of(&ix["a.x"], r);
+                        t.elapsed().as_secs_f64()
+                    })
+                    .fold(f64::MAX, f64::min)
+            };
+            let ratio = (0..3).map(|_| time(10_000) / time(2500)).fold(f64::MAX, f64::min);
+            assert!(ratio < 8.0, "{lang}: x{ratio:.1} for 4x the input");
+        }
+    }
+
+    /// The painted owners are exactly what owner_of answers.
+    #[test]
+    fn owners_match() {
+        let spans = [(1, 50), (2, 10), (2, 10), (5, 5), (8, 20), (30, 29), (49, 60), (70, 71)];
+        let syms: Vec<Value> = spans.iter().enumerate().map(|(i, (a, b))| json!({ "name": format!("s{i}"), "path": format!("s{i}"), "lineStart": a, "lineEnd": b })).collect();
+        let f = FileRecord::from_value("a.x", json!({ "symbols": syms }));
+        let o = Owners::new(&f, 80);
+        for l in 0..=80 {
+            assert_eq!(o.of(&f, l).and_then(Sym::path), owner_of(&f, l).and_then(Sym::path), "line {l}");
+        }
     }
 
     #[test]
@@ -1905,6 +2080,13 @@ mod tests {
                 "const { target } = require('./spread');\nfunction t() { apply(target); }\n",
                 "let { target } = require('./cjs');\ntarget = 1;\nfunction t() { apply(target); }\n",
                 "function u() { const { target } = require('./cjs'); }\nfunction t() { apply(target); }\n",
+                "function target() {}\nglobalThis.target = 1;\nfunction t() { apply(target); }\n",
+                "function target() {}\nwindow['target'] = 1;\nfunction t() { apply(target); }\n",
+                "function target() {}\nwindow[k] = 1;\nfunction t() { apply(target); }\n",
+                "function target() {}\nObject.assign(globalThis, x);\nfunction t() { apply(target); }\n",
+                "function target() {}\nnew Function('x')();\nfunction t() { apply(target); }\n",
+                "require('./cjs').target = 1;\nconst { target } = require('./cjs');\nfunction t() { apply(target); }\n",
+                "const m = require('./cjs');\nm.target = 1;\nconst { target } = require('./cjs');\nfunction t() { apply(target); }\n",
                 "function require() {}\nconst { target } = require('./cjs');\nfunction t() { apply(target); }\n",
             ] {
                 assert_eq!(v(body), Vec::<String>::new(), "{main}: {body}");

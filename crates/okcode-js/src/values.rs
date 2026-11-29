@@ -24,6 +24,12 @@ struct Vals<'x> {
     facts: HashMap<SymbolId, Fact>,
     out: Vec<(Span, String, String)>,
     with: bool,
+    /// `const m = require('x')`
+    mods: HashMap<SymbolId, String>,
+    /// global object properties assigned (None: some unknown one)
+    globals: Vec<Option<String>>,
+    /// properties of a required module assigned: (from, name or None)
+    patched: Vec<(String, Option<String>)>,
 }
 
 /// The file-level binding of `id`, when nothing redeclares or assigns it.
@@ -48,6 +54,11 @@ impl<'x> Vals<'x> {
                         self.facts.insert(s, Fact::Local(d.span));
                     }
                 }
+                (BindingPattern::BindingIdentifier(id), Some(e)) => {
+                    if let (Some(m), Some(s)) = (self.required(e), id.symbol_id.get()) {
+                        self.mods.insert(s, m);
+                    }
+                }
                 // const { a, b: c } = require('x')
                 (BindingPattern::ObjectPattern(o), Some(Expression::CallExpression(c))) => {
                     let Expression::Identifier(callee) = &c.callee else { continue };
@@ -63,6 +74,33 @@ impl<'x> Vals<'x> {
                 }
                 _ => {}
             }
+        }
+    }
+    fn free(&self, id: &IdentifierReference) -> bool {
+        id.reference_id.get().is_some_and(|r| !self.sc.has_binding(r))
+    }
+    fn is_global(&self, e: &Expression) -> bool {
+        matches!(e, Expression::Identifier(i) if matches!(i.name.as_str(), "globalThis" | "window" | "self" | "global") && self.free(i))
+    }
+    /// The module a `require('x')` call names.
+    fn required(&self, e: &Expression) -> Option<String> {
+        match e {
+            Expression::CallExpression(c) => match (&c.callee, c.arguments.first()) {
+                (Expression::Identifier(i), Some(Argument::StringLiteral(s))) if i.name == "require" && self.free(i) => Some(s.value.to_string()),
+                _ => None,
+            },
+            Expression::Identifier(i) => {
+                let s = i.reference_id.get().and_then(|r| self.sc.get_reference(r).symbol_id())?;
+                self.mods.get(&s).cloned()
+            }
+            _ => None,
+        }
+    }
+    fn assigned(&mut self, object: &Expression, name: Option<String>) {
+        if self.is_global(object) {
+            self.globals.push(name);
+        } else if let Some(m) = self.required(object) {
+            self.patched.push((m, name));
         }
     }
     fn value(&mut self, e: &Expression) {
@@ -178,8 +216,12 @@ impl<'x> Vals<'x> {
                     }
                 }
                 if plain {
+                    let mut times: HashMap<&str, usize> = HashMap::new();
+                    for (k, _) in &props {
+                        *times.entry(k).or_default() += 1;
+                    }
                     for (k, f) in &props {
-                        if let (Some((n, sp)), 1) = (f, props.iter().filter(|x| x.0 == *k).count()) {
+                        if let (Some((n, sp)), Some(1)) = (f, times.get(k.as_str())) {
                             add(*sp, n.clone(), k);
                         }
                     }
@@ -191,7 +233,29 @@ impl<'x> Vals<'x> {
 }
 
 impl<'a, 'x> Visit<'a> for Vals<'x> {
+    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        match &it.left {
+            AssignmentTarget::StaticMemberExpression(m) => self.assigned(&m.object, Some(m.property.name.to_string())),
+            AssignmentTarget::ComputedMemberExpression(m) => {
+                let name = match &m.expression {
+                    Expression::StringLiteral(s) => Some(s.value.to_string()),
+                    _ => None,
+                };
+                self.assigned(&m.object, name);
+            }
+            _ => {}
+        }
+        walk::walk_assignment_expression(self, it);
+    }
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        // Object.assign(globalThis, …), Object.defineProperty(window, …)
+        let on_object = matches!(&it.callee, Expression::StaticMemberExpression(m) if matches!(&m.object, Expression::Identifier(i) if matches!(i.name.as_str(), "Object" | "Reflect")));
+        if let Some(o) = it.arguments.first().and_then(|a| a.as_expression()).filter(|_| on_object) {
+            let writes = matches!(&it.callee, Expression::StaticMemberExpression(m) if matches!(m.property.name.as_str(), "assign" | "defineProperty" | "defineProperties" | "set" | "setPrototypeOf"));
+            if writes {
+                self.assigned(o, None);
+            }
+        }
         self.args(&it.arguments);
         walk::walk_call_expression(self, it);
     }
@@ -216,11 +280,11 @@ impl<'a, 'x> Visit<'a> for Vals<'x> {
 pub fn facts(g: &Geo, program: &Program) -> Vec<Value> {
     let sem = SemanticBuilder::new().build(program);
     let sc = sem.semantic.scoping();
-    // a direct eval can rebind anything
-    if sc.root_scope_flags().contains(ScopeFlags::DirectEval) || sc.root_unresolved_references().iter().any(|(k, _)| k.as_str() == "eval") {
+    // eval and `new Function` can rebind anything
+    if sc.root_scope_flags().contains(ScopeFlags::DirectEval) || sc.root_unresolved_references().iter().any(|(k, _)| matches!(k.as_str(), "eval" | "Function")) {
         return Vec::new();
     }
-    let mut v = Vals { sc, facts: HashMap::new(), out: Vec::new(), with: false };
+    let mut v = Vals { sc, facts: HashMap::new(), out: Vec::new(), with: false, mods: HashMap::new(), globals: Vec::new(), patched: Vec::new() };
     for st in program.body.iter() {
         match st {
             Statement::FunctionDeclaration(f) => v.function(f),
@@ -259,7 +323,19 @@ pub fn facts(g: &Geo, program: &Program) -> Vec<Value> {
         return Vec::new();
     }
     v.exports(program);
-    v.out.iter().map(|(sp, n, of)| json!({ "name": n, "kind": "bind", "line": g.line(sp.start as usize), "of": of })).collect()
+    // what is written through the global object, or through a required module, may be rebound
+    let any_global = v.globals.iter().any(Option::is_none);
+    let globals: std::collections::HashSet<&str> = v.globals.iter().flatten().map(String::as_str).collect();
+    let any_of: std::collections::HashSet<&str> = v.patched.iter().filter(|p| p.1.is_none()).map(|p| p.0.as_str()).collect();
+    let one_of: std::collections::HashSet<(&str, &str)> = v.patched.iter().filter_map(|p| Some((p.0.as_str(), p.1.as_deref()?))).collect();
+    let sure = |n: &str, of: &str| match of.strip_prefix("=use:").and_then(|x| x.split_once(':')) {
+        Some((i, from)) => !any_of.contains(from) && !one_of.contains(&(from, i)),
+        None => !any_global && !globals.contains(n),
+    };
+    v.out
+        .iter()
+        .filter(|(_, n, of)| sure(n, of))
+        .map(|(sp, n, of)| json!({ "name": n, "kind": "bind", "line": g.line(sp.start as usize), "of": of })).collect()
 }
 
 /// The facts of a TypeScript file (its symbols come from tree-sitter); none when oxc cannot parse it.
@@ -275,4 +351,40 @@ pub fn typescript_facts(path: &str, src: &str) -> Vec<Value> {
         return Vec::new();
     }
     facts(&Geo::new(src), &r.program)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn js_pass_scales() {
+        let each = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<String>();
+        let fns = move |n: usize| each(n, &|i| format!("function f{i}() {{}}\n"));
+        let cases: Vec<(&str, Box<dyn Fn(usize) -> String>)> = vec![
+            ("many values", Box::new(move |n| format!("{}{}", fns(n), each(n, &|i| format!("apply(f{i});\n"))))),
+            ("big module.exports", Box::new(move |n| format!("{}module.exports = {{ {} }};", fns(n), each(n, &|i| format!("f{i}, "))))),
+            ("big export list", Box::new(move |n| format!("{}export {{ {} }};", fns(n), each(n, &|i| format!("f{i}, "))))),
+            ("patched modules", Box::new(move |n| format!("{}{}", each(n, &|i| format!("const {{ f{i} }} = require('m{i}');\n")), each(n, &|i| format!("require('m{i}').f{i} = 1; apply(f{i}); window.f{i} = 1;\n"))))),
+            ("one function, many uses", Box::new(move |n| format!("{}{}", fns(1), "apply(f0);\n".repeat(n)))),
+        ];
+        for (what, text) in cases {
+            let time = |n: usize| {
+                let src = text(n);
+                let alloc = Allocator::default();
+                let r = Parser::new(&alloc, &src, SourceType::ts()).parse();
+                let g = Geo::new(&src);
+                (0..8)
+                    .map(|_| {
+                        let t = std::time::Instant::now();
+                        facts(&g, &r.program);
+                        t.elapsed().as_secs_f64()
+                    })
+                    .fold(f64::MAX, f64::min)
+            };
+            // linear is 4, quadratic 16
+            let ratio = (0..3).map(|_| time(10_000) / time(2500)).fold(f64::MAX, f64::min);
+            assert!(ratio < 8.0, "{what}: x{ratio:.1} for 4x the input");
+        }
+    }
 }

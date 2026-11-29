@@ -523,3 +523,31 @@ describe('one round trip per grep, and okcode\'s own writes', () => {
         assert.ok(JSON.stringify(await ws.find('sideOfEdit')).includes('side.js'), 'commit');
     });
 });
+
+it('a second check after a miss stats for itself: an edit in an unchanged folder is read', async () => {
+    const root = dir('miss2');
+    put(root, 'sub/a.js', 'function oldA() { return 1; }\n');
+    const ws = await openWorkspace({ id: 'x', access: localFs(root), options: { freshnessWindowMs: 0 } });
+    await ws.refresh();
+    await ws.find('oldA');
+    await new Promise((r) => setTimeout(r, 2700)); // settled: the folder's key will not move
+    fs.writeFileSync(path.join(root, 'sub/a.js'), 'function newA() { return 22; }\n');
+    // outline checks, misses the symbol, checks again (freshen_miss) and retries
+    const o = await ws.outline('sub/a.js#newA');
+    assert.ok(JSON.stringify(o).includes('newA'), JSON.stringify(o).slice(0, 300));
+    assert.ok((await ws.readFile('sub/a.js')).body.includes('return 22'));
+});
+
+for (const [name, make] of [['localFs', (r) => localFs(r)], ['bash', (r) => shell({ root: r, run: L })]]) {
+    it(`${name}: grep paths with a backslash are scoped as the matcher reads them`, async () => {
+        const root = dir('bslash');
+        put(root, 'src/sub/a.js', 'alpha_one\n');
+        const ws = await openWorkspace({ id: 'x', access: make(root), options: OPT });
+        await ws.refresh();
+        await ws.grep('alpha', { paths: ['src\\sub'] });
+        put(root, 'src/sub/b.js', 'alpha_two\n');
+        fs.writeFileSync(path.join(root, 'src/sub/a.js'), 'changed_one\n');
+        const r = await ws.grep('alpha', { paths: ['src\\sub'], maxFiles: 10 });
+        assert.deepEqual(r.files.map((f) => f.file), ['src/sub/b.js']);
+    });
+}

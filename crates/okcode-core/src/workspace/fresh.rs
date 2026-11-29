@@ -205,6 +205,9 @@ impl Workspace {
 
     /// One check, alone with the walks (`scanning`).
     fn run_check(&self, scope: Option<&[String]>) -> bool {
+        // A check stats for itself: no marker of an earlier check (this call's own, before a miss) may
+        // stand in for its stats while it runs. Put back after.
+        let _own = Checked(CHECKED.with(|c| c.replace(None)));
         {
             let mut f = lock(&self.scan.flags);
             while f.scanning {
@@ -493,6 +496,8 @@ fn scope_of(method: &str, args: &[Value]) -> Option<Vec<String>> {
         if method == "glob" && p.starts_with('!') {
             continue; // an exclude narrows nothing it has to see
         }
+        // grep's `paths` as path_matcher reads them (`\\` separates); in a glob it escapes, and stops below.
+        let p = if method == "grep" { p.replace('\\', "/") } else { p.to_string() };
         let p = p.trim_start_matches("./").trim_start_matches('/').trim_end_matches('/');
         // A glob without a slash is a name at any depth.
         if method == "glob" && !p.contains('/') {

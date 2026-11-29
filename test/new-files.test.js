@@ -551,3 +551,41 @@ for (const [name, make] of [['localFs', (r) => localFs(r)], ['bash', (r) => shel
         assert.deepEqual(r.files.map((f) => f.file), ['src/sub/b.js']);
     });
 }
+
+// The reviewer's probes P1 and P2 (re-review of 030b032).
+it('P1: a miss check re-reads what it saw moved, and find in the window sees it', async () => {
+    const root = dir('p1');
+    put(root, 'sub/a.js', 'function oldA() { return 1; }\n');
+    put(root, 'b.js', 'function b() {}\n');
+    const inner = localFs(root);
+    let hook = null;
+    const access = { ...inner, statTree: async (p, d) => { const r = await inner.statTree(p, d); if (hook) { const h = hook; hook = null; h(); } return r; } };
+    const ws = await openWorkspace({ id: 'p1', access, options: { freshnessWindowMs: 1500 } });
+    await ws.refresh();
+    await ws.find('oldA');
+    await new Promise((r) => setTimeout(r, 3000)); // settled, and out of the window
+    await ws.grep('oldA');
+    await ws.readFile('sub/a.js');
+    await new Promise((r) => setTimeout(r, 1700));
+    // changed right after the outline's own check: its miss check is the one that sees it
+    hook = () => { put(root, 'sub/a.js', 'function brandNewA() { return 22222; }\n'); put(root, 'new.js', 'function fresh() {}\n'); };
+    await ws.outline('new.js');
+    assert.ok(JSON.stringify(await ws.find('brandNewA')).includes('a.js'), 'find within the window sees the edit the miss check saw');
+    await ws.close();
+});
+
+for (const [name, mk] of [['localFs', (r) => localFs(r)], ['bash', (r) => shell({ root: r, run: L })]]) {
+    it(`P2 ${name}: grep paths with a backslash`, async () => {
+        const root = dir('p2');
+        put(root, 'src/sub/x.js', 'alpha\n');
+        put(root, 'other.js', 'alpha\n');
+        const ws = await openWorkspace({ id: 'p2', access: mk(root), options: { freshnessWindowMs: 0 } });
+        await ws.refresh();
+        await new Promise((r) => setTimeout(r, 3000));
+        await ws.grep('alpha', { paths: ['src\\sub'] });
+        put(root, 'src/sub/x.js', 'beta beta\n');
+        put(root, 'src/sub/y.js', 'beta\n');
+        assert.equal((await ws.grep('beta', { paths: ['src\\sub'] })).total.files, 2);
+        await ws.close();
+    });
+}

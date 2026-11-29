@@ -28,6 +28,7 @@ pub mod calls_types;
 pub mod edit;
 pub mod graph;
 pub mod grep;
+mod impact_symbol;
 pub mod library;
 pub mod lookup;
 pub mod scan;

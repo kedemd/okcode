@@ -742,8 +742,100 @@ pub fn docs(w: &Ws) -> R {
     Ok(())
 }
 
-/// impact [--since REF] [--depth N]
+/// impact <symbol> [--depth N] [--limit N]
+fn impact_symbol(w: &Ws, q: &str) -> R {
+    let mut o = json!({ "symbol": q, "depth": num_or(w.a, "depth", 2.0), "limit": num_or(w.a, "limit", 500.0) });
+    if w.a.flags.contains_key("since") {
+        o["since"] = json!(w.a.get("since"));
+    }
+    let r = w.call("impact", vec![json!(q), o])?;
+    if w.json() {
+        j(&plain(&r));
+        return if truthy(&r["ok"]) { Ok(()) } else { Err(Exit { code: 1, message: String::new() }) };
+    }
+    if !truthy(&r["ok"]) {
+        out(&u(&r, "reason"));
+        let cands = items(&r["candidates"]);
+        for c in &cands {
+            out(&format!("  {}  {}:{}  ({})", u(c, "symbol"), u(c, "file"), u(c, "line"), u(c, "kind")));
+        }
+        if r["total"].as_u64().unwrap_or(0) > cands.len() as u64 {
+            out(&format!("  [showing {} of {}]", cands.len(), u(&r, "total")));
+        }
+        return Err(Exit { code: 1, message: String::new() });
+    }
+    let capped = if truthy(&r["capped"]) { format!(" (capped: at least {})", u(&r, "atLeast")) } else { String::new() };
+    let again = if truthy(&r["recursive"]) { "; it also reaches itself" } else { "" };
+    out(&format!("\n{} caller(s) of {} within depth {}{capped}{again}", u(&r, "total"), u(&r, "symbol"), u(&r, "depth")));
+    if truthy(&r["note"]) {
+        out(&format!("  ({})", s(&r["note"])));
+    }
+    let imp = items(&r["impacted"]);
+    for l in items(&r["levels"]) {
+        out(&format!("\n  level {} — {} caller(s)", u(&l, "depth"), u(&l, "callers")));
+        for c in imp.iter().filter(|c| c["depth"] == l["depth"]) {
+            let n = c["sites"].as_u64().unwrap_or(1);
+            let sites = if n > 1 { format!("  ×{n}") } else { String::new() };
+            let t = if truthy(&c["test"]) { "  [test]" } else { "" };
+            out(&format!("    {}  {}:{}  [{}]{sites}{t}", u(c, "caller"), u(c, "file"), u(c, "line"), u(c, "via")));
+        }
+    }
+    let n = &r["nameOnly"];
+    let sites = n["sites"].as_u64().unwrap_or(0);
+    if sites > 0 {
+        let shown = items(&n["shown"]);
+        out(&format!(
+            "\n{sites}{} call site(s) by name only — not bound to this definition, not counted above ({}{} definition(s) carry the name):",
+            if truthy(&n["atLeast"]) { "+" } else { "" },
+            u(n, "definitions"),
+            if truthy(&n["definitionsAtLeast"]) { "+" } else { "" }
+        ));
+        for x in &shown {
+            let recv = if truthy(&x["recv"]) { format!("  {}.…", s(&x["recv"])) } else { String::new() };
+            out(&format!("    {}  {}:{}{recv}  [name only]", u(x, "caller"), u(x, "file"), u(x, "line")));
+        }
+        if sites > shown.len() as u64 {
+            out(&format!("    [showing {} of {sites}]", shown.len()));
+        }
+    }
+    let ov = items(&r["overrides"]);
+    if !ov.is_empty() {
+        out(&format!("\n{} override(s) in subtypes — a call through the base may land there:", ov.len()));
+        for x in &ov {
+            out(&format!("  {}", s(x)));
+        }
+    }
+    let tests = items(&r["tests"]);
+    out(&format!("\n{} test file(s) to run{}", tests.len(), if tests.is_empty() { "" } else { ":" }));
+    for t in &tests {
+        out(&format!("  {}", s(t)));
+    }
+    let maybe = items(&n["tests"]);
+    if !maybe.is_empty() {
+        out(&format!("\n{} more test file(s) with name-only calls:", maybe.len()));
+        for t in &maybe {
+            out(&format!("  {}", s(t)));
+        }
+    }
+    let docs = items(&r["docs"]);
+    if !docs.is_empty() {
+        out(&format!("\n{} doc(s) to update:", items(&r["docFiles"]).len()));
+        for d in &docs {
+            let sec = if d["section"].is_null() { String::new() } else { format!("  § {}", s(&d["section"])) };
+            out(&format!("  {}:{}{sec}  → {}", u(d, "file"), u(d, "line"), u(d, "target")));
+        }
+    }
+    Ok(())
+}
+
+/// impact [--since REF] [--depth N] | impact <symbol> [--depth N]
 pub fn impact(w: &Ws) -> R {
+    if let Some(q) = w.a.positional.first() {
+        if w.a.positional.len() > 1 {
+            return Err(Exit::fail("impact takes one symbol".into()));
+        }
+        return impact_symbol(w, q);
+    }
     let mut o = json!({ "depth": num_or(w.a, "depth", 2.0), "limit": num_or(w.a, "limit", 500.0) });
     if let Some(sn) = w.a.get("since").filter(|_| !w.a.on("since")) {
         o["since"] = json!(sn);

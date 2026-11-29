@@ -219,4 +219,11 @@ impl Workspace {
         let (found, _, _) = walk(store, &keys, false, super::calls::MAX_DEPTH, 500)?;
         Ok(Some(Self::overrides(store, &found, &member)?.into_iter().flatten().collect()))
     }
+
+    /// The overrides of exactly the member `rel#path` (none when it is not a member).
+    pub(crate) fn overrides_of(&self, store: &Store, rel: &str, path: &str, kind: &str) -> Result<Vec<String>> {
+        let Some((owner, member)) = path.rsplit_once('.').filter(|_| MEMBER_KINDS.contains(&kind)) else { return Ok(Vec::new()) };
+        let (found, _, _) = walk(store, &[format!("{rel}#{owner}")], false, super::calls::MAX_DEPTH, 500)?;
+        Ok(Self::overrides(store, &found, member)?.into_iter().flatten().collect())
+    }
 }

@@ -86,7 +86,11 @@ impl Workspace {
             "docs" => self.docs(&s(args, 0)),
             "subtypes" => self.subtypes(&s(args, 0), o::<super::calls_types::TypesOpts>(args, 1)?),
             "supertypes" => self.supertypes(&s(args, 0), o::<super::calls_types::TypesOpts>(args, 1)?),
-            "impact" => self.impact(o::<super::calls::ImpactOpts>(args, 0)?),
+            // impact({ since, depth, … }) | impact("symbol", { depth, limit })
+            "impact" => match args.first() {
+                Some(Value::String(q)) => self.impact_symbol(q, o::<super::calls::ImpactOpts>(args, 1)?),
+                _ => self.impact(o::<super::calls::ImpactOpts>(args, 0)?),
+            },
             "coverage" => self.coverage(o::<super::coverage::CoverageOpts>(args, 0)?),
             "close" => self.close(),
             other => Err(Error::msg(format!("workspace has no method {other}"))),

@@ -4,7 +4,7 @@ version = "0.0.1"
 edition.workspace = true
 publish.workspace = true
 
-# The standalone `okcode` binary (no Node): the commands of bin/okcode.js on okcode-core.
+# The `okcode` binary (no Node): the one CLI; npm's bin/okcode.js starts it.
 [[bin]]
 name = "okcode"
 path = "src/main.rs"

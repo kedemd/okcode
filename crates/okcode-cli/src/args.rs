@@ -1,6 +1,6 @@
-//! bin/okcode.js parseArgs, exactly: the first non-flag word is the command; `--k v`, `--k=v`,
+//! The first non-flag word is the command; `--k v`, `--k=v`,
 //! boolean flags take no value, a flag at the end is `true`, repeatable flags join with ','.
-//! `edit-batch --json batch.json` names the batch (as bin/okcode.js accepts it).
+//! `edit-batch --json batch.json` names the batch .
 
 use std::collections::BTreeMap;
 

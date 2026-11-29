@@ -1,14 +1,34 @@
-//! bin/okcode.js output helpers: out/err/j/pad/tree, with JS text semantics (JSON.stringify
+//! Output helpers: out/err/j/pad/tree, with JS text semantics (JSON.stringify
 //! number printing, String(v), padEnd by UTF-16 units).
 
 use serde_json::Value;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// stdout stopped taking output: nothing more is written to it, the command still finishes (an edit's
+/// index flush, the store's close) and then exits 1.
+static LOST: AtomicBool = AtomicBool::new(false);
+
+pub fn output_lost() -> bool {
+    LOST.load(Ordering::Relaxed)
+}
 
 pub fn out(s: &str) {
-    println!("{s}");
+    if output_lost() {
+        return;
+    }
+    let mut o = std::io::stdout().lock();
+    if let Err(e) = writeln!(o, "{s}").and_then(|_| o.flush()) {
+        LOST.store(true, Ordering::Relaxed);
+        // a reader that went away (`| head`) is not worth a message
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            err(&format!("cannot write the output: {e}"));
+        }
+    }
 }
 
 pub fn err(s: &str) {
-    eprintln!("{s}");
+    let _ = writeln!(std::io::stderr(), "{s}");
 }
 
 /// j(o): JSON.stringify(o, null, 2)

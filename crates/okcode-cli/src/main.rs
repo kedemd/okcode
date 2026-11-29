@@ -1,10 +1,10 @@
-//! `okcode` without Node: the commands of bin/okcode.js on okcode-core.
+//! `okcode`: the one CLI, on okcode-core (no Node; npm's bin/okcode.js only starts this binary).
 //!
-//! Shape (mirrors the JS): parse args → open the store (okdb logging off stdout; stdout is the
+//! Shape: parse args → open the store (okdb logging off stdout; stdout is the
 //! answer, --json must stay parseable) → Okcode::open → the --root workspace through the native
 //! LocalFs → one command → ws.flush (writes happen after the answer). Workspace verbs go through
 //! `Workspace::call(method, args)` in the JS argument shapes, so each command is "build args,
-//! call, render", the renderers printing the same text as bin/okcode.js.
+//! call, render".
 //! Files: open.rs (boot), mgmt.rs (management) · look.rs (look-up commands) · edit.rs (edits).
 
 mod args;
@@ -45,15 +45,77 @@ pub fn need(v: Option<String>, usage: &str) -> Result<String, Exit> {
     }
 }
 
-const WS_COMMANDS: &[&str] = &[
-    "structure", "find", "refs", "callers", "callees", "subtypes", "supertypes", "impact", "docs", "importers", "grep", "glob", "outline", "ask", "packages", "read", "read-at", "edit",
-    "edit-batch", "write", "check", "stats", "coverage",
+type MgmtFn = fn(&Boot, &Args) -> Result<(), Exit>;
+type WsFn = fn(&look::Ws, &okcode_core::okcode::Opened) -> Result<(), Exit>;
+
+/// How a command runs: on the store alone, or on the --root workspace.
+pub enum Run {
+    Mgmt(MgmtFn),
+    Ws(WsFn),
+}
+
+/// Every command, once: this table IS the dispatch, and help.rs's test holds the help to it.
+pub const COMMANDS: &[(&str, Run)] = &[
+    ("structure", Run::Ws(|w, _| look::structure(w))),
+    ("find", Run::Ws(|w, _| look::find(w))),
+    ("refs", Run::Ws(|w, _| look::refs(w))),
+    ("callers", Run::Ws(|w, _| look::callers(w))),
+    ("callees", Run::Ws(|w, _| look::callees(w))),
+    ("supertypes", Run::Ws(|w, _| look::types(w, "supertypes"))),
+    ("subtypes", Run::Ws(|w, _| look::types(w, "subtypes"))),
+    ("impact", Run::Ws(|w, _| look::impact(w))),
+    ("docs", Run::Ws(|w, _| look::docs(w))),
+    ("importers", Run::Ws(|w, _| look::importers(w))),
+    ("coverage", Run::Ws(|w, _| look::coverage(w))),
+    ("grep", Run::Ws(|w, _| look::grep(w))),
+    ("glob", Run::Ws(|w, _| look::glob(w))),
+    ("outline", Run::Ws(|w, _| look::outline(w))),
+    ("read", Run::Ws(|w, _| look::read(w))),
+    ("read-at", Run::Ws(|w, _| look::read_at(w))),
+    ("packages", Run::Ws(|w, _| look::packages(w))),
+    ("ask", Run::Ws(|w, _| look::ask(w))),
+    ("edit", Run::Ws(|w, _| edit::edit(w))),
+    ("edit-batch", Run::Ws(|w, _| edit::edit_batch(w))),
+    ("write", Run::Ws(|w, _| edit::write(w))),
+    ("check", Run::Ws(|w, _| edit::check(w))),
+    ("status", Run::Mgmt(mgmt::status)),
+    ("sync", Run::Mgmt(mgmt::sync)),
+    ("reset", Run::Mgmt(mgmt::reset)),
+    ("embedders", Run::Mgmt(mgmt::embedders)),
+    ("workspaces", Run::Mgmt(mgmt::workspaces)),
+    ("remove-workspace", Run::Mgmt(mgmt::remove_workspace)),
+    ("stats", Run::Ws(|w, o| mgmt::stats(o, w.a))),
 ];
 
+/// Under the npm launcher's fallback (a child process, OKCODE_LAUNCHER_PID): die with it, so a killed
+/// launcher leaves nothing running.
+#[cfg(target_os = "linux")]
+fn die_with_launcher() {
+    let Some(pid) = std::env::var("OKCODE_LAUNCHER_PID").ok().and_then(|p| p.parse::<u32>().ok()) else { return };
+    extern "C" {
+        fn prctl(option: i32, ...) -> i32;
+    }
+    const PR_SET_PDEATHSIG: i32 = 1;
+    const SIGKILL: std::ffi::c_ulong = 9;
+    if std::os::unix::process::parent_id() != pid {
+        return; // not its child (an inherited variable), or it is gone already
+    }
+    // SAFETY: prctl(PR_SET_PDEATHSIG, sig) touches no memory of ours.
+    unsafe { prctl(PR_SET_PDEATHSIG, SIGKILL) };
+    if std::os::unix::process::parent_id() != pid {
+        std::process::exit(1);
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn die_with_launcher() {}
+
 fn main() -> ExitCode {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    die_with_launcher();
+    // bytes that are not UTF-8 become U+FFFD (as Node reads argv), never a panic
+    let argv: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     let a = Args::parse(&argv);
     match run(&a, argv.is_empty()) {
+        Ok(()) if render::output_lost() => ExitCode::FAILURE,
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             if !e.message.is_empty() {
@@ -80,49 +142,19 @@ fn run(a: &Args, no_args: bool) -> Result<(), Exit> {
         return if no_args { Err(Exit { code: 1, message: String::new() }) } else { Ok(()) };
     }
     let cmd = cmd.unwrap_or_default();
-    let b = Boot::new(a);
-    match cmd {
-        "status" => return mgmt::status(&b, a),
-        "sync" => return mgmt::sync(&b, a),
-        "reset" => return mgmt::reset(&b, a),
-        "embedders" => return mgmt::embedders(&b, a),
-        "workspaces" => return mgmt::workspaces(&b, a),
-        "remove-workspace" => return mgmt::remove_workspace(&b, a),
-        _ => {}
-    }
-    if !WS_COMMANDS.contains(&cmd) {
+    let Some((_, how)) = COMMANDS.iter().find(|(n, _)| *n == cmd) else {
         return Err(Exit::fail(format!("unknown command \"{cmd}\" — okcode --help")));
-    }
+    };
+    let b = Boot::new(a);
+    let verb = match how {
+        Run::Mgmt(f) => return f(&b, a),
+        Run::Ws(f) => f,
+    };
     let (s, opened) = open_ws(&b, a)?;
     let root = b.root.to_string_lossy().into_owned();
     let w = look::Ws { tw: s.oc.tool_ws(opened.clone(), Some(root.clone())), root, a };
     let r = (|| {
-        match cmd {
-            "structure" => look::structure(&w)?,
-            "find" => look::find(&w)?,
-            "refs" => look::refs(&w)?,
-            "callers" => look::callers(&w)?,
-            "callees" => look::callees(&w)?,
-            "subtypes" => look::types(&w, "subtypes")?,
-            "supertypes" => look::types(&w, "supertypes")?,
-            "impact" => look::impact(&w)?,
-            "docs" => look::docs(&w)?,
-            "importers" => look::importers(&w)?,
-            "grep" => look::grep(&w)?,
-            "glob" => look::glob(&w)?,
-            "outline" => look::outline(&w)?,
-            "ask" => look::ask(&w)?,
-            "packages" => look::packages(&w)?,
-            "read" => look::read(&w)?,
-            "read-at" => look::read_at(&w)?,
-            "edit" => edit::edit(&w)?,
-            "edit-batch" => edit::edit_batch(&w)?,
-            "write" => edit::write(&w)?,
-            "check" => edit::check(&w)?,
-            "stats" => mgmt::stats(&opened, a)?,
-            "coverage" => look::coverage(&w)?,
-            _ => unreachable!("WS_COMMANDS"),
-        }
+        verb(&w, &opened)?;
         // Writes happen after the answer, never in front of it.
         opened.ws.call("flush", &[]).map_err(Exit::from_core)?;
         Ok(())

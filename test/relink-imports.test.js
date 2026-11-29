@@ -165,45 +165,25 @@ describe('relinking imports', () => {
 });
 
 describe('relinking imports, cost', () => {
-    it('follows the importers, not the size of the workspace', async () => {
-        const OKDB = require('@kedem/okdb');
-        const { openWorkspace } = require('../lib/workspace');
-        const { openStore } = require('../lib/store');
-        const { localFs } = require('../lib/access');
-        const time = async (n) => {
+    // what each relink resolved, as the sync reports it (time on a shared machine is not a measure)
+    const counts = (n) =>
+        new Promise((resolve, reject) => {
             const base = area('relcost');
-            const root = path.join(base, 'root');
-            fs.mkdirSync(root, { recursive: true });
-            for (let i = 0; i < n; i++) fs.writeFileSync(path.join(root, `f${i}.ts`), `import { g${(i + 1) % n} } from './f${(i + 1) % n}';\nexport function g${i}() { g${(i + 1) % n}(); }\n`);
-            for (let i = 0; i < 20; i++) fs.writeFileSync(path.join(root, `c${i}.ts`), `import { util } from './util';\nexport function c${i}() { util(); }\n`);
-            const inner = localFs(root);
-            let reads = 0;
-            const access = { kind: 'x', root: null, list: (o) => inner.list(o), stat: (p, o) => inner.stat(p, o), read: (p) => ((reads += p.length), inner.read(p)) };
-            const db = new OKDB(path.join(base, 'db'), { auth: { open: true } });
-            await db.open();
-            const st = await openStore({ db, id: 'w', access });
-            const ws = await openWorkspace({ id: 'w', access, store: st });
-            await ws.refresh();
-            await ws.callers('g0');
-            let best = Infinity;
-            for (let k = 0; k < 3; k++) {
-                fs.writeFileSync(path.join(root, 'util.ts'), 'export function util() {}\n');
-                await ws.refresh({ force: true });
-                reads = 0;
-                const t = process.hrtime.bigint();
-                assert.equal((await ws.callers('util')).total, 20);
-                best = Math.min(best, Number(process.hrtime.bigint() - t) / 1e6);
-                assert.ok(reads <= 2, `re-read ${reads}`);
-                fs.rmSync(path.join(root, 'util.ts'));
-                await ws.refresh({ force: true });
-                assert.equal((await ws.callers('util')).ok, false);
-            }
-            await ws.close();
-            await db.close();
-            return best;
-        };
-        const a = await time(300);
-        const b = await time(1200);
-        assert.ok(b < a * 3 + 30, `x4 files: ${a.toFixed(1)} → ${b.toFixed(1)} ms`);
+            const p = spawn(process.execPath, [path.join(__dirname, 'fixtures/relink-cost-child.js'), base, String(n)], { env: { ...process.env, OKCODE_TRACE_SYNC: '1' }, timeout: 300000, killSignal: 'SIGKILL' });
+            let err = '';
+            let out = '';
+            p.stderr.on('data', (d) => (err += d));
+            p.stdout.on('data', (d) => (out += d));
+            p.on('exit', (code) => {
+                if (code !== 0) return reject(new Error(`${code} ${out} ${err.slice(-400)}`));
+                const parts = err.split('MARK\n').slice(1);
+                resolve(parts.map((x) => [...x.matchAll(/calls_sync (\d+) files/g)].reduce((a, m) => a + Number(m[1]), 0)));
+            });
+        });
+    it('follows the importers, not the size of the workspace', async () => {
+        const a = await counts(300);
+        const b = await counts(1200);
+        assert.deepEqual(a, b);
+        assert.ok(Math.max(...b) <= 21, JSON.stringify(b));
     });
 });

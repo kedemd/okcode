@@ -4,10 +4,39 @@
 
 **Changes**
 
-- grep narrows with okdb's trigram index over file content when okdb supports it (an older okdb: the previous
-  word-index / scan path, unchanged). Existing workspaces pay a ONE-TIME trigram index build on the first open
-  after the upgrade (roughly the time of the first full-text build: +18 s on a 5k-file repo, +46 s on vscode),
-  and the store grows (≈ +50–160 MB on the repos measured).
+- grep narrows with okdb's trigram index over file content (`tri`) when okdb supports it (an older okdb: the previous
+  word-index / scan path, unchanged).
+- Upgrade cost: an existing workspace builds `tri` ONCE, in the background, after the first open. The open does not
+  wait; until the index is ready greps use the previous paths and answer the same. Every indexable file is read once
+  (over the facade: a remote workspace transfers its text once) and held in an unnamed temporary file beside the
+  store until the build ends, so that much free disk is needed. Measured from open to ready, local disk, on an
+  8-core machine with a load average of 4–9, partly from other work: 1.0 s for 1,501 files, 1.6 s for django (4,282 files
+  read), 10 s for vscode (19,940 files), 18 s for 400 MB in 13,870 files. Peak memory of that process: 165 MB,
+  276 MB, 857 MB (vscode) and 637 MB (400 MB of text; 263 MB for an open without a build). The host's event loop was
+  held for up to 0.2 s (django) and 0.9 s (vscode, 400 MB) by single okdb steps of the build. The store grew by
+  15 MB (django), 106 MB (vscode) and 144 MB (400 MB of text).
+- A build needs a process that stays: a short CLI command never starts one; `okcode sync` waits for it.
+- `status()`: `workspaces[].fts.trigram` = `{ kind, status, reason?, progress?, retryInMs? }`. grep's `via: 'trigram'`
+  now means the trigram index took part in the answer.
+- Downgrade: an okcode without trigram support opens the store as before. Its okdb does not know `tri` as a trigram
+  index; what it changes makes `tri` stale, and the newer okcode rebuilds it on return. With this okcode on an older
+  okdb `tri` is dropped (that okdb would keep it up as a second word index), and rebuilt on return.
+
+**Fixes**
+
+- A content index built over an existing store of more than about a thousand files (`tri` after an upgrade, the
+  full-text index on `fts: 'symbols'` → `'full'`) never finished: okdb discards a build when a text is still being
+  read, and okcode dropped the texts it had already read with it, so it read everything again, over and over (1,501
+  files: 200,214 reads; now 1,501). Each text is now read once, before the build.
+- A build cut short (killed process, downgrade, failed facade) is redone by the next open by itself, with a growing
+  delay after repeated failures (at most 15 minutes).
+
+**Known limits**
+
+- Files added or renamed outside okcode are found by grep after the next refresh (as before); edits of known files
+  are noticed by grep itself unless `trustFresh`.
+- okdb clears a half-built index whenever another process opens the store; the builder starts okdb's scan over (no
+  file is read again). Processes that keep opening the store delay the index.
 
 ## [1.1.0] - 2026-11-27
 

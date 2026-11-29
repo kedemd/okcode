@@ -803,7 +803,7 @@ impl Okcode {
             } else {
                 out["reason"] = json!("another process is building it");
             }
-        } else if st == "ready" && lease.get("owner").and_then(Value::as_str).is_none() {
+        } else if st == "ready" && entry.get("config").and_then(|c| c.get("kind")).and_then(Value::as_str) == Some("trigram") && lease.get("owner").and_then(Value::as_str).is_none() {
             out["status"] = json!("ready");
             out["lag"] = entry.get("lag").cloned().unwrap_or(Value::Null);
         } else if p.as_ref().is_some_and(|p| p.phase == "waiting" || p.next_at > now_ms()) {

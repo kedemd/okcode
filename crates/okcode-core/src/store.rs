@@ -1012,7 +1012,7 @@ impl Store {
             ensure_fts_named(&db, &env_name, FILES, TRI_NAME, &tri_config(), false, &log);
         }
         if content_fts && drains {
-            let ready = |n: &str| builder.entry(n).is_some_and(|e| e.get("status").and_then(Value::as_str) == Some("ready"));
+            let ready = |n: &str| builder.ready(n);
             let mut wanted = vec![];
             if !ready(FTS_NAME) {
                 wanted.push((FTS_NAME, fts_config(&["rel", CONTENT])));

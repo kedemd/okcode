@@ -7,7 +7,6 @@ use crate::render::{err, iso, j, js_str, out, pad, pad_str, tree};
 use crate::{need, Exit};
 use okcode_core::okcode::Opened;
 use serde_json::{json, Value};
-use std::sync::Arc;
 
 type R = Result<(), Exit>;
 

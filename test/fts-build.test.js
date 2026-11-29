@@ -341,4 +341,67 @@ describe('content index builds over an existing store', () => {
             await sameAsScan(e.ws, await scanOf(c.root));
         } finally { await e.close(); }
     });
+
+    it('okdb processes opening the store while the index is written (each clears it): never an index that misses files', { timeout: 240000 }, async (t) => {
+        // long enough to index that several opens land inside
+        const base = fs.mkdtempSync(path.join(os.tmpdir(), 'okcode-ftsb-'));
+        tmp.push(base);
+        const c = { base, root: path.join(base, 'src'), store: path.join(base, 'okdb') };
+        for (let i = 0; i < 400; i++) {
+            if (i < 20) fs.mkdirSync(path.join(c.root, `d${i}`), { recursive: true });
+            let x = i + 1;
+            const words = Array.from({ length: 5000 }, () => ((x = (Math.imul(x, 1103515245) + 12345) >>> 0)).toString(36).slice(0, 3) + (i % 97).toString(36));
+            fs.writeFileSync(path.join(c.root, `d${i % 20}`, `f${i}.txt`), `handler_${i}\n${words.join(' ').replace(/(.{90}) /g, '$1\n')}\n`);
+        }
+        await upgraded(c);
+        if (!trigrams) return t.skip('this okdb has no trigram indexes');
+        const PEER = `const OKDB = require(${JSON.stringify(require.resolve('@kedem/okdb'))}); (async () => { const db = new OKDB(process.argv[1], { auth: { open: true } }); await db.open(); await db.close(); process.exit(0); })().catch(() => process.exit(1));`;
+        const b = await open(c);
+        const fresh = async () => {
+            await until(() => b.ws.store.contentTri, 'ready');
+            const s = await scanOf(c.root);
+            await sameAsScan(b.ws, s);
+            await s.close();
+        };
+        try {
+            await until(async () => { const s = await b.state(); return s.status === 'ready' || (s.progress && s.progress.phase === 'indexing'); }, 'indexing');
+            for (let i = 0; i < 4; i++) {
+                const k = spawn(process.execPath, ['-e', PEER, c.store], { stdio: 'ignore' });
+                kids.add(k);
+                await new Promise((r) => k.on('exit', r));
+                kids.delete(k);
+            }
+            await until(() => b.ws.store.contentTri, 'ready');
+            const reads = b.sum().total; // before the greps below read their candidates
+            await fresh();
+            assert.equal(b.tri().config.kind, 'trigram');
+            assert.ok(reads <= 400 * 1.2 + 20, `${reads} reads: a cleared index must not re-read`);
+            assert.deepEqual(b.warns, []);
+        } finally { await b.close(); }
+        const d = await open(c); // and what it left is sound for the next process
+        try {
+            await until(() => d.ws.store.contentTri, 'ready after');
+            const g = await d.ws.grep('handler_3', { ...G, caseSensitive: true });
+            const s = await scanOf(c.root);
+            assert.equal(key(g), key(await s.grep('handler_3', { ...G, caseSensitive: true })));
+        } finally { await d.close(); }
+    });
+
+    it('an empty word index named `tri` (a raced drop) is never asked and is replaced', { timeout: 120000 }, async (t) => {
+        const c = await upgraded();
+        if (!trigrams) return t.skip('this okdb has no trigram indexes');
+        const db = new OKDB(c.store, { auth: { open: true } });
+        await db.open();
+        await db.fts.ensure('files', 'tri', { fields: ['no_such_field'] }, 'okcode_w');
+        assert.equal(db.fts.list('files', 'okcode_w').find((x) => x.name === 'tri').status, 'ready');
+        await db.close();
+        const b = await open(c);
+        try {
+            const s = await scanOf(c.root);
+            await sameAsScan(b.ws, s); // at once, while it is still there
+            await until(() => b.ws.store.contentTri, 'replaced');
+            assert.equal(b.tri().config.kind, 'trigram');
+            await sameAsScan(b.ws, s);
+        } finally { await b.close(); }
+    });
 });

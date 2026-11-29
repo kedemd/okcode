@@ -256,6 +256,14 @@ impl Builder {
         self.entry(name)?.get("status").and_then(Value::as_str).map(String::from)
     }
 
+    /// READY, and what it should be: an okdb open racing a drop can leave an entry named `tri` that is an empty
+    /// WORD index.
+    pub fn ready(&self, name: &str) -> bool {
+        self.entry(name).is_some_and(|e| {
+            e.get("status").and_then(Value::as_str) == Some("ready") && (name != TRI_NAME || e.get("config").and_then(|c| c.get("kind")).and_then(Value::as_str) == Some("trigram"))
+        })
+    }
+
     // ── the lease ──
 
     fn lease_row(&self) -> (Value, Option<u64>) {
@@ -353,7 +361,7 @@ impl Builder {
         if lock(&self.usable_at).is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
             return true;
         }
-        let ok = self.status(TRI_NAME).as_deref() == Some("ready") && self.lease().get("owner").and_then(Value::as_str).is_none();
+        let ok = self.ready(TRI_NAME) && self.lease().get("owner").and_then(Value::as_str).is_none();
         *lock(&self.usable_at) = ok.then(Instant::now);
         ok
     }
@@ -443,9 +451,18 @@ impl Builder {
 
     // ── building ──
 
-    /// Abort a build this process has parked: dropped, then stepped once so okdb settles the job (and resumes
-    /// the type's processor) instead of finishing it on the owner thread.
-    fn abandon(&self, name: &str) {
+    /// Abort a build this process has parked (it is stopping): dropped, then stepped once so okdb settles the
+    /// job (and resumes the type's processor) instead of finishing it on the owner thread. Not while a peer's open is
+    /// failing its own build of it: the status it records last would recreate a dropped entry.
+    fn abandon(&self, name: &str, stamp: Option<&Value>) {
+        for _ in 0..100 {
+            let e = self.entry(name).unwrap_or(Value::Null);
+            let st = e.get("status").and_then(Value::as_str);
+            if st == Some("error") || st.is_none() || stamp.map_or(true, |s| e.get("updated") == Some(s)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let _ = self.fts("drop", vec![json!(FILES), json!(name), json!(self.env)]);
         for _ in 0..1000 {
             match self.fts("buildStep", vec![json!(FILES), json!(name), json!(self.env)]) {
@@ -470,6 +487,7 @@ impl Builder {
                 self.fts("ensure", vec![at.0.clone(), at.1.clone(), config.clone(), at.2.clone()])
             };
             let mut stamp: Option<Value> = None;
+            let mut tainted = false;
             let mut worked = Instant::now();
             let restart = loop {
                 match res {
@@ -477,7 +495,7 @@ impl Builder {
                     Err(e) if matches!(e.code.as_deref(), Some("FTS_BUILD_CONTINUE") | Some("BUILD_CONTINUE")) => {
                         if e.extra.get("details").and_then(|d| d.get("wait")) == Some(&Value::Bool(true)) {
                             if worked.elapsed() > STALL {
-                                self.abandon(name);
+                                self.abandon(name, stamp.as_ref());
                                 return Err(Error::code("FTS_READY_TIMEOUT", format!("the {name} build made no progress for {}s", STALL.as_secs())));
                             }
                             std::thread::sleep(Duration::from_millis(10));
@@ -485,18 +503,22 @@ impl Builder {
                             worked = Instant::now();
                         }
                         if let Err(e) = self.check() {
-                            self.abandon(name);
+                            self.abandon(name, stamp.as_ref());
                             return Err(e);
                         }
                         self.keep()?; // lost: the index is another builder's now, hands off
                         let ent = self.entry(name).unwrap_or(Value::Null);
                         let building = matches!(ent.get("status").and_then(Value::as_str), Some("resetting") | Some("creating"));
                         let upd = ent.get("updated").cloned().unwrap_or(Value::Null);
+                        // Another process's open cleared it under us. The job is stepped to its end (a `reset` now would
+                        // make okdb run the rest of it in one go on the owner thread; a drop races the peer's last
+                        // status write) and then done again: nobody trusts its READY while the lease row stands.
                         if !building || stamp.as_ref().is_some_and(|s| *s != upd) {
-                            self.abandon(name); // another process's open cleared it under us
-                            break true;
+                            tainted = true;
                         }
-                        stamp = Some(upd);
+                        if building {
+                            stamp.get_or_insert(upd);
+                        }
                         // the owner may be the host's JS thread: leave it a share of the time
                         std::thread::sleep((slice.elapsed() / 2).min(Duration::from_millis(40)));
                         slice = Instant::now();
@@ -520,15 +542,14 @@ impl Builder {
                     Err(e) => return Err(e),
                 }
             };
-            if restart {
+            if restart || tainted {
                 continue;
             }
             let ent = self.entry(name).unwrap_or(Value::Null);
-            if ent.get("status").and_then(Value::as_str) == Some("ready") {
+            if self.ready(name) {
                 if name != TRI_NAME || self.audit() {
                     return Ok(());
                 }
-                let _ = self.fts("drop", vec![json!(FILES), json!(name), json!(self.env)]);
                 continue;
             }
             let why = ent.get("error").and_then(|e| e.get("message")).and_then(Value::as_str).unwrap_or("the build did not finish");
@@ -633,7 +654,7 @@ impl Builder {
             let run = lock(&self.run);
             let leased = self.lease().get("owner").and_then(Value::as_str).is_some();
             // a lease row left by a killed builder: its READY was never vouched for
-            let need: Vec<_> = wanted.iter().filter(|(n, _)| self.status(n).as_deref() != Some("ready") || (leased && *n == TRI_NAME)).cloned().collect();
+            let need: Vec<_> = wanted.iter().filter(|(n, _)| !self.ready(n) || (leased && *n == TRI_NAME)).cloned().collect();
             if need.is_empty() {
                 return self.set(|p| p.phase = "idle");
             }

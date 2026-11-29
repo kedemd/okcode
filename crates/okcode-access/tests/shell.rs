@@ -205,9 +205,9 @@ fn rejects_empty_root() {
 type Edits = &'static [(&'static str, &'static str)];
 const BRANCHES: [(&str, Edits); 4] = [
     ("files0", &[]),
-    ("xargs", &[("find -files0-from", "false")]),
-    ("loop", &[("find -files0-from", "false"), ("xargs -0 -n 500 true", "false")]),
-    ("loop, no mapfile", &[("find -files0-from", "false"), ("xargs -0 -n 500 true", "false"), ("mapfile", "false")]),
+    ("xargs", &[("find -L -files0-from", "false")]),
+    ("loop", &[("find -L -files0-from", "false"), ("xargs -0 -n 500 true", "false")]),
+    ("loop, no mapfile", &[("find -L -files0-from", "false"), ("xargs -0 -n 500 true", "false"), ("mapfile", "false")]),
 ];
 
 /// `prefix` goes before the script (a PATH with shims), `edits` take a branch away.
@@ -416,6 +416,41 @@ fn without_gnu_find_list_and_stat_agree() {
         fs::write(bin.join("cut"), "").unwrap();
         let kill = format!("{prefix}stat() {{ case \"$*\" in *new*) kill -9 $BASHPID;; esac; command stat \"$@\"; }}\n");
         assert!(sh(&root, edited(kill, &[])).stat(&ask, false).is_err(), "all {all}: killed stat");
+        let _ = fs::remove_dir_all(&bin);
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A find with -printf whose `-path` never matches the sentinels (bfs, uutils): `which` picks the ones it lacks.
+#[test]
+fn a_find_without_the_sentinel_only_costs_speed() {
+    use std::os::unix::fs::PermissionsExt;
+    let names: Vec<String> = (0..40).map(|i| format!("d/f{i}")).chain(["-x".into(), "new\nline".into(), "nope".into(), "d".into()]).collect();
+    let files: Vec<(&str, &[u8])> = names[..42].iter().map(|n| (n.as_str(), n.as_bytes())).collect();
+    let root = ws(&files);
+    for (lacks, why) in [("./.", "files0"), (".//.", "slices"), ("*", "both")] {
+        let bin = ws(&[]);
+        let hide = if lacks == "*" { "./.|.//.".to_string() } else { lacks.to_string() };
+        fs::write(
+            bin.join("find"),
+            format!("#!/bin/bash\na=(); p=\nfor x; do if [ \"$p\" = -path ]; then case $x in {hide}) x=/never;; esac; fi; a+=(\"$x\"); p=$x; done\nexec /usr/bin/find \"${{a[@]}}\"\n"),
+        )
+        .unwrap();
+        fs::set_permissions(bin.join("find"), fs::Permissions::from_mode(0o755)).unwrap();
+        let prefix = format!("PATH={}:$PATH\n", bin.display());
+        for hash in [false, true] {
+            let want = old_stat(&root, &names, hash);
+            assert_eq!(sh(&root, edited(prefix.clone(), &[])).stat(&names, hash).unwrap(), want, "{why} hash {hash}");
+            let e: Edits = &[("find -L -files0-from", "false")];
+            if !hash {
+                assert_eq!(sh(&root, edited(prefix.clone(), e)).stat(&names, hash).unwrap(), want, "{why}, no files0");
+            }
+        }
+        let rows = sh(&root, edited(prefix, &[])).list(&ListOpts::default()).unwrap().rows;
+        let st = sh(&root, edited(String::new(), &[])).stat(&names, false).unwrap();
+        for r in rows {
+            assert!(st.iter().any(|(p, s)| *p == r.path && *s == StatRow::Found { size: r.size, mtime: r.mtime, hash: None }), "{}", r.path);
+        }
         let _ = fs::remove_dir_all(&bin);
     }
     let _ = fs::remove_dir_all(&root);

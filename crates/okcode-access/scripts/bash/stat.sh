@@ -26,15 +26,25 @@
 # pair an OLD hash with a NEW mtime — a wrong answer that would stick.
 IFS= read -r -d '' want || exit 3
 done_ok() { printf 'T\0ok\0'; }
+# A find with -printf that does not print E (bfs, uutils, …) must cost speed, not every
+# answer: each way is tried on nothing but its own last starting point first, and
+# the last one is one find (or stat) per path, which needs no E from it.
+slices() {
+    local e
+    [ -n "$gnufind" ] || return 1
+    { e=$(find -L .//. -maxdepth 0 \( -type f -printf 'S\0%p\0%s %T@\0' \) -o \( -path .//. -printf 'E\0000\0' \)); } 2>/dev/null
+    [ "$e" = E0 ]
+}
 if [ "$want" != 1 ] && [ -n "$gnufind" ]; then
-    if printf './.\0' | find -files0-from - -maxdepth 0 -printf '' >/dev/null 2>&1; then
+    { e=$(printf './.\0' | find -L -files0-from - -maxdepth 0 \( -type f -printf 'S\0%p\0%s %T@\0' \) -o \( -path ./. -printf 'E\0*\0' \)); } 2>/dev/null
+    if [ "$e" = 'E*' ]; then
         {
             find -L -files0-from - -maxdepth 0 \( -type f -printf 'S\0%p\0%s %T@\0' \) -o \( -path ./. -printf 'E\0*\0' \) 2>/dev/null
             [ $? -le 1 ] && done_ok
         } | base64
         exit
     fi
-    if printf 'a\0' | xargs -0 -n 500 true >/dev/null 2>&1; then
+    if slices && printf 'a\0' | xargs -0 -n 500 true >/dev/null 2>&1; then
         {
             xargs -0 -n 500 sh -c 'find -L "$@" .//. -maxdepth 0 \( -type f -printf "S\0%p\0%s %T@\0" \) -o \( -path .//. -printf "E\000$#\0" \) 2>/dev/null; [ $? -le 1 ] || exit 255' sh 2>/dev/null && done_ok
         } | base64
@@ -49,7 +59,7 @@ n=${#ps[@]}
 sha1z=
 if [ "$want" = 1 ] && [ "$sha1cmd" = sha1sum ] && sha1sum -z < /dev/null > /dev/null 2>&1; then sha1z=1; fi
 {
-    if [ -n "$gnufind" ]; then
+    if slices; then
         for ((o = 0; o < n; o += 500)); do
             c=("${ps[@]:o:500}")
             find -L "${c[@]}" .//. -maxdepth 0 \( -type f -printf 'S\0%p\0%s %T@\0' \) -o \( -path .//. -printf "E\000${#c[@]}\0" \) 2>/dev/null

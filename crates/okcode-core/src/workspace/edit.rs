@@ -525,6 +525,7 @@ impl Workspace {
             }
         }
         self.schedule_flush();
+        self.relink_soon();
     }
 
     // ── api ─────────────────────────────────────────────────────────────

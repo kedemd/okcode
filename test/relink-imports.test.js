@@ -194,83 +194,181 @@ describe('relinking imports, cost', () => {
     });
 });
 
-describe('relinking past the budget', () => {
-    it('answers what it can now, and finishes first what a question depends on', async () => {
-        const OKDB = require('@kedem/okdb');
-        const { openWorkspace } = require('../lib/workspace');
-        const { openStore } = require('../lib/store');
-        const { localFs } = require('../lib/access');
-        const prev = [process.env.OKCODE_TEST_SYNC_BUDGET, process.env.OKCODE_TEST_NO_BACKGROUND];
-        process.env.OKCODE_TEST_SYNC_BUDGET = '1';
-        process.env.OKCODE_TEST_NO_BACKGROUND = '1';
-        try {
-            const base = area('budget');
-            const root = path.join(base, 'root');
-            const files = {
-                'other.ts': 'export function other() {}\n',
-                'o.ts': "import { other } from './other';\nexport function o() { other(); }\n",
-                'u1.ts': "import { util } from './util';\nexport function u1() { util(); }\n",
-                'u2.ts': "import { util } from './util';\nexport function u2() { util(); }\n",
-                'u3.ts': "import { util } from './util';\nexport function u3() { util(); }\n",
-            };
-            put(root, files);
-            const access = localFs(root);
-            const db = new OKDB(path.join(base, 'db'), { auth: { open: true } });
-            await db.open();
-            const st = await openStore({ db, id: 'w', access });
-            const ws = await openWorkspace({ id: 'w', access, store: st });
-            await ws.refresh();
-            await ws.callers('other');
-            apply(root, ['util.ts', 'export function util() {}\n']);
-            await ws.refresh({ force: true });
-            // about something no pending file can change: now, and says what is pending
-            const o = await ws.callers('other');
-            assert.deepEqual(o.callers.map((c) => c.caller), ['o.ts#o']);
-            assert.equal(o.stale.pending, 2);
-            assert.equal((await ws.importers('other.ts')).stale.pending, 2);
-            assert.equal((await ws.callees('o.ts#o')).stale.pending, 2);
-            // about the file that changed: the pending ones first
-            const u = await ws.callers('util');
-            assert.deepEqual(u.callers.map((c) => c.caller).sort(), ['u1.ts#u1', 'u2.ts#u2', 'u3.ts#u3']);
-            assert.equal(u.stale, undefined);
-            assert.equal((await ws.callers('other')).stale, undefined);
-            // a pending file's own rows: asking about it settles
-            apply(root, ['util.ts', null]);
-            await ws.refresh({ force: true });
-            const c = await ws.callees('u2.ts#u2');
-            assert.equal(c.stale, null);
-            assert.deepEqual(c.callees.filter((x) => x.target), []);
-            await ws.close();
-            await db.close();
-        } finally {
-            for (const [k, v] of [['OKCODE_TEST_SYNC_BUDGET', prev[0]], ['OKCODE_TEST_NO_BACKGROUND', prev[1]]]) {
-                if (v === undefined) delete process.env[k];
-                else process.env[k] = v;
-            }
+// The reviewer's cases: each is a workspace, a change, and the questions whose answers must equal a fresh build's.
+const CASES = {
+    reexport_switch: [{ 'a.ts': 'export function foo() {}\n', 'b.ts': 'export function foo() {}\n', 'index.ts': "export { foo } from './a';\n", 'app.ts': "import { foo } from './index';\nexport function app() { foo(); }\n" }, { 'index.ts': "export { foo } from './b';\n" }, [['callers', 'a.ts#foo'], ['callers', 'b.ts#foo']]],
+    reexport_hop_gain: [{ 'm.ts': 'export function bar() {}\n', 'index.ts': "export * from './m';\n", 'app.ts': "import { foo } from './index';\nexport function app() { foo(); }\n" }, { 'm.ts': 'export function bar() {}\nexport function foo() {}\n' }, [['callers', 'm.ts#foo']]],
+    reexport_target_appears: [{ 'index.ts': "export * from './m';\n", 'app.ts': "import { foo } from './index';\nexport function app() { foo(); }\n" }, { 'm.ts': 'export function foo() {}\n' }, [['callers', 'm.ts#foo'], ['importers', 'm.ts']]],
+    reexport_named_appears: [{ 'index.ts': "export { foo } from './m';\n", 'app.ts': "import { foo } from './index';\nexport function app() { foo(); }\n" }, { 'm.ts': 'export function foo() {}\n' }, [['callers', 'm.ts#foo']]],
+    ts_exact_alias: [{ 'tsconfig.json': '{ "compilerOptions": { "baseUrl": ".", "paths": { "@utils": ["src/helpers/impl.ts"] } } }\n', 'src/app.ts': "import { u } from '@utils';\nexport function app() { u(); }\n" }, { 'src/helpers/impl.ts': 'export function u() {}\n' }, [['callers', 'u'], ['importers', 'src/helpers/impl.ts']]],
+    tsconfig_nested_new: [{ 'tsconfig.json': '{ "compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["a/*"] } } }\n', 'a/m.ts': 'export function m() {}\n', 'sub/b/m.ts': 'export function m() {}\n', 'sub/app.ts': "import { m } from '@/m';\nexport function app() { m(); }\n" }, { 'sub/tsconfig.json': '{ "compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["b/*"] } } }\n' }, [['callers', 'a/m.ts#m'], ['callers', 'sub/b/m.ts#m']]],
+    tsconfig_extends_base_edit: [{ 'tsconfig.json': '{ "compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["a/*"] } } }\n', 'sub/tsconfig.json': '{ "extends": "../tsconfig.json" }\n', 'a/m.ts': 'export function m() {}\n', 'b/m.ts': 'export function m() {}\n', 'sub/app.ts': "import { m } from '@/m';\nexport function app() { m(); }\n" }, { 'tsconfig.json': '{ "compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["b/*"] } } }\n' }, [['callers', 'a/m.ts#m'], ['callers', 'b/m.ts#m']]],
+    tsconfig_base_deleted: [{ 'cfg/tsconfig.json': '{ "compilerOptions": { "baseUrl": "..", "paths": { "@/*": ["a/*"] } } }\n', 'sub/tsconfig.json': '{ "extends": "../cfg/tsconfig.json" }\n', 'a/m.ts': 'export function m() {}\n', 'sub/app.ts': "import { m } from '@/m';\nexport function app() { m(); }\n" }, { 'cfg/tsconfig.json': null }, [['callers', 'a/m.ts#m'], ['importers', 'a/m.ts']]],
+    tsconfig_ext_chain: [{ 'base/tsconfig.json': '{ "compilerOptions": { "baseUrl": "..", "paths": { "@/*": ["a/*"] } } }\n', 'mid/tsconfig.json': '{ "extends": "../base/tsconfig.json" }\n', 'sub/tsconfig.json': '{ "extends": "../mid/tsconfig.json" }\n', 'a/m.ts': 'export function m() {}\n', 'b/m.ts': 'export function m() {}\n', 'sub/app.ts': "import { m } from '@/m';\nexport function app() { m(); }\n", 'mid/app2.ts': "import { m } from '@/m';\nexport function app2() { m(); }\n" }, { 'base/tsconfig.json': '{ "compilerOptions": { "baseUrl": "..", "paths": { "@/*": ["b/*"] } } }\n' }, [['callers', 'a/m.ts#m'], ['callers', 'b/m.ts#m']]],
+    py_root_change: [{ 'pkg/sub/__init__.py': '', 'pkg/sub/mod.py': 'def f():\n    pass\n', 'use.py': 'from sub.mod import f\n\ndef u():\n    f()\n' }, { 'pkg/__init__.py': '' }, [['callers', 'f'], ['importers', 'pkg/sub/mod.py']]],
+    py_init_reexport: [{ 'pkg/__init__.py': 'from .a import f\n', 'pkg/a.py': 'def f():\n    pass\n', 'pkg/b.py': 'def f():\n    pass\n', 'use.py': 'from pkg import f\n\ndef u():\n    f()\n' }, { 'pkg/__init__.py': 'from .b import f\n' }, [['callers', 'pkg/a.py#f'], ['callers', 'pkg/b.py#f']]],
+    php_dir_above: [{ 'a/b.php': "<?php\nrequire 'inc/x.php';\nfunction t() {\n  xf();\n}\n", 'a/inc/x.php': '<?php\nfunction xf() {}\n' }, { 'inc/x.php': '<?php\nfunction yf() {}\n' }, [['callers', 'xf'], ['importers', 'a/inc/x.php']]],
+    php_second_def: [{ 'a.php': '<?php\nfunction pf() {}\n', 'b.php': '<?php\nfunction t() {\n  pf();\n}\n' }, { 'c.php': '<?php\nfunction pf() {}\n' }, [['callers', 'a.php#pf']]],
+    c_include: [{ 'main.c': '#include "foo.h"\nint main() { foo(); return 0; }\n' }, { 'foo.h': 'int foo(void);\n' }, [['importers', 'foo.h']]],
+    go_pkg_file: [{ 'go.mod': 'module ex.com/m\n', 'p/a.go': 'package p\nfunc A() {}\n', 'main.go': 'package main\nimport "ex.com/m/p"\nfunc main() { p.A(); p.B() }\n' }, { 'p/b.go': 'package p\nfunc B() {}\n' }, [['callers', 'B'], ['importers', 'p/b.go']]],
+    depth2: [{ 'x.ts': 'export function X() {}\n', 'p.ts': "import { u } from './util';\nexport function P() { u(); }\n" }, { 'util.ts': "import { X } from './x';\nexport function u() { X(); }\n" }, [['callers', 'X', { depth: 2 }], ['impact', { diff: '--- a/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n-x\n+export function X() {}\n', depth: 3 }]]],
+    shadow: [{ 'lib/index.ts': 'export function h() {}\n', 'app.ts': "import { h } from './lib';\nexport function app() { h(); }\n" }, { 'lib.ts': 'export function h2() {}\n' }, [['importers', 'lib/index.ts'], ['callers', 'lib/index.ts#h']]],
+    tsconfig_paths: [{ 'tsconfig.json': '{ "compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["a/*"] } } }\n', 'a/m.ts': 'export function m() {}\n', 'b/m.ts': 'export function m() {}\n', 'app.ts': "import { m } from '@/m';\nexport function app() { m(); }\n" }, { 'tsconfig.json': '{ "compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["b/*"] } } }\n' }, [['callers', 'b/m.ts#m'], ['callers', 'a/m.ts#m'], ['importers', 'b/m.ts']]],
+};
+
+// What an answer says, without what differs between two workspaces by construction (timings, paths of roots).
+function said(r) {
+    if (!r || r.ok === false) return 'none';
+    const keep = (xs, f) => (xs || []).map(f).sort();
+    return JSON.stringify({
+        callers: keep(r.callers, (c) => `${c.caller}@${c.depth}`),
+        unique: keep(r.uniqueName && r.uniqueName.callers, (c) => `${c.caller}@${c.depth}`),
+        values: keep(r.valueReferences && r.valueReferences.list, (v) => v.from),
+        importers: keep(r.importers, (i) => `${i.file}:${i.line}`),
+        callees: keep(r.callees, (c) => `${c.name}>${c.target}`),
+        impacted: keep(r.impacted, (c) => c.caller),
+        types: keep(r.subtypes || r.supertypes, (t) => t.type),
+        refs: Array.isArray(r) ? r.map((h) => `${h.file}:${h.line}:${h.label}`).sort() : undefined,
+        stale: r.stale,
+    });
+}
+async function openWs(root, dir) {
+    const OKDB = require('@kedem/okdb');
+    const { openWorkspace } = require('../lib/workspace');
+    const { openStore } = require('../lib/store');
+    const { localFs } = require('../lib/access');
+    const access = localFs(root);
+    const db = new OKDB(dir, { auth: { open: true } });
+    await db.open();
+    const st = await openStore({ db, id: 'w', access });
+    const ws = await openWorkspace({ id: 'w', access, store: st });
+    await ws.refresh();
+    return { ws, close: async () => { await ws.close(); await db.close(); } };
+}
+const ask = (ws, [m, a, o]) => (m === 'impact' ? ws.impact(a) : ws[m](a, o || {}));
+function withEnv(vars, f) {
+    const prev = {};
+    for (const k of Object.keys(vars)) {
+        prev[k] = process.env[k];
+        if (vars[k] === undefined) delete process.env[k];
+        else process.env[k] = vars[k];
+    }
+    return f().finally(() => {
+        for (const [k, v] of Object.entries(prev)) {
+            if (v === undefined) delete process.env[k];
+            else process.env[k] = v;
         }
     });
-    it('pending work survives a kill and equals a fresh build', async () => {
-        const base = area('budget2');
+}
+async function freshAnswers(base, root, qs, tag) {
+    const copy = path.join(base, `fresh-${tag}`);
+    fs.rmSync(copy, { recursive: true, force: true });
+    fs.cpSync(root, copy, { recursive: true });
+    const f = await openWs(copy, path.join(base, `freshdb-${tag}`));
+    const out = [];
+    for (const q of qs) out.push(said(await ask(f.ws, q)));
+    await f.close();
+    return out;
+}
+
+describe('every question settles what is pending', () => {
+    // budget 0: a step resolves one file; one step runs on refresh and leaves the rest pending; no thread
+    for (const [name, [start, change, qs]] of Object.entries(CASES)) {
+        it(name, () =>
+            withEnv({ OKCODE_TEST_SYNC_BUDGET: '0', OKCODE_TEST_SYNC_STEPS: '1', OKCODE_TEST_NO_BACKGROUND: undefined }, async () => {
+                const base = area(`q-${name}`);
+                const root = path.join(base, 'root');
+                put(root, start);
+                const w = await openWs(root, path.join(base, 'db'));
+                await w.ws.callers('zz');
+                put(root, change);
+                await w.ws.refresh({ force: true });
+                const got = [];
+                for (const q of qs) got.push(said(await ask(w.ws, q)));
+                await w.close();
+                assert.deepEqual(got, await freshAnswers(base, root, qs, name));
+            }),
+        );
+    }
+
+    it('pending left by a killed process: every kind of question settles it first', async () => {
+        const base = area('killq');
         const root = path.join(base, 'root');
-        put(root, BASE);
+        const files = {
+            ...BASE,
+            'src/k/base.ts': 'export class Base { run() {} }\n',
+            'src/k/sub.ts': "import { Base } from '../lib/kbase';\nexport class Sub extends Base { run() { super.run(); } }\n",
+            'docs/a.md': 'See `util` and [x](../src/lib/util.ts).\n',
+        };
+        put(root, files);
         const db = path.join(base, 'db');
-        process.env.OKCODE_TEST_SYNC_BUDGET = '1';
-        process.env.OKCODE_TEST_NO_BACKGROUND = '1';
-        try {
-            await child(root, db);
-            for (const [i, step] of STEPS.slice(0, 8).entries()) {
-                apply(root, step);
-                await child(root, db, 1 + (i % 4));
-                // the child's own question settles what it depends on; the rest is checked by a fresh build
-                process.env.OKCODE_TEST_SYNC_BUDGET = '100000';
-                delete process.env.OKCODE_TEST_NO_BACKGROUND;
-                assert.deepEqual(await child(root, db), await fresh(base, root, 100 + i), `step ${i}`);
-                process.env.OKCODE_TEST_SYNC_BUDGET = '1';
-                process.env.OKCODE_TEST_NO_BACKGROUND = '1';
-            }
-        } finally {
-            delete process.env.OKCODE_TEST_SYNC_BUDGET;
-            delete process.env.OKCODE_TEST_NO_BACKGROUND;
+        await child(root, db);
+        put(root, { 'src/lib/util.ts': 'export function util() {}\n', 'src/lib/kbase.ts': "export { Base } from '../k/base';\n" });
+        await withEnv({ OKCODE_TEST_SYNC_CHUNK: '1' }, () => child(root, db, 3));
+        // it was killed with work outstanding
+        {
+            const OKDB = require('@kedem/okdb');
+            const x = new OKDB(db, { auth: { open: true } });
+            await x.open();
+            const m = await x.env('okcode_w').get('linkfiles', '//sync');
+            await x.close();
+            assert.ok(m && m.hash !== 'ok', JSON.stringify(m));
+        }
+        const qs = [['callers', 'util'], ['callees', 'src/app.ts#app'], ['importers', 'src/lib/util.ts'], ['subtypes', 'Base'], ['supertypes', 'Sub'], ['docs', 'util'], ['refs', 'util'], ['impact', { diff: '--- a/src/lib/util.ts\n+++ b/src/lib/util.ts\n@@ -1 +1 @@\n-x\n+export function util() {}\n', depth: 2 }]];
+        const want = await freshAnswers(base, root, qs, 'k');
+        for (const [i, q] of qs.entries()) {
+            // each kind of question first, on its own copy of the killed store
+            const d = path.join(base, `db-${i}`);
+            fs.cpSync(db, d, { recursive: true });
+            const got = await withEnv({ OKCODE_TEST_NO_BACKGROUND: '1' }, async () => {
+                const w = await openWs(root, d);
+                const r = said(await ask(w.ws, q));
+                await w.close();
+                return r;
+            });
+            assert.deepEqual(got, want[i], `${q[0]} first`);
         }
     });
+
+    it('a question during a background relink, and close() with work pending', () =>
+        withEnv({ OKCODE_TEST_SYNC_BUDGET: '3', OKCODE_TEST_SYNC_STEPS: undefined, OKCODE_TEST_NO_BACKGROUND: undefined }, async () => {
+            const base = area('bg');
+            const root = path.join(base, 'root');
+            const files = { 'o.ts': 'export function other() {}\n' };
+            for (let i = 0; i < 150; i++) files[`c${i}.ts`] = `import { util } from './util';\nexport function c${i}() { util(); other(); }\nimport { other } from './o';\n`;
+            put(root, files);
+            const db = path.join(base, 'db');
+            let pendingAtClose = null;
+            let w = await openWs(root, db);
+            await w.ws.callers('zz');
+            // a question while the thread works: the whole answer
+            put(root, { 'util.ts': 'export function util() {}\n' });
+            await w.ws.refresh({ force: true });
+            const r = await w.ws.callers('util');
+            assert.equal(r.total, 150, 'during');
+            assert.equal(r.stale, undefined);
+            // close() while it works: returns, and leaves what it did not do pending
+            put(root, { 'util.ts': null });
+            await w.ws.refresh({ force: true });
+            await w.close();
+            {
+                const OKDB = require('@kedem/okdb');
+                const x = new OKDB(db, { auth: { open: true } });
+                await x.open();
+                const m = await x.env('okcode_w').get('linkfiles', '//sync');
+                await x.close();
+                // (a thread that finished before close is fine too; the store must say either)
+                assert.ok(m && (m.hash === 'ok' || m.hash.startsWith('q:') || m.hash.startsWith('p:')), JSON.stringify(m));
+                pendingAtClose = m.hash === 'ok' ? 0 : JSON.parse(m.hash.slice(2)).p?.length ?? -1;
+            }
+            // the next process answers as a fresh build does
+            w = await openWs(root, db);
+            const after = await w.ws.callers('other');
+            assert.equal(after.total, 150, 'after reopen');
+            assert.equal((await w.ws.callers('util')).ok, false);
+            assert.equal((await w.ws.importers('o.ts')).total, 150);
+            await w.close();
+            assert.deepEqual(await child(root, db), await fresh(base, root, 'bg'));
+            console.log(`# close() left ${pendingAtClose} file(s) pending`);
+        }));
 });

@@ -341,7 +341,7 @@ const CONFIG_BASENAMES: [&str; 6] = ["tsconfig.json", "go.mod", "Cargo.toml", "p
 fn go_module_name(text: &str) -> Option<String> {
     re!(r"(?m)^\s*module\s+(\S+)").captures(text).map(|m| m[1].to_string())
 }
-fn has_project_table(text: &str) -> bool {
+pub fn has_project_table(text: &str) -> bool {
     re!(r"(?m)^\s*\[(project|tool\.poetry|build-system)\]").is_match(text)
 }
 

@@ -1238,7 +1238,11 @@ impl Workspace {
             f.opened = true;
             f.scanning = true;
         }
-        self.refresh_claimed(o)
+        let r = self.refresh_claimed(o)?;
+        if r["reparsed"].as_u64().unwrap_or(0) > 0 || r["removed"].as_u64().unwrap_or(0) > 0 {
+            self.relink_soon();
+        }
+        Ok(r)
     }
 
     /// The walk of a caller that already holds the `scanning` claim.
@@ -1315,6 +1319,8 @@ impl Workspace {
     }
 
     pub fn close(&self) -> Result<Value> {
+        // The background relink stops at a step boundary; what it had not done stays pending.
+        self.stop_relink();
         // A walk a grep or glob started in the background finishes before the store is let go.
         {
             let mut f = self.scan.flags.lock().unwrap_or_else(|e| e.into_inner());

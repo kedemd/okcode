@@ -971,7 +971,6 @@ impl Workspace {
         match self.store.clone() {
             Some(st) => {
                 self.calls_sync()?;
-                self.settle_for(&[], &[q.as_str()])?;
                 let mut rels: Vec<String> = raw.iter().map(|h| h.rel.clone()).collect();
                 rels.dedup();
                 // The hit files' own imports (one batched read). Beyond them the labels follow only
@@ -1154,7 +1153,6 @@ impl Workspace {
         mem("defs");
         // pass 2: labels, a chunk of hit files at a time
         self.calls_sync()?;
-        self.settle_for(&[], &[q.as_str()])?;
         mem("calls_sync");
         let mut by_file: Vec<(usize, usize)> = Vec::new(); // hit ranges per file (hits are grouped by file)
         {
@@ -1341,7 +1339,6 @@ impl Workspace {
         // With a store, importers are rows of the link table (an index lookup); without one, the edge index.
         if let Some(st) = self.store.clone() {
             self.calls_sync()?;
-            let stale = self.settle_for(&[rel.as_str()], &[])?;
             let hits: Vec<Value> = self
                 .importers_from_links(&st, &rel)?
                 .into_iter()
@@ -1361,7 +1358,7 @@ impl Workspace {
             let n = pos(o.limit, 40);
             let page: Vec<Value> = hits.iter().skip(off).take(n).cloned().collect();
             let (truncated, next) = paging(hits.len(), off, page.len());
-            return Ok(json!({ "ok": true, "file": rel, "total": hits.len(), "offset": off, "truncated": truncated, "next": next, "importers": page, "stale": stale.map(|n| json!({ "pending": n })) }));
+            return Ok(json!({ "ok": true, "file": rel, "total": hits.len(), "offset": off, "truncated": truncated, "next": next, "importers": page }));
         }
         self.ensure_symbols()?;
         let hits: Vec<Value> = self.with_edges(|edges| {

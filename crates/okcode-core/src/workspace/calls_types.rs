@@ -152,11 +152,6 @@ impl Workspace {
     pub fn subtypes(&self, query: &str, o: TypesOpts) -> Result<Value> {
         let store = self.types_ready("subtypes")?;
         let seeds = self.type_seeds(&store, query)?;
-        let stale = {
-            let files: Vec<&str> = seeds.iter().map(|s| s.0.split('#').next().unwrap_or("")).collect();
-            let names: Vec<&str> = seeds.iter().map(|s| s.0.rsplit(['#', '.']).next().unwrap_or("")).collect();
-            self.settle_for(&files, &names)?
-        };
         if seeds.is_empty() {
             return Ok(json!({ "ok": false, "reason": format!("no symbol named \"{query}\" in this workspace") }));
         }
@@ -190,9 +185,6 @@ impl Workspace {
             "atLeast": if capped { json!(list.len()) } else { Value::Null },
             "subtypes": list,
         });
-        if let Some(n) = stale {
-            out["stale"] = json!({ "pending": n });
-        }
         if !unique.is_empty() {
             out["uniqueName"] = json!(unique);
         }
@@ -208,11 +200,6 @@ impl Workspace {
     pub fn supertypes(&self, query: &str, o: TypesOpts) -> Result<Value> {
         let store = self.types_ready("supertypes")?;
         let seeds = self.type_seeds(&store, query)?;
-        let stale = {
-            let files: Vec<&str> = seeds.iter().map(|s| s.0.split('#').next().unwrap_or("")).collect();
-            let names: Vec<&str> = seeds.iter().map(|s| s.0.rsplit(['#', '.']).next().unwrap_or("")).collect();
-            self.settle_for(&files, &names)?
-        };
         if seeds.is_empty() {
             return Ok(json!({ "ok": false, "reason": format!("no symbol named \"{query}\" in this workspace") }));
         }
@@ -230,9 +217,6 @@ impl Workspace {
             "supertypes": list,
             "unresolved": loose,
         });
-        if let Some(n) = stale {
-            out["stale"] = json!({ "pending": n });
-        }
         if !unique.is_empty() {
             out["uniqueName"] = json!(unique);
         }

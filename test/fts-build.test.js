@@ -1,0 +1,344 @@
+'use strict';
+// Builds of the content indexes over a store that already has rows (fts_build.rs): every text is read about
+// once, the open is not blocked, and an interrupted build comes back by itself. Asserted on READ COUNTS and
+// gates, never on time. The trigram cases need an okdb with trigram indexes; `symbols` → `full` runs on any.
+const { describe, it, after } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawn } = require('child_process');
+const OKDB = require('@kedem/okdb');
+const oc = require('../lib/okcode');
+const { openWorkspace } = require('../lib/workspace');
+
+const N = 1600;
+const tmp = [];
+after(() => { for (const d of tmp) fs.rmSync(d, { recursive: true, force: true }); });
+
+function corpus(n = N) {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'okcode-ftsb-'));
+    tmp.push(base);
+    const root = path.join(base, 'src');
+    for (let i = 0; i < n; i++) {
+        const d = path.join(root, `d${i % 40}`);
+        if (i < 40) fs.mkdirSync(d, { recursive: true });
+        fs.writeFileSync(path.join(d, `f${i}.js`), `// file number ${i}\nexport function handler_${i}(request) {\n    return "payload_${i % 7}_" + request.identifier;\n}\n${'const filler = [1, 2, 3].map((x) => x * x);\n'.repeat(i % 30)}`);
+    }
+    return { base, root, store: path.join(base, 'okdb') };
+}
+
+// A host facade over localFs that counts reads per file; `gate` (a promise) holds back reads of many files.
+function counting(root, ctl = {}) {
+    const inner = oc.access.localFs(root);
+    const per = new Map();
+    const acc = {
+        kind: 'localFs', root: inner.root, dialect: inner.dialect,
+        list: (o) => inner.list(o), stat: (p, o) => inner.stat(p, o), commit: (...a) => inner.commit(...a),
+        read: async (p) => {
+            for (const x of p) per.set(x, (per.get(x) || 0) + 1);
+            if (ctl.fail) throw new Error('facade down');
+            if (ctl.gate && p.length > 1) await ctl.gate;
+            if (ctl.slow && p.length > 1) await new Promise((r) => setTimeout(r, ctl.slow));
+            return inner.read(p);
+        },
+    };
+    const sum = () => ({ total: [...per.values()].reduce((a, b) => a + b, 0), max: Math.max(0, ...per.values()), distinct: per.size });
+    return { acc, per, sum };
+}
+
+async function open(c, ctl, o = {}) {
+    const db = new OKDB(c.store, { auth: { open: true } });
+    await db.open();
+    const warns = [];
+    const m = await oc.open({ db, log: { warn: (x) => warns.push(String(x)) } });
+    const f = counting(c.root, ctl);
+    const ws = await m.addWorkspace('w', { access: f.acc, ...o });
+    const list = () => db.fts.list('files', ws.store.envName);
+    const tri = () => list().find((x) => x.name === 'tri');
+    const state = async () => (await m.status('w')).workspaces[0].fts.trigram || {};
+    const close = async () => { await m.close(); await db.close(); };
+    return { db, m, ws, ...f, list, tri, state, warns, close };
+}
+
+async function until(fn, what, ms = 90000) {
+    const end = Date.now() + ms;
+    for (;;) {
+        const v = await fn();
+        if (v) return v;
+        if (Date.now() > end) throw new Error(`gave up waiting: ${what}`);
+        await new Promise((r) => setTimeout(r, 25));
+    }
+}
+
+const G = { maxMatches: 100000, maxPerFile: 100000 };
+const key = (r) => JSON.stringify([r.total, r.matches.map((x) => `${x.file}:${x.line}:${x.col}`)]);
+const QUERIES = [['handler_12', { caseSensitive: true }], ['PAYLOAD_3', {}], ['request\\.ident\\w+', { regex: true }], ['edited_token', {}], ['fi.ler', { regex: true }], ['zz_absent_zz', {}]];
+async function scanOf(root) {
+    const s = await openWorkspace({ id: 's', access: oc.access.localFs(root) });
+    await s.refresh({ force: true });
+    return s;
+}
+async function sameAsScan(ws, s, via = {}) {
+    for (const [q, o] of QUERIES) {
+        const r = await ws.grep(q, { ...G, ...o, timing: true });
+        via[r.via] = (via[r.via] || 0) + 1;
+        assert.equal(key(r), key(await s.grep(q, { ...G, ...o })), `${q} via ${r.via}`);
+        if (r.via !== 'trigram') assert.ok(!r.timing.trigram || r.timing.trigram.used !== true, 'timing must not claim trigram narrowing');
+    }
+    return via;
+}
+const readOnce = (f, what) => {
+    const s = f.sum();
+    assert.ok(s.max <= 2, `${what}: a file was read ${s.max} times`);
+    assert.ok(s.total <= N * 1.1 + 20, `${what}: ${s.total} reads of ${N} files`);
+};
+
+let trigrams = null;
+// A store as an okcode without trigram indexes left it: full text READY, no `tri`.
+async function upgraded(c = corpus()) {
+    const a = await open(c);
+    await a.ws.flush();
+    trigrams = !!a.tri();
+    if (trigrams) a.db.fts.drop('files', 'tri', a.ws.store.envName);
+    await a.close();
+    return c;
+}
+
+describe('content index builds over an existing store', () => {
+    it('symbols → full: every file is read about once (the resolver livelock)', { timeout: 240000 }, async () => {
+        const c = corpus();
+        const a = await open(c, {}, { fts: 'symbols' });
+        await a.ws.flush();
+        await a.close();
+        const b = await open(c, {}, { fts: 'full' });
+        try {
+            assert.equal(b.list().find((x) => x.name === 'text').status, 'ready', 'waited for, as before');
+            if (!['unsupported', undefined].includes((await b.state()).status)) await until(() => b.ws.store.contentTri, 'tri ready');
+            // text and tri each spool the corpus: at most one read per file and index
+            const s = b.sum();
+            assert.ok(s.max <= 3, `a file was read ${s.max} times`);
+            assert.ok(s.total <= N * 2.1 + 20, `${s.total} reads of ${N} files`);
+            await sameAsScan(b.ws, await scanOf(c.root));
+        } finally { await b.close(); }
+    });
+
+    it('an upgraded store: each file is read once', { timeout: 240000 }, async (t) => {
+        const c = await upgraded();
+        if (!trigrams) return t.skip('this okdb has no trigram indexes');
+        const b = await open(c);
+        try {
+            await until(() => b.tri() && b.tri().status === 'ready' && b.ws.store.contentTri, 'tri ready', 150000);
+            readOnce(b, 'upgrade');
+        } finally { await b.close(); }
+    });
+
+    it('an upgraded store: the open is not blocked, each file is read once, `text` is untouched, greps stay right', { timeout: 240000 }, async (t) => {
+        const c = await upgraded();
+        if (!trigrams) return t.skip('this okdb has no trigram indexes');
+        let release;
+        const ctl = { gate: new Promise((r) => { release = r; }) };
+        const b = await open(c, ctl); // resolves although no batch read is answered
+        try {
+            const text0 = b.list().find((x) => x.name === 'text');
+            assert.equal(text0.status, 'ready');
+            assert.equal(b.ws.store.contentTri, false);
+            await until(async () => (await b.state()).status === 'building', 'building shows');
+            const st = await b.state();
+            assert.equal(st.kind, 'trigram');
+            assert.ok(st.progress.total >= N, JSON.stringify(st));
+            release();
+            await until(() => b.ws.store.contentTri, 'tri ready');
+            readOnce(b, 'upgrade');
+            const text1 = b.list().find((x) => x.name === 'text');
+            assert.deepEqual([text1.status, text1.created, text1.updated], ['ready', text0.created, text0.updated], '`text` was not rebuilt');
+            assert.equal((await b.state()).status, 'ready');
+            const via = await sameAsScan(b.ws, await scanOf(c.root));
+            assert.ok(via.trigram >= 4, JSON.stringify(via));
+            assert.deepEqual(b.warns, []);
+        } finally { await b.close(); }
+        assert.deepEqual(fs.readdirSync(c.store).filter((f) => f.startsWith('.okcode-spool')), [], 'no spool left');
+    });
+
+    it('greps and edits during a build equal a scan; changed files cost bounded extra reads', { timeout: 240000 }, async (t) => {
+        const c = await upgraded();
+        if (!trigrams) return t.skip('this okdb has no trigram indexes');
+        const b = await open(c, { slow: 60 });
+        try {
+            let edits = 0;
+            const viaDuring = {};
+            await until(() => b.m.status('w').then((s) => s.workspaces[0].fts.trigram.status === 'building'), 'building');
+            while (!b.ws.store.contentTri && edits < 25) {
+                const f = path.join(c.root, `d${edits % 40}`, `f${edits}.js`);
+                fs.appendFileSync(f, `\nconst edited_token = ${edits};\n`);
+                if (edits % 5 === 4) fs.rmSync(path.join(c.root, `d${30 + (edits % 10)}`, `f${30 + (edits % 10)}.js`), { force: true });
+                edits++;
+                await b.ws.refresh({ force: true });
+                const s = await scanOf(c.root);
+                await sameAsScan(b.ws, s, viaDuring);
+                await s.close();
+            }
+            assert.ok(edits > 0);
+            await until(() => b.ws.store.contentTri, 'tri ready');
+            await b.ws.refresh({ force: true });
+            await sameAsScan(b.ws, await scanOf(c.root));
+            // the build's own reads: one per text (a changed row is a new text)
+            const st = b.sum();
+            assert.ok([...b.per].filter(([f]) => /d3[5-9]\/f(7[5-9])\.js/.test(f)).every(([, n]) => n <= 2 + edits), JSON.stringify(st));
+        } finally { await b.close(); }
+    });
+
+    it('close during a build is clean, and the next open builds it', { timeout: 240000 }, async (t) => {
+        const c = await upgraded();
+        if (!trigrams) return t.skip('this okdb has no trigram indexes');
+        for (const phase of ['reading', 'indexing', 'early']) {
+            const a = await open(c, phase === 'reading' ? { slow: 400 } : {});
+            if (phase !== 'early') await until(async () => { const s = await a.state(); return s.status === 'ready' || (s.status === 'building' && s.progress && s.progress.phase === phase); }, phase);
+            await a.m.close();
+            const ent = a.tri();
+            assert.ok(!ent || ent.status === 'ready', `${phase}: left ${JSON.stringify(ent)}`);
+            assert.equal(a.list().find((x) => x.name === 'text').status, 'ready');
+            if (ent) a.db.fts.drop('files', 'tri', a.ws.store.envName);
+            await a.db.close();
+        }
+        const b = await open(c);
+        try {
+            await until(() => b.ws.store.contentTri, 'tri ready');
+            await sameAsScan(b.ws, await scanOf(c.root));
+        } finally { await b.close(); }
+    });
+
+    const CHILD = `
+        const OKDB = require(${JSON.stringify(require.resolve('@kedem/okdb'))});
+        const oc = require(${JSON.stringify(require.resolve('../lib/okcode'))});
+        const [root, store, slow, act] = process.argv.slice(1);
+        (async () => {
+            const db = new OKDB(store, { auth: { open: true } });
+            await db.open();
+            const inner = oc.access.localFs(root);
+            let n = 0;
+            const acc = { kind: 'localFs', root: inner.root, dialect: inner.dialect, list: (o) => inner.list(o), stat: (p, o) => inner.stat(p, o),
+                read: async (p) => { n += p.length; if (+slow && p.length > 1) await new Promise((r) => setTimeout(r, +slow)); return inner.read(p); } };
+            const m = await oc.open({ db, log: { warn() {} } });
+            const ws = await m.addWorkspace('w', { access: acc });
+            if (act === 'hold') { console.log('OPEN'); setInterval(() => {}, 1000); return; }
+            if (act === 'state') { console.log('STATE ' + JSON.stringify([(await m.status('w')).workspaces[0].fts.trigram, db.fts.list('files', ws.store.envName).map((x) => [x.name, x.status])])); setInterval(() => {}, 1000); return; }
+            for (let i = 0; i < 1200 && !ws.store.contentTri; i++) await new Promise((r) => setTimeout(r, 50));
+            const g = await ws.grep('handler_12', { caseSensitive: true, maxMatches: 100000, maxPerFile: 100000 });
+            console.log('DONE ' + JSON.stringify({ tri: ws.store.contentTri, via: g.via, total: g.total, reads: n }));
+            await m.close(); await db.close(); process.exit(0);
+        })().catch((e) => { console.log('FAIL ' + e.stack); process.exit(1); });`;
+    const kids = new Set();
+    after(() => { for (const k of kids) k.kill('SIGKILL'); });
+    function child(c, slow, act) {
+        const k = spawn(process.execPath, ['-e', CHILD, c.root, c.store, String(slow), act], { stdio: ['ignore', 'pipe', 'ignore'] });
+        kids.add(k);
+        let out = '';
+        k.stdout.on('data', (d) => { out += d; });
+        const exit = new Promise((r) => k.on('exit', () => { kids.delete(k); r(); }));
+        return { k, exit, out: () => out, line: (p) => until(() => (out.match(new RegExp(`^${p}.*$`, 'm')) || [])[0], p) };
+    }
+    const result = async (p) => JSON.parse((await p.line('DONE')).slice(5));
+
+    it('kill -9 at any point of a build: the next open rebuilds it by itself', { timeout: 240000 }, async (t) => {
+        const c = await upgraded();
+        if (!trigrams) return t.skip('this okdb has no trigram indexes');
+        for (const ms of [0, 700, 1500]) {
+            const p = child(c, ms === 700 ? 200 : 0, 'hold');
+            await p.line('OPEN');
+            await new Promise((r) => setTimeout(r, ms));
+            p.k.kill('SIGKILL');
+            await p.exit;
+            const b = await open(c);
+            try {
+                await until(() => b.ws.store.contentTri, `ready after a kill at ${ms}`);
+                readOnce(b, `after a kill at ${ms}`);
+                await sameAsScan(b.ws, await scanOf(c.root));
+            } finally {
+                b.db.fts.drop('files', 'tri', b.ws.store.envName);
+                await b.close();
+            }
+        }
+    });
+
+    it('a `tri` in error or resetting is rebuilt by the next open', { timeout: 240000 }, async (t) => {
+        const c = await upgraded();
+        if (!trigrams) return t.skip('this okdb has no trigram indexes');
+        for (const how of ['ensure', 'reset']) {
+            // an okdb process with no resolver: its build of `tri` fails (status error)
+            const db = new OKDB(c.store, { auth: { open: true } });
+            await db.open();
+            const env = db.listEnvironments ? db.listEnvironments().map((e) => e.name || e).find((e) => /okcode_w/.test(e)) : 'okcode_w';
+            if (how === 'ensure') await Promise.resolve(db.fts.ensure('files', 'tri', { kind: 'trigram', fields: ['content'] }, env || 'okcode_w')).catch(() => {});
+            else await Promise.resolve(db.fts.reset('files', 'tri', true, env || 'okcode_w')).catch(() => {});
+            assert.equal(db.fts.list('files', env || 'okcode_w').find((x) => x.name === 'tri').status, 'error');
+            await db.close();
+            const b = await open(c);
+            try {
+                await until(() => b.ws.store.contentTri, `ready after ${how}`);
+                readOnce(b, how);
+                await sameAsScan(b.ws, await scanOf(c.root));
+            } finally { await b.close(); }
+        }
+    });
+
+    it('a persistent failure backs off (bounded reads, no hot loop across opens), says so, and heals', { timeout: 240000 }, async (t) => {
+        const c = await upgraded();
+        if (!trigrams) return t.skip('this okdb has no trigram indexes');
+        let calls = 0;
+        for (let i = 0; i < 4; i++) {
+            const a = await open(c, { fail: true });
+            if (i < 2) await until(async () => (await a.state()).reason, 'a reason');
+            else await new Promise((r) => setTimeout(r, 1500));
+            const st = await a.state();
+            assert.ok(['pending', 'error'].includes(st.status), JSON.stringify(st));
+            assert.match(st.reason, /facade down/);
+            calls += a.sum().total;
+            await a.close();
+        }
+        assert.ok(calls <= 128 * 5, `${calls} reads attempted over 4 failing opens`);
+        const b = await open(c);
+        try {
+            assert.equal((await b.state()).status, 'pending', 'still backing off');
+            await b.m.reset('w', { scope: 'fts' }); // asked for now: no backoff
+            await until(() => b.ws.store.contentTri, 'healed');
+            readOnce(b, 'reset');
+            await sameAsScan(b.ws, await scanOf(c.root));
+        } finally { await b.close(); }
+    });
+
+    it('concurrent processes: one builds, opens during the build do no harm', { timeout: 240000 }, async (t) => {
+        const c = await upgraded();
+        if (!trigrams) return t.skip('this okdb has no trigram indexes');
+        const a = child(c, 100, 'done');
+        await new Promise((r) => setTimeout(r, 900));
+        const b = child(c, 0, 'done');
+        const ra = await result(a);
+        const rb = await result(b);
+        await Promise.all([a.exit, b.exit]);
+        assert.ok(ra.tri && rb.tri, JSON.stringify([ra, rb]));
+        assert.deepEqual(ra.total, rb.total);
+        assert.ok(ra.reads + rb.reads <= N * 1.2 + 40, `together ${ra.reads} + ${rb.reads} reads`);
+        // opens that come and go while the index is being written (okdb's own open clears a half-built index)
+        const d = await open(c);
+        d.db.fts.drop('files', 'tri', d.ws.store.envName);
+        await d.close();
+        const w = child(c, 0, 'done');
+        const churn = [];
+        for (let i = 0; i < 4; i++) {
+            const k = child(c, 0, 'state');
+            churn.push(k);
+            await Promise.race([k.line('STATE'), new Promise((r) => setTimeout(r, 4000))]);
+            k.k.kill('SIGKILL');
+            await k.exit;
+        }
+        const rw = await result(w);
+        await w.exit;
+        assert.equal(rw.tri, true);
+        const e = await open(c);
+        try {
+            await until(() => e.ws.store.contentTri, 'ready');
+            await sameAsScan(e.ws, await scanOf(c.root));
+        } finally { await e.close(); }
+    });
+});

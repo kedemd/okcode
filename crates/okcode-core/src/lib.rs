@@ -10,6 +10,7 @@
 //! An okdb instance is single-threaded: it lives on one owner thread per database
 //! (`db::DbHost`); the store talks to it through okdb's C bridge (`DbHost::call`).
 pub mod db;
+pub mod fts_build;
 pub mod error;
 pub mod host;
 pub mod host_analysis;

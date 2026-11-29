@@ -275,6 +275,16 @@ impl DbHost {
         }
     }
 
+    /// An attached instance, on the host's JS thread (where nothing may wait on another okcode thread).
+    pub fn on_js_thread(&self) -> bool {
+        matches!(self.mode, Mode::Attached { .. }) && self.on_owner()
+    }
+
+    /// One request as okdb answers it: no waiting loop around `fts.ready` / `fts.reset`.
+    pub fn raw_call(&self, scope: &str, env: Option<&str>, method: &str, args: Vec<Value>) -> Result<Value> {
+        self.send(&request(scope, env, method, args))
+    }
+
     fn send(&self, req: &Value) -> Result<Value> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(closed_error());
@@ -401,11 +411,12 @@ impl DbHost {
     }
 }
 
-/// Start (`first` = the reset's `clear` argument) or continue (`None`: buildStep) an fts build until it settles:
-/// BUILD_CONTINUE resumes with `buildStep` (after a short sleep when it says `wait`, the ~fts flush being behind);
-/// FIELD_RESOLVER_PENDING parks nothing, so it is retried as a clearing `reset`. Shared by fts.reset and store.rs ensure_fts.
+/// Start (`first` = the reset's `clear` argument) or continue (`None`: buildStep) an fts build of STORED fields until it
+/// settles: BUILD_CONTINUE resumes with `buildStep` (after a short sleep when it says `wait`, the ~fts flush being behind).
+/// Bounded by progress, not by time: only 120 s of nothing but waiting (or of a pending resolver) gives up. Content indexes
+/// (a resolved field) are built by fts_build.rs, where the resolver never misses: a PENDING here restarts the scan.
 pub fn drive_build(db: &DbHost, ty: &str, name: &str, env: &str, first: Option<Value>) -> Result<()> {
-    let end = Instant::now() + FTS_DEADLINE;
+    let mut worked = Instant::now();
     let mut stepping = first.is_none();
     let mut clear = first.unwrap_or(Value::Bool(true));
     loop {
@@ -421,10 +432,12 @@ pub fn drive_build(db: &DbHost, ty: &str, name: &str, env: &str, first: Option<V
                 stepping = true;
                 if e.extra.get("details").and_then(|d| d.get("wait")) == Some(&Value::Bool(true)) {
                     std::thread::sleep(Duration::from_millis(10));
+                } else {
+                    worked = Instant::now();
                 }
             }
             Err(e) if e.code.as_deref() == Some("FIELD_RESOLVER_PENDING") => {
-                if Instant::now() >= end {
+                if worked.elapsed() >= FTS_DEADLINE {
                     return Err(e);
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -433,8 +446,8 @@ pub fn drive_build(db: &DbHost, ty: &str, name: &str, env: &str, first: Option<V
             }
             Err(e) => return Err(e),
         }
-        if Instant::now() >= end {
-            return Err(Error::code("FTS_READY_TIMEOUT", format!("fts build of {ty} did not settle in {}s", FTS_DEADLINE.as_secs())));
+        if worked.elapsed() >= FTS_DEADLINE {
+            return Err(Error::code("FTS_READY_TIMEOUT", format!("fts build of {ty} made no progress for {}s", FTS_DEADLINE.as_secs())));
         }
     }
 }

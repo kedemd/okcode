@@ -1322,6 +1322,9 @@ impl Workspace {
                 f = self.scan.cv.wait(f).unwrap_or_else(|e| e.into_inner());
             }
         }
+        if let Some(st) = &self.store {
+            st.builder().stop();
+        }
         self.flush()?;
         if let Some(st) = &self.store {
             st.set_text_source(None);

@@ -189,6 +189,7 @@ impl Workspace {
     /// accelerator returns a superset of the matching files or nothing at all.
     fn narrow(&self, rels: Vec<String>, matcher: &Matcher, ready: bool) -> (Vec<String>, &'static str, Option<HashSet<String>>) {
         let fallback = if ready { "scan" } else { "direct" };
+        *self.grep.last_tri.lock().unwrap_or_else(|e| e.into_inner()) = None; // `timing` tells of THIS grep only
         if rels.is_empty() {
             return (rels, fallback, None);
         }
@@ -197,7 +198,7 @@ impl Workspace {
         // literals. Unknown (a needle too short, not ready, lagging) → the chain below.
         if ready && self.opts.trigram {
             if let Some(store) = self.store.as_ref().filter(|s| s.content_tri()) {
-                if let Some(cand) = self.trigram_narrow(store, matcher) {
+                if let Some((cand, via)) = self.trigram_narrow(store, matcher) {
                     if let Some(moved) = self.moved_set(&rels) {
                         let mut keep = cand;
                         keep.extend(moved.iter().cloned());
@@ -208,7 +209,7 @@ impl Workspace {
                             keep.extend(ix.store_errors.keys().cloned());
                         }
                         let kept = rels.into_iter().filter(|r| keep.contains(r)).collect();
-                        return (kept, "trigram", Some(moved));
+                        return (kept, via, Some(moved));
                     }
                 }
             }
@@ -252,7 +253,7 @@ impl Workspace {
     /// sound answer (an alternative with no answerable literal). `trigram_and`: a case-sensitive or ASCII
     /// ignore-case literal with more than `trigram_and_min` trigram candidates also asks the word index
     /// and keeps the intersection (two sound supersets).
-    fn trigram_narrow(&self, store: &crate::store::Store, matcher: &Matcher) -> Option<HashSet<String>> {
+    fn trigram_narrow(&self, store: &crate::store::Store, matcher: &Matcher) -> Option<(HashSet<String>, &'static str)> {
         if store.tri_query() {
             return self.trigram_tree(store, matcher);
         }
@@ -298,18 +299,18 @@ impl Workspace {
         }
         *self.grep.last_tri.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(json!({ "asked": asked, "keys": nk, "unvouched": nu, "pending": np, "word": word_n, "answered": answered }));
-        answered.then_some(out)
+        answered.then_some((out, "trigram"))
     }
 
     /// okdb with `containsQuery`: the whole needle tree (`needles::contains_tree`) in ONE call, okdb
     /// intersecting / uniting and stopping an AND at `stop_at` candidates. Word conjuncts (`trigram_and`)
     /// only where `needles::word_ok` (ASCII folding is enough for the match). None = scan.
-    fn trigram_tree(&self, store: &crate::store::Store, matcher: &Matcher) -> Option<HashSet<String>> {
+    fn trigram_tree(&self, store: &crate::store::Store, matcher: &Matcher) -> Option<(HashSet<String>, &'static str)> {
         let word = self.opts.trigram_and;
         let lit = matcher.literal.is_some();
         let folds = okcode_analysis::grep::regex_folds(&matcher.source, matcher.ignore_case);
-        let tree = super::needles::required_runs(matcher.literal.as_deref(), &matcher.source)
-            .and_then(|alts| super::needles::contains_tree(&alts, &|n: &str| word && super::needles::word_ok(n, lit, folds)));
+        let alts = super::needles::required_runs(matcher.literal.as_deref(), &matcher.source);
+        let tree = alts.as_ref().and_then(|a| super::needles::contains_tree(a, &|n: &str| word && super::needles::word_ok(n, lit, folds)));
         // okdb stops narrowing an AND at `stopAt` candidates. On the local filesystem a candidate costs
         // a cheap read, so a few more okdb steps are not worth it past 64; behind any other facade
         // (shell / ssh / docker / a JS facade such as brain) every candidate is fetched over a transport:
@@ -328,10 +329,21 @@ impl Workspace {
         }
         let n = tree.as_ref().map_or(0, lits);
         let word_leaves = if n > 0 { json!(n) } else { Value::Null };
+        // With word leaves in the tree okdb may have answered from the word index alone (a trigram index that
+        // cannot answer makes its leaves unknown, and an AND drops those): say `trigram` only if it took part.
+        // Needles of 3+ chars are answerable by any working index, so one absent literal tells; a 2-char one may be
+        // too common, so the tree is asked again without word leaves.
+        let used = got.is_some()
+            && (n == 0
+                || match alts.as_ref() {
+                    Some(a) if a.iter().all(|alt| alt.iter().any(|s| s.chars().count() >= 3)) => store.trigram_candidates("\u{1}okcode-probe").is_some(),
+                    Some(a) => super::needles::contains_tree(a, &|_: &str| false).and_then(|t| store.trigram_query(&t, stop_at)).is_some(),
+                    None => false,
+                });
         *self.grep.last_tri.lock().unwrap_or_else(|e| e.into_inner()) = Some(
-            json!({ "query": tree, "keys": nk, "unvouched": nu, "pending": np, "word": word_leaves, "answered": got.is_some() }),
+            json!({ "query": tree, "keys": nk, "unvouched": nu, "pending": np, "word": word_leaves, "answered": got.is_some(), "used": used }),
         );
-        got.map(|g| g.keys.into_iter().chain(g.unvouched).chain(g.pending).collect())
+        got.map(|g| (g.keys.into_iter().chain(g.unvouched).chain(g.pending).collect(), if used { "trigram" } else { "index" }))
     }
 
     /// grepTexts(rels, ready) → the text of each readable rel. Ready: verified first, then served

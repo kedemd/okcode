@@ -553,8 +553,10 @@ impl Workspace {
             true
         })?;
         let mut out = Vec::new();
-        let ix = self.read_ix();
-        let has = |r: &str| ix.files.get(r).is_some_and(|f| f.indexed);
+        // a snapshot, not the index guard: the lookup queries the store, a db round trip that may need
+        // the JS thread, which may itself be waiting for the index lock
+        let indexed: std::collections::HashSet<String> = self.read_ix().files.iter().filter(|(_, f)| f.indexed).map(|(r, _)| r.clone()).collect();
+        let has = |r: &str| indexed.contains(r);
         let mut look = docs_links::StoreLookup { files: &has, store, cache: HashMap::new() };
         // a doc whose text could not be read is left out: its callfiles row is not written, so it is
         // resolved again next time

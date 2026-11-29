@@ -1269,6 +1269,9 @@ impl Workspace {
                 }
             }
         }
+        // Let go of the index before the tiebreak: it queries the store (a db round trip that may need the
+        // JS thread, which may be waiting for this lock, e.g. a content resolver).
+        drop(ix);
         // Tier first, then full-text relevance inside the tier, then the smaller symbol.
         let mut ranked: Vec<Map<String, Value>> = out.into_values().collect();
         sort_ranked(&mut ranked);

@@ -16,10 +16,10 @@ const { spawn } = require('child_process');
 const HELPER = path.join(__dirname, 'helpers', 'facade-load.js');
 const NESTED = path.join(__dirname, 'helpers', 'nested-load.js');
 const WRITES = ['grep', 'find', 'read', 'edit', 'sync'];
-// ask runs in a child of its own, with an embedding profile and no writes: with a JS facade, a profile
-// and concurrent writes, okdb's content resolvers can stall the JS thread on a read that needs it (a
-// separate, pre-existing issue — not the threadpool deadlock this file is about)
 const READS = ['ask', 'grep', 'find', 'read'];
+// everything at once over content full-text + an embedding profile: okdb's content resolvers run on the
+// JS thread while workers write, flush and query (the resolver/lock/flush hangs fixed after 72b126c)
+const ALL = ['grep', 'find', 'read', 'edit', 'sync', 'ask'];
 
 function run(cfg, env = {}, timeoutMs = 60000, script = HELPER) {
     return new Promise((resolve) => {
@@ -69,11 +69,22 @@ describe('concurrent calls over a JS facade', { concurrency: 4 }, () => {
         }
     }
 
+    for (const pool of [1, 4]) {
+        for (const facade of ['wrapped', 'slow']) {
+            it(`UV_THREADPOOL_SIZE=${pool}, 16 concurrent × each of ${ALL.join('/')} with content full-text and a profile, ${facade} facade`, async () => {
+                const res = await run({ n: 16, facade, fts: 'full', phases: [ALL] }, { UV_THREADPOOL_SIZE: String(pool) });
+                check(res, `pool ${pool} all ${facade}`);
+                assert.equal(res.r.edits, 16);
+            });
+        }
+    }
+
     it('worker threads are bounded: OKCODE_MAX_THREADS is a soft cap, the rest queue and still finish', async () => {
         const res = await run({ n: 64, facade: 'slow', phases: [WRITES] }, { UV_THREADPOOL_SIZE: '1', OKCODE_MAX_THREADS: '8' });
         check(res, 'cap 8');
-        // past the cap only by single steps when the queue stalls
-        assert.ok(res.r.livePeak <= 16, `live workers peaked at ${res.r.livePeak}`);
+        // past the cap only one worker per 50 ms of no progress (a loaded machine stalls a slow facade):
+        // bounded, never one thread per call (64 × 5 calls here)
+        assert.ok(res.r.livePeak <= 32, `live workers peaked at ${res.r.livePeak}`);
         assert.ok(res.r.livePeak >= 2, `the pool grew (${res.r.livePeak})`);
     });
 

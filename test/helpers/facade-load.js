@@ -58,8 +58,8 @@ function facadeOver(inner, slow) {
     }));
     await db.open();
     const profiles = cfg.phases.flat().includes('ask') ? [{ name: 'p', embedder: { type: 'fake', model: 'fake' }, dims: 16 }] : undefined;
-    // fts 'symbols': no resolved content field. okdb's content resolver path stalls the JS thread with a JS
-    // facade under load (a separate, pre-existing issue; see the commit message), not what this exercises.
+    // fts 'symbols' unless asked: cfg.fts 'full' adds the content index (okdb resolves file content
+    // through okcode on the JS thread)
     const store = await openStore({ db, id: 'fc', access, profiles, fts: cfg.fts || 'symbols' });
     const ws = await openWorkspace({ id: 'fc', access, store });
     await ws.refresh();

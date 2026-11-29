@@ -319,6 +319,9 @@ impl DbHost {
         if scope == "fts" && method == "reset" {
             return self.fts_reset(&args);
         }
+        if scope == "fts" && method == "flush" {
+            return self.fts_flush(&args);
+        }
         self.send(&request(scope, env, method, args))
     }
 
@@ -357,6 +360,13 @@ impl DbHost {
 // ───────────────────────── fts waits (on the CALLING thread) ─────────────────────────
 
 const FTS_DEADLINE: Duration = Duration::from_millis(120_000);
+/// One fts.flush wait from a worker: short, so the owner (the JS thread when attached) is never held
+/// while the flush needs it (a content resolver's facade read runs there).
+const FLUSH_SLICE_MS: u64 = 50;
+
+fn is_flush_timeout(e: &Error) -> bool {
+    matches!(e.code.as_deref(), Some("FTS_FLUSH_TIMEOUT") | Some("TIMEOUT")) || e.message.contains("timed out")
+}
 
 fn env_name(v: Option<&Value>) -> Result<String> {
     match v {
@@ -387,6 +397,26 @@ impl DbHost {
                     std::thread::sleep(Duration::from_millis(2))
                 }
                 Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// `fts.flush(type, env, timeout?)`: on the owner thread one call as given; from any other thread short
+    /// slices (FLUSH_SLICE_MS) retried until done or the deadline (the 3rd argument in ms, or 120 s), so the
+    /// owner gets back to its loop between slices.
+    fn fts_flush(&self, a: &[Value]) -> Result<Value> {
+        if self.on_owner() {
+            return self.send(&request("fts", None, "flush", a.to_vec()));
+        }
+        let ty = a.first().cloned().unwrap_or(Value::Null);
+        let env = a.get(1).cloned().unwrap_or(Value::Null);
+        let limit = a.get(2).and_then(Value::as_f64).filter(|t| *t > 0.0).map(|t| Duration::from_millis(t as u64)).unwrap_or(FTS_DEADLINE);
+        let end = Instant::now() + limit;
+        loop {
+            match self.send(&request("fts", None, "flush", vec![ty.clone(), env.clone(), json!(FLUSH_SLICE_MS)])) {
+                Err(e) if is_flush_timeout(&e) && Instant::now() < end => std::thread::sleep(Duration::from_millis(2)),
+                Err(e) if matches!(e.code.as_deref(), Some("FIELD_RESOLVER_PENDING")) && Instant::now() < end => std::thread::sleep(Duration::from_millis(2)),
+                r => return r,
             }
         }
     }

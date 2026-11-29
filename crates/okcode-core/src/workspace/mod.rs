@@ -201,7 +201,11 @@ impl Workspace {
             let weak = Arc::downgrade(&ws);
             st.set_text_source(Some(Arc::new(move |rel: &str, hash: &str| {
                 let ws = weak.upgrade()?;
-                let ix = ws.ix.read().ok()?;
+                // try_read, never read(): okdb's resolvers call this on the JS thread, and a worker can
+                // hold (or queue for) the index lock while it waits on that very thread. Contended = not
+                // cached: the resolver falls back to the stash, then a background facade read (pending,
+                // retried by okdb / by a worker's DbHost::call).
+                let ix = ws.ix.try_read().ok()?;
                 let f = ix.files.get(rel)?;
                 (f.hash.as_deref() == Some(hash)).then(|| f.content.clone()).flatten()
             })));

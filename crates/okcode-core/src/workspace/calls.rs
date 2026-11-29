@@ -843,11 +843,15 @@ fn config_digest(rel: &str, text: &str) -> String {
     }
 }
 
-/// Python source roots made by package markers (`__init__.py` chains): the edge resolver's rule.
-fn init_roots<'a>(rels: impl Iterator<Item = &'a str>) -> std::collections::BTreeSet<String> {
+/// Python source roots made by package markers (`__init__.py` chains), in the order the edge resolver
+/// tries them (files in index order).
+fn init_roots<'a>(rels: impl Iterator<Item = &'a str>) -> Vec<String> {
     let parent = |p: &str| p.rsplit_once('/').map_or(String::new(), |x| x.0.to_string());
-    let dirs: HashSet<String> = rels.filter(|r| r.rsplit('/').next() == Some("__init__.py")).map(parent).collect();
-    let mut out = std::collections::BTreeSet::new();
+    let mut dirs: indexmap::IndexSet<String> = indexmap::IndexSet::new();
+    for r in rels.filter(|r| r.rsplit('/').next() == Some("__init__.py")) {
+        dirs.insert(parent(r));
+    }
+    let mut out: indexmap::IndexSet<String> = indexmap::IndexSet::new();
     for d in &dirs {
         let mut at = d.clone();
         while !at.is_empty() && dirs.contains(&parent(&at)) {
@@ -855,7 +859,7 @@ fn init_roots<'a>(rels: impl Iterator<Item = &'a str>) -> std::collections::BTre
         }
         out.insert(parent(&at));
     }
-    out
+    out.into_iter().collect()
 }
 
 /// tsconfig `paths` entries without a `*`, as (the alias, the path its target names), per tsconfig.

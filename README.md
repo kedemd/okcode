@@ -113,6 +113,10 @@ okcode find retry --store /data/okcode --id api   # a shared store holding many 
 | edit    | `edit(target, body, { at })`, `editBatch({ at, edits: [{ target, body }] })`, `writeAt(file, a, b, body, { at })`, `writeWholeFile(file, text, { create \| expectedHash })`, `syntaxCheck(file)` (`node --check` on the target, through the facade's `exec`) |
 | manage  | `sync({ force })`, `refresh()`, `flush()`, `stats()`, `scanWarnings()`, `close()`                                              |
 
+`close()` is final, for `oc` and for a workspace: calls already in flight finish first, later calls reject with
+`OKCODE_CLOSED`, and once it resolves nothing of it runs any more (no pending store writes, no flusher). A host that
+passes its own okdb (`db`, or `openStore`) awaits `close()` before `db.close()`.
+
 `ws.store` (null when `index: 'none'`) is the workspace's okdb side: `envName`, `env` (the okdb env), `ask(q, { profile, limit })`
 (one profile's raw vector hits), `search(q, limit, mode)` (the symbol full-text index), `profiles()`, and `settle({ profile })`,
 which resolves once that profile's embeddings have caught up.

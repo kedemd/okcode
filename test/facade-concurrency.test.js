@@ -102,10 +102,11 @@ describe('concurrent calls over a JS facade', { concurrency: 4 }, () => {
         });
     }
 
-    it('close while calls are in flight: every call settles (some reject), no hang, no leak', async () => {
+    it('close while calls are in flight: every call settles (later ones OKCODE_CLOSED), db.close after it, no hang, no leak', async () => {
         for (const pool of [1, 4]) {
             const res = await run({ n: 16, facade: 'slow', close: true, phases: [WRITES] }, { UV_THREADPOOL_SIZE: String(pool) });
             check(res, `close, pool ${pool}`, { failures: false });
+            for (const f of res.r.failures) assert.match(f, /OKCODE_CLOSED/, f);
         }
     });
 });

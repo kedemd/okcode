@@ -126,9 +126,9 @@ function facadeOver(inner, slow) {
     clearInterval(peak);
     tasksPeak = Math.max(tasksPeak, tasks());
     const failures = results.filter(Boolean);
-    // close is a flush, not an end state: calls still in flight after the early close queue more saves,
-    // so close again once everything settled — db.close() with a save in flight blocks in okdb
-    await ws.close();
+    // close() is final (in-flight calls finish, later ones are refused, the flusher ends): db.close() may
+    // follow it directly
+    if (!cfg.close) await ws.close();
     stage('ws closed');
     await db.close();
     stage('db closed');

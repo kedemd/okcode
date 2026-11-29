@@ -158,6 +158,9 @@ pub struct ScanState {
     cv: Condvar,
     flush: Arc<FlushShared>,
     flusher: Mutex<Option<mpsc::Sender<Batch>>>,
+    flusher_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// set by close() after its last flush
+    flush_closed: std::sync::atomic::AtomicBool,
     /// cache of analyzerVersionFor per path shape
     versions: Mutex<HashMap<String, Option<String>>>,
     /// Weak handle to the owning workspace, set once by `Workspace::open` (mod.rs).
@@ -1074,10 +1077,15 @@ impl Workspace {
         let store = self.store.clone()?;
         let mut g = self.scan.flusher.lock().unwrap_or_else(|e| e.into_inner());
         if g.is_none() {
+            // closed, past its last flush: no new flusher
+            if self.scan.flush_closed.load(Ordering::SeqCst) {
+                return None;
+            }
             let (tx, rx) = mpsc::channel();
             let shared = Arc::clone(&self.scan.flush);
             let ws = Arc::clone(&self.scan.weak);
-            std::thread::Builder::new().name("okcode-flush".into()).spawn(move || flusher_loop(store, shared, ws, rx)).ok()?;
+            let t = std::thread::Builder::new().name("okcode-flush".into()).spawn(move || flusher_loop(store, shared, ws, rx)).ok()?;
+            *self.scan.flusher_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
             *g = Some(tx);
         }
         g.clone()
@@ -1314,7 +1322,14 @@ impl Workspace {
         }))
     }
 
+    /// close() — final: new calls are refused (OKCODE_CLOSED), the ones in flight finish first, then the
+    /// background walk, the last flush and the flusher thread end. A host closes its okdb only after
+    /// this resolved. A second close waits for the first.
     pub fn close(&self) -> Result<Value> {
+        self.gate.close(|| self.close_now()).unwrap_or(Ok(Value::Null))
+    }
+
+    fn close_now(&self) -> Result<Value> {
         // A walk a grep or glob started in the background finishes before the store is let go.
         {
             let mut f = self.scan.flags.lock().unwrap_or_else(|e| e.into_inner());
@@ -1322,11 +1337,18 @@ impl Workspace {
                 f = self.scan.cv.wait(f).unwrap_or_else(|e| e.into_inner());
             }
         }
-        self.flush()?;
+        let flushed = self.flush();
+        self.scan.flush_closed.store(true, Ordering::SeqCst);
+        // the flusher ends: no sender, its queue drained, the thread joined (never schedules again: flusher()
+        // refuses once closed)
+        drop(self.scan.flusher.lock().unwrap_or_else(|e| e.into_inner()).take());
+        if let Some(t) = self.scan.flusher_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = t.join();
+        }
         if let Some(st) = &self.store {
             st.set_text_source(None);
         }
-        Ok(Value::Null)
+        flushed.map(|_| Value::Null)
     }
 }
 

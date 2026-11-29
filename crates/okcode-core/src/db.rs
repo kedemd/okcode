@@ -412,7 +412,7 @@ impl DbHost {
 }
 
 /// A `FIELD_RESOLVER_PENDING` of an okdb that parks the build (`capabilities().buildParks`): resume with `buildStep`.
-pub fn parked(e: &Error) -> bool {
+pub fn build_parked(e: &Error) -> bool {
     e.extra.get("details").and_then(|d| d.get("parked")) == Some(&Value::Bool(true))
 }
 
@@ -445,7 +445,7 @@ pub fn drive_build_until(db: &DbHost, ty: &str, name: &str, env: &str, first: Op
                     worked = Instant::now();
                 }
             }
-            Err(e) if parked(&e) => {
+            Err(e) if build_parked(&e) => {
                 (stepping, parks) = (true, true);
                 let now = e.extra.get("details").and_then(|d| d.get("scanned")).cloned().unwrap_or(Value::Null);
                 if now != scanned {

@@ -89,7 +89,7 @@ impl Builder {
                     };
                     let r = match first {
                         Ok(_) => Ok(()),
-                        Err(e) if matches!(e.code.as_deref(), Some("FTS_BUILD_CONTINUE")) || crate::db::parked(&e) => {
+                        Err(e) if matches!(e.code.as_deref(), Some("FTS_BUILD_CONTINUE")) || crate::db::build_parked(&e) => {
                             crate::db::drive_build_until(&me.db, FILES, name, &me.env, None, &stop)
                         }
                         Err(e) => Err(e),

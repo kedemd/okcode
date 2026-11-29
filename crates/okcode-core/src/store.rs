@@ -769,7 +769,7 @@ fn ensure_fts_named(db: &Arc<DbHost>, env_name: &str, ty: &str, name: &str, conf
         Err(e) if matches!(e.code.as_deref(), Some("FIELD_RESOLVER_PENDING") | Some("FTS_BUILD_CONTINUE")) => {
             // The index is registered. okdb-node's `ensure` (the JS `await db.fts.ensure`) finishes the
             // build whatever the processor role, so every process drives it here, not only a draining one.
-            let first = if e.code.as_deref() == Some("FIELD_RESOLVER_PENDING") && !crate::db::parked(&e) { Some(Value::Bool(true)) } else { None };
+            let first = if e.code.as_deref() == Some("FIELD_RESOLVER_PENDING") && !crate::db::build_parked(&e) { Some(Value::Bool(true)) } else { None };
             crate::db::drive_build(db, ty, name, env_name, first).map_err(|e| e.message)
         }
         Err(e) => Err(e.message),

@@ -3,7 +3,9 @@
 use super::scan::{dot_prune, own_transient, Gitignore, Row};
 use super::Workspace;
 use crate::error::{Error, Result};
-use okcode_analysis::access::{DirList, DirRow, StatRow, DEFAULT_SKIP};
+use okcode_analysis::access::{Access, CommitOpts, CommitResult, Dialect, DirList, DirRow, ExecOut, ListOpts, ListOut, LockOutcome, StatRow, DEFAULT_SKIP};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use serde_json::Value;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -38,8 +40,8 @@ struct Tree {
 #[derive(Default)]
 struct Checks {
     running: bool,
-    /// when the last good check BEGAN
-    ok: Option<Instant>,
+    /// when the last good whole check BEGAN, and the write epoch it began in
+    ok: Option<(Instant, u64)>,
     /// when the last failed one began
     bad: Option<Instant>,
 }
@@ -49,22 +51,24 @@ pub struct FreshState {
     checks: Mutex<Checks>,
     cv: Condvar,
     tree: Mutex<Tree>,
+    /// bumped after every write okcode makes through the facade (commit, exec, remove, lock): a check
+    /// that began before it says nothing about what came after
+    pub(super) epoch: Arc<AtomicU64>,
+    /// the recorded paths (and .gitignore, last), rebuilt when the index generation moves
+    paths: Mutex<Option<(u64, Arc<Vec<String>>)>>,
 }
 
 thread_local! {
-    /// this thread's current call was preceded by a good check of its own window 0
-    static CHECKED: Cell<bool> = const { Cell::new(false) };
+    /// this thread's current call was preceded by a good check that began after it arrived:
+    /// (workspace, write epoch). Within it the call's own stats are that check's.
+    static CHECKED: Cell<Option<(usize, u64)>> = const { Cell::new(None) };
     /// full_scan is on this thread's stack
     static RECORDING: Cell<bool> = const { Cell::new(false) };
     /// a walk on this thread is recording directories
     static PENDING: Cell<Option<(DirList, Option<StatRow>, Instant, Instant)>> = const { Cell::new(None) };
 }
 
-pub(super) fn just_checked() -> bool {
-    CHECKED.with(|c| c.get())
-}
-
-pub struct Checked(bool);
+pub struct Checked(Option<(usize, u64)>);
 impl Drop for Checked {
     fn drop(&mut self) {
         CHECKED.with(|c| c.set(self.0));
@@ -105,31 +109,58 @@ impl Workspace {
         self.opts.skip.clone().unwrap_or_else(|| DEFAULT_SKIP.iter().map(|s| s.to_string()).collect())
     }
 
+    fn me(&self) -> usize {
+        self as *const Workspace as usize
+    }
+
+    /// The current call was preceded by its own good check, and okcode wrote nothing since: what is
+    /// recorded is what is on disk (as of that check), no stat needed.
+    pub(super) fn just_checked(&self) -> bool {
+        CHECKED.with(|c| c.get()) == Some((self.me(), self.fresh.epoch.load(Ordering::SeqCst)))
+    }
+
     /// Before `method`: the check, when the verb wants one.
-    pub(super) fn freshen(&self, method: &str) -> Checked {
-        let was = CHECKED.with(|c| c.get());
+    pub(super) fn freshen(&self, method: &str, args: &[Value]) -> Checked {
+        let was = CHECKED.with(|c| c.replace(None));
         let window = match method {
             "grep" | "glob" => 0,
             "find" | "ask" | "files" | "symbols" | "outline" | "mentions" | "refs" | "importers" | "callers" | "callees" | "impact" | "docs"
             | "coverage" | "subtypes" | "supertypes" | "structure" | "packages" | "stats" => self.opts.freshness_window_ms,
-            _ => {
-                CHECKED.with(|c| c.set(false));
-                return Checked(was);
-            }
+            _ => return Checked(was),
         };
-        let ok = self.check_fresh(Duration::from_millis(window));
-        CHECKED.with(|c| c.set(ok && window == 0));
+        let mine = match scope_of(method, args) {
+            Some(scope) => self.check_scoped(&scope),
+            None => self.check_window(Duration::from_millis(window)),
+        };
+        CHECKED.with(|c| c.set(mine.map(|e| (self.me(), e))));
         Checked(was)
     }
 
     pub(super) fn freshen_miss(&self) -> bool {
-        self.check_fresh(Duration::ZERO)
+        let mine = self.check_window(Duration::ZERO);
+        CHECKED.with(|c| c.set(mine.map(|e| (self.me(), e))));
+        mine.is_some()
     }
 
-    /// True: a check that began no earlier than `window` before this call went well.
-    pub fn check_fresh(&self, window: Duration) -> bool {
+    /// A check of `scope` (and the directories above it) alone: never shared, never recorded as a
+    /// whole check. Some(epoch it began in) when good.
+    fn check_scoped(&self, scope: &[String]) -> Option<u64> {
         if !self.fresh_on() || self.opts.trust_fresh || !lock(&self.fresh.tree).valid {
-            return false; // the open walks; a cold grep must not wait for it
+            return None;
+        }
+        let e = self.fresh.epoch.load(Ordering::SeqCst);
+        self.run_check(Some(scope)).then_some(e)
+    }
+
+    pub fn check_fresh(&self, window: Duration) -> bool {
+        self.check_window(window).is_some()
+    }
+
+    /// A check that began no earlier than `window` before this call, with no write of okcode's since,
+    /// went well. Some(its epoch) only if it began after this call arrived (this call's own).
+    fn check_window(&self, window: Duration) -> Option<u64> {
+        if !self.fresh_on() || self.opts.trust_fresh || !lock(&self.fresh.tree).valid {
+            return None; // the open walks; a cold grep must not wait for it
         }
         let arrived = Instant::now();
         let since = arrived.checked_sub(window).unwrap_or(arrived);
@@ -137,11 +168,13 @@ impl Workspace {
         {
             let mut c = lock(&self.fresh.checks);
             loop {
-                if c.ok.is_some_and(|t| t >= since) {
-                    return true;
+                let now_e = self.fresh.epoch.load(Ordering::SeqCst);
+                if let Some((t, e)) = c.ok.filter(|(t, e)| *t >= since && *e == now_e) {
+                    // an older one serves the window, but the call still stats what it quotes
+                    return if t >= arrived { Some(e) } else { Some(u64::MAX) };
                 }
                 if c.bad.is_some_and(|t| t >= arrived) {
-                    return false;
+                    return None;
                 }
                 if !c.running {
                     break;
@@ -151,22 +184,27 @@ impl Workspace {
             c.running = true;
             begun = Instant::now();
         }
-        struct Done<'a>(&'a FreshState, Instant, bool);
+        let epoch = self.fresh.epoch.load(Ordering::SeqCst);
+        struct Done<'a>(&'a FreshState, Instant, u64, bool);
         impl Drop for Done<'_> {
             fn drop(&mut self) {
                 let mut c = lock(&self.0.checks);
                 c.running = false;
-                *(if self.2 { &mut c.ok } else { &mut c.bad }) = Some(self.1);
+                if self.3 {
+                    c.ok = Some((self.1, self.2));
+                } else {
+                    c.bad = Some(self.1);
+                }
                 self.0.cv.notify_all();
             }
         }
-        let mut done = Done(&self.fresh, begun, false);
-        done.2 = self.run_check();
-        done.2
+        let mut done = Done(&self.fresh, begun, epoch, false);
+        done.3 = self.run_check(None);
+        done.3.then_some(epoch)
     }
 
     /// One check, alone with the walks (`scanning`).
-    fn run_check(&self) -> bool {
+    fn run_check(&self, scope: Option<&[String]>) -> bool {
         {
             let mut f = lock(&self.scan.flags);
             while f.scanning {
@@ -183,7 +221,7 @@ impl Workspace {
         }
         let _claim = Claim(self);
         let before = self.read_ix().generation;
-        let ok = match self.check_once() {
+        let ok = match self.check_once(scope) {
             Ok(()) => true,
             Err(e) => {
                 if std::env::var("OKCODE_TRACE_FRESH").is_ok() {
@@ -199,22 +237,46 @@ impl Workspace {
         ok
     }
 
-    fn check_once(&self) -> Result<()> {
-        let (paths, recorded): (Vec<String>, Vec<(u64, Option<f64>)>) = self.read_ix().files.values().map(|f| (f.rel.clone(), (f.size, f.mtime))).unzip();
+    /// The recorded paths, .gitignore last; shared until the index changes.
+    fn recorded_paths(&self) -> Arc<Vec<String>> {
+        let ix = self.read_ix();
+        let mut c = lock(&self.fresh.paths);
+        if let Some((g, p)) = c.as_ref().filter(|(g, _)| *g == ix.generation) {
+            let _ = g;
+            return p.clone();
+        }
+        let mut v: Vec<String> = Vec::with_capacity(ix.files.len() + 1);
+        v.extend(ix.files.keys().cloned());
+        v.push(GITIGNORE.into());
+        let p = Arc::new(v);
+        *c = Some((ix.generation, p.clone()));
+        p
+    }
+
+    fn check_once(&self, scope: Option<&[String]>) -> Result<()> {
+        let all = self.recorded_paths();
+        // In scope: a file below (or equal to) a scope path; a directory below one, or above one (a
+        // scope directory that appears, vanishes or moves changes a key above it). Always the root.
+        let in_scope = |p: &str| scope.is_none_or(|s| s.iter().any(|d| p == d || below(p, d)));
+        let scoped: Option<Vec<String>> = scope.map(|_| {
+            let mut v: Vec<String> = all[..all.len() - 1].iter().filter(|p| in_scope(p)).cloned().collect();
+            v.push(GITIGNORE.into());
+            v
+        });
+        let ask: &[String] = scoped.as_deref().unwrap_or(&all);
+        let paths = &ask[..ask.len() - 1];
         let (dirs, unsettled, keys, ignore, young_ignore) = {
             let t = lock(&self.fresh.tree);
             if !t.valid {
                 return Err(Error::msg("no recorded tree"));
             }
-            let dirs: Vec<String> = t.dirs.keys().cloned().collect();
+            let dirs: Vec<String> = t.dirs.keys().filter(|d| d.is_empty() || in_scope(d) || scope.is_some_and(|s| s.iter().any(|x| below(x, d)))).cloned().collect();
             let unsettled: Vec<bool> = dirs.iter().map(|d| !t.dirs[d].settled).collect();
             let keys: Vec<String> = dirs.iter().map(|d| t.dirs[d].key.clone()).collect();
             let young = t.ignore_rec.values().any(|d| !d.settled);
             (dirs, unsettled, keys, t.ignore.clone(), young)
         };
-        let mut ask = paths.clone();
-        ask.push(GITIGNORE.into());
-        let (mut rows, now_keys) = self.access.stat_tree(&ask, &dirs).map_err(Error::msg)?.ok_or_else(|| Error::msg("not supported"))?;
+        let (mut rows, now_keys) = self.access.stat_tree(ask, &dirs).map_err(Error::msg)?.ok_or_else(|| Error::msg("not supported"))?;
         if rows.len() != ask.len() || now_keys.len() != dirs.len() {
             return Err(Error::msg("statTree: not an answer to the question"));
         }
@@ -234,15 +296,14 @@ impl Workspace {
         let ix = self.read_ix();
         let moved: Vec<String> = paths
             .iter()
-            .zip(&recorded)
             .zip(&rows)
-            .filter(|((p, _), row)| {
+            .filter(|(p, row)| {
                 ix.files.get(*p).is_some_and(|f| match row {
                     StatRow::Found { size, mtime, .. } => f.size != *size || f.mtime != Some(*mtime),
                     StatRow::Missing => true,
                 })
             })
-            .map(|((p, _), _)| p.clone())
+            .map(|(p, _)| p.clone())
             .collect();
         drop(ix);
         if !moved.is_empty() {
@@ -408,6 +469,112 @@ impl Workspace {
     pub fn fresh_dirs(&self) -> usize {
         let t = lock(&self.fresh.tree);
         if t.valid { t.dirs.len() } else { 0 }
+    }
+}
+
+/// The part of the tree a grep (`paths`) or glob (anchored patterns) can see; None = all of it.
+fn scope_of(method: &str, args: &[Value]) -> Option<Vec<String>> {
+    let pats: Vec<String> = match method {
+        "grep" => match args.get(1).and_then(|o| o.get("paths")) {
+            Some(Value::String(s)) => vec![s.clone()],
+            Some(Value::Array(a)) => a.iter().map(|x| x.as_str().map(String::from)).collect::<Option<_>>()?,
+            _ => return None,
+        },
+        "glob" => match args.first() {
+            Some(Value::String(s)) => vec![s.clone()],
+            Some(Value::Array(a)) => a.iter().map(|x| x.as_str().map(String::from)).collect::<Option<_>>()?,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let mut out = vec![];
+    for p in pats {
+        let p = p.trim();
+        if method == "glob" && p.starts_with('!') {
+            continue; // an exclude narrows nothing it has to see
+        }
+        let p = p.trim_start_matches("./").trim_start_matches('/').trim_end_matches('/');
+        // A glob without a slash is a name at any depth.
+        if method == "glob" && !p.contains('/') {
+            return None;
+        }
+        let mut segs = vec![];
+        for s in p.split('/') {
+            if method == "glob" && s.contains(['*', '?', '[', '{', '\\']) {
+                break;
+            }
+            if s.is_empty() || s == "." || s == ".." {
+                return None;
+            }
+            segs.push(s);
+        }
+        if segs.is_empty() {
+            return None;
+        }
+        out.push(segs.join("/"));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The workspace's facade, with okcode's own writes marking every check before them as stale.
+pub(super) struct Watched {
+    pub inner: Arc<dyn Access>,
+    pub epoch: Arc<AtomicU64>,
+}
+
+impl Watched {
+    fn wrote<T>(&self, r: T) -> T {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        r
+    }
+}
+
+impl Access for Watched {
+    fn kind(&self) -> &str {
+        self.inner.kind()
+    }
+    fn dialect(&self) -> Dialect {
+        self.inner.dialect()
+    }
+    fn root(&self) -> Option<&str> {
+        self.inner.root()
+    }
+    fn check_path(&self, p: &str) -> std::result::Result<String, String> {
+        self.inner.check_path(p)
+    }
+    fn list(&self, o: &ListOpts) -> std::result::Result<ListOut, String> {
+        self.inner.list(o)
+    }
+    fn stat(&self, p: &[String], hash: bool) -> std::result::Result<Vec<(String, StatRow)>, String> {
+        self.inner.stat(p, hash)
+    }
+    fn read(&self, p: &[String]) -> std::result::Result<Vec<(String, Vec<u8>)>, String> {
+        self.inner.read(p)
+    }
+    fn commit(&self, p: &str, b: &[u8], o: &CommitOpts) -> Option<std::result::Result<CommitResult, String>> {
+        let r = self.inner.commit(p, b, o);
+        self.wrote(r)
+    }
+    fn lock(&self, p: &str, id: &str) -> std::result::Result<LockOutcome, String> {
+        let r = self.inner.lock(p, id);
+        self.wrote(r)
+    }
+    fn remove(&self, p: &[String]) -> std::result::Result<(), String> {
+        let r = self.inner.remove(p);
+        self.wrote(r)
+    }
+    fn exec(&self, c: &str) -> std::result::Result<ExecOut, String> {
+        let r = self.inner.exec(c);
+        self.wrote(r)
+    }
+    fn files_containing(&self, p: &[String], t: &str, i: bool) -> std::result::Result<Option<HashSet<String>>, String> {
+        self.inner.files_containing(p, t, i)
+    }
+    fn stat_tree(&self, p: &[String], d: &[String]) -> std::result::Result<Option<(Vec<StatRow>, Vec<Option<String>>)>, String> {
+        self.inner.stat_tree(p, d)
+    }
+    fn list_dirs(&self, d: &[String], r: bool, s: &[String]) -> std::result::Result<Option<DirList>, String> {
+        self.inner.list_dirs(d, r, s)
     }
 }
 

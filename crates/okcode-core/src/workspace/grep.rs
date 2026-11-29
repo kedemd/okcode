@@ -179,7 +179,7 @@ impl Workspace {
     /// workspace is trusted fresh (`trust_fresh`). None = the facade could not be reached.
     fn moved_set(&self, rels: &[String]) -> Option<HashSet<String>> {
         // The check this very call made just now already brought the index up to date.
-        if self.opts.trust_fresh || super::fresh::just_checked() {
+        if self.opts.trust_fresh || self.just_checked() {
             return Some(HashSet::new());
         }
         self.moved_of_list(rels).map(|v| v.into_iter().collect())

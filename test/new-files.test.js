@@ -443,3 +443,83 @@ it('reopen, and kill -9 in the middle of it all: what is on disk is what is foun
     await ws.close();
     void db;
 });
+
+describe('one round trip per grep, and okcode\'s own writes', () => {
+    for (const [name, make] of [['localFs', (r) => localFs(r)], ['bash', (r) => shell({ root: r, run: L })]]) {
+        it(`${name}: a grep makes one check and no stat of its own (narrowed or not, scoped or not)`, async () => {
+            const root = dir('rt');
+            for (let i = 0; i < 300; i++) put(root, `d${i % 6}/f${i}.js`, `const alpha_${i} = 1;\n`);
+            const c = counting(make(root));
+            const { ws } = await stored(c.access, path.dirname(root));
+            await ws.refresh();
+            await ws.flush();
+            await new Promise((r) => setTimeout(r, 2700)); // young directories are listed until they settle
+            await ws.grep('settle');
+            for (const [p, o] of [['alpha_7', {}], ['^const [a-z]+_[0-9]+', { regex: true }], ['alpha_7', { paths: ['d1'] }], ['^const', { regex: true, paths: ['d1', 'd2/f2.js'] }]]) {
+                await ws.grep(p, o);
+                for (const k of Object.keys(c.n)) c.n[k] = 0;
+                const r = await ws.grep(p, o);
+                assert.ok(r.total.files > 0);
+                assert.equal(c.n.statTree, 1, `${p} ${JSON.stringify(o)}`);
+                assert.equal(c.n.stat, 0, `${p} ${JSON.stringify(o)}: ${JSON.stringify(c.n)}`);
+                assert.equal(c.n.list + c.n.listDirs + c.n.read, 0, JSON.stringify(c.n));
+            }
+            // glob, and a lookup whose own check began after it arrived
+            for (const k of Object.keys(c.n)) c.n[k] = 0;
+            await ws.glob('d1/*.js', {});
+            await ws.find('alpha_9');
+            assert.equal(c.n.stat, 0, JSON.stringify(c.n));
+            await ws.close();
+        });
+    }
+
+    it('a scoped grep stats only its scope (and the directories above it), and sees the scope appear and move', async () => {
+        const root = dir('scope');
+        for (let i = 0; i < 40; i++) put(root, `a/b${i % 4}/f${i}.js`, 'alpha');
+        for (let i = 0; i < 40; i++) put(root, `z/y${i % 4}/f${i}.js`, 'alpha');
+        const c = counting(localFs(root));
+        const seen = [];
+        const st = c.access.statTree;
+        c.access.statTree = (p, d) => (seen.push([p, d]), st(p, d));
+        const ws = await openWorkspace({ id: 'x', access: c.access, options: OPT });
+        await ws.refresh();
+        await ws.grep('alpha', { paths: ['a/b1'] });
+        const [p, d] = seen.at(-1);
+        assert.deepEqual(p.filter((x) => x !== '.gitignore').every((x) => x.startsWith('a/b1/')), true);
+        assert.equal(p.length, 11);
+        assert.deepEqual([...d].sort(), ['', 'a', 'a/b1']);
+        const n = async (o) => (await ws.grep('alpha', { maxFiles: 1000, ...o })).total.files;
+        put(root, 'a/new/x.js', 'alpha');
+        assert.equal(await n({ paths: ['a/new'] }), 1, 'the scope appeared');
+        fs.renameSync(path.join(root, 'a/new'), path.join(root, 'a/moved'));
+        assert.equal(await n({ paths: ['a/new'] }), 0, 'the scope moved away');
+        assert.equal(await n({ paths: ['a/moved'] }), 1, 'and is found where it went');
+        put(root, 'z/y1/outside.js', 'alpha');
+        assert.equal(await n({ glob: '*.js', paths: ['a'] }), 41);
+        assert.equal(await n({}), 82, 'outside the scope: seen by the next whole check');
+        assert.equal((await ws.glob('z/y1/*.js', {})).total, 11);
+        // a scoped check is never taken for a whole one
+        const w = await openWorkspace({ id: 'w', access: localFs(root), options: { freshnessWindowMs: 60000 } });
+        await w.refresh();
+        await w.grep('alpha', { paths: ['a'] });
+        put(root, 'z/later.js', 'function laterOutside() {}');
+        assert.ok(JSON.stringify(await w.find('laterOutside')).includes('z/later.js'));
+    });
+
+    it('a write through the workspace makes the next lookup check again, within the window', async () => {
+        const root = dir('own');
+        put(root, 'a.js', 'function a() { return 1; }\nmodule.exports = { a };\n');
+        const inner = localFs(root);
+        // an exec that also leaves a file behind (a code generator run by a check)
+        const access = { ...inner, exec: async (cmd) => (fs.writeFileSync(path.join(root, 'generated.js'), 'function generatedByExec() {}\n'), inner.exec(cmd)) };
+        const ws = await openWorkspace({ id: 'x', access, options: { freshnessWindowMs: 60000 } });
+        await ws.refresh();
+        await ws.find('a');
+        await ws.syntaxCheck('a.js');
+        assert.ok(JSON.stringify(await ws.find('generatedByExec')).includes('generated.js'), 'exec');
+        const r = await ws.read('a');
+        put(root, 'side.js', 'function sideOfEdit() {}\n'); // within the window, beside an own edit
+        assert.ok((await ws.edit('a', 'function a() { return 2; }', { at: r.at })).ok);
+        assert.ok(JSON.stringify(await ws.find('sideOfEdit')).includes('side.js'), 'commit');
+    });
+});

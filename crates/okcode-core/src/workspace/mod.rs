@@ -188,6 +188,8 @@ impl Workspace {
             crate::release_free_memory();
         }
         let warm_at_start = !ix.files.is_empty();
+        let fresh = fresh::FreshState::default();
+        let access: Arc<dyn Access> = Arc::new(fresh::Watched { inner: access, epoch: fresh.epoch.clone() });
         let ws = Arc::new(Workspace {
             id: id.to_string(),
             access,
@@ -200,7 +202,7 @@ impl Workspace {
             warm_at_start,
             ix: RwLock::new(ix),
             scan: Default::default(),
-            fresh: Default::default(),
+            fresh,
             lookup: Default::default(),
             grep: Default::default(),
             library: Default::default(),

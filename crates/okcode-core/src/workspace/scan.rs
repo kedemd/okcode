@@ -535,9 +535,19 @@ impl Workspace {
                 Ok(VerifyOut { unverified: true, ..partial })
             }
         };
-        let lite = match self.stat_map(&want, false) {
-            Ok(l) => l,
-            Err(e) => return fail(e, VerifyOut::default()),
+        // This call's own check just stat-ed every recorded file: what is recorded is what is there.
+        let recorded: Option<HashMap<String, StatRow>> = self.just_checked().then(|| {
+            let ix = self.read_ix();
+            // (a record of no known mtime, or none at all, is asked about after all)
+            want.iter().map(|p| ix.files.get(p).and_then(|f| Some((p.clone(), StatRow::Found { size: f.size, mtime: f.mtime?, hash: None })))).collect::<Option<_>>()
+        }).flatten();
+        let lite = if let Some(r) = recorded {
+            r
+        } else {
+            match self.stat_map(&want, false) {
+                Ok(l) => l,
+                Err(e) => return fail(e, VerifyOut::default()),
+            }
         };
         let mut gone: Vec<String> = Vec::new();
         let mut changed: Vec<String> = Vec::new();
@@ -652,6 +662,9 @@ impl Workspace {
 
     /// movedOf as a list; None = the facade could not be reached.
     pub fn moved_of_list(&self, want: &[String]) -> Option<Vec<String>> {
+        if self.just_checked() {
+            return Some(vec![]);
+        }
         let lite = self.stat_map(want, false).ok()?;
         let ix = self.read_ix();
         Some(

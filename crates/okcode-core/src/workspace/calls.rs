@@ -2094,6 +2094,8 @@ mod tests {
         }
         assert_eq!(files("m.jsx", "import { target } from './esm';\nexport function t() { return <B onClick={target} x={other} />; }\n"), ["m.jsx#t → esm.ts#target"]);
         assert_eq!(files("m.js", "function target() {}\nfunction t(o) { with (o) { apply(target); } }\n"), Vec::<String>::new());
+        // the TYPE Function is not code built from text
+        assert_eq!(files("m.ts", "function target() {}\nexport function t(f: Function) { apply(target); }\n"), ["m.ts#t → m.ts#target"]);
         assert_eq!(files("m.ts", "import type { target } from './esm';\nexport function t() { apply(target as any); }\n"), Vec::<String>::new());
     }
 

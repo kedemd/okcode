@@ -23,6 +23,7 @@ struct Vals<'x> {
     sc: &'x Scoping,
     facts: HashMap<SymbolId, Fact>,
     out: Vec<(Span, String, String)>,
+    /// a `with`, or code built from text (`Function(…)`): any name may be rebound
     with: bool,
     /// `const m = require('x')`
     mods: HashMap<SymbolId, String>,
@@ -248,6 +249,7 @@ impl<'a, 'x> Visit<'a> for Vals<'x> {
         walk::walk_assignment_expression(self, it);
     }
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        self.with |= matches!(&it.callee, Expression::Identifier(i) if i.name == "Function" && self.free(i));
         // Object.assign(globalThis, …), Object.defineProperty(window, …)
         let on_object = matches!(&it.callee, Expression::StaticMemberExpression(m) if matches!(&m.object, Expression::Identifier(i) if matches!(i.name.as_str(), "Object" | "Reflect")));
         if let Some(o) = it.arguments.first().and_then(|a| a.as_expression()).filter(|_| on_object) {
@@ -260,6 +262,7 @@ impl<'a, 'x> Visit<'a> for Vals<'x> {
         walk::walk_call_expression(self, it);
     }
     fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
+        self.with |= matches!(&it.callee, Expression::Identifier(i) if i.name == "Function" && self.free(i));
         self.args(&it.arguments);
         walk::walk_new_expression(self, it);
     }
@@ -280,8 +283,8 @@ impl<'a, 'x> Visit<'a> for Vals<'x> {
 pub fn facts(g: &Geo, program: &Program) -> Vec<Value> {
     let sem = SemanticBuilder::new().build(program);
     let sc = sem.semantic.scoping();
-    // eval and `new Function` can rebind anything
-    if sc.root_scope_flags().contains(ScopeFlags::DirectEval) || sc.root_unresolved_references().iter().any(|(k, _)| matches!(k.as_str(), "eval" | "Function")) {
+    // a direct eval can rebind anything
+    if sc.root_scope_flags().contains(ScopeFlags::DirectEval) || sc.root_unresolved_references().iter().any(|(k, _)| k.as_str() == "eval") {
         return Vec::new();
     }
     let mut v = Vals { sc, facts: HashMap::new(), out: Vec::new(), with: false, mods: HashMap::new(), globals: Vec::new(), patched: Vec::new() };

@@ -2,17 +2,43 @@
 //! them and the docs naming it, over the stored call graph. A name several definitions carry is never
 //! merged: the candidates come back and the caller picks one. Call sites bound only by name are in
 //! `nameOnly`, apart from the callers.
+//!
+//! What the answer does NOT hold is part of it: `complete` is false with `reasons` ({ code, text })
+//! whenever a caller or a test may be missing, and `scope` names the edge kinds walked and not walked.
+//! A new edge kind (value references, say) joins by moving from `SCOPE_MISSING` to `SCOPE_WALKED`; its
+//! standing reason then goes with it.
 use super::calls::{expand_calls, is_test_file, mentions_of, walk_callers, ImpactOpts};
+use super::coverage::{state_of, State};
 use super::Workspace;
 use crate::error::{Error, Result};
 use crate::store::Store;
 use serde_json::{json, Value};
+use std::collections::HashSet;
+
+/// Edge kinds walked, and (kind, what it is) not walked.
+const SCOPE_WALKED: &[&str] = &["call"];
+const SCOPE_MISSING: &[(&str, &str)] = &[
+    ("value-reference", "a function passed, stored or aliased as a value"),
+    ("dynamic", "computed and reflective calls (obj[name]())"),
+    ("other-reference", "uses that are not calls (types, strings, generated code)"),
+];
 
 /// Candidates and name-only sites listed (both are counted further).
 const CANDIDATES_SHOWN: usize = 50;
+/// Walked callers whose supertypes are read (more: "at least").
+const MEMBERS_CHECKED: usize = 200;
 const NAME_ONLY_SHOWN: usize = 100;
 /// Stored rows of one name read (more: reported as "at least").
 const ROWS_OF_A_NAME: usize = 5000;
+
+/// The refusal of a depth that is not a whole number >= 1 (more than 5 is 5, as for callers); None = fine.
+pub(crate) fn bad_depth(symbol: &str, opts: &Value) -> Option<Value> {
+    let d = opts.get("depth").filter(|d| !d.is_null())?;
+    if d.as_f64().is_some_and(|f| f >= 1.0 && f.fract() == 0.0) {
+        return None;
+    }
+    Some(json!({ "ok": false, "symbol": symbol, "reason": format!("depth must be a whole number from 1 to 5, not {d}") }))
+}
 
 /// One definition: every row of one `rel#path` (overload signatures share it).
 struct Def {
@@ -115,6 +141,7 @@ impl Workspace {
         let d = hits.remove(0);
         let key = d.key();
         // One more than asked: the definition itself (recursion, a cycle) is not one of its callers.
+        let mut reasons: Vec<(&str, String)> = Vec::new();
         let w = walk_callers(&store, &[(key.clone(), d.name.clone())], o.depth, false, o.limit + 1)?;
         let recursive = w.nodes.contains_key(&key);
         let mut capped = w.capped;
@@ -141,6 +168,21 @@ impl Workspace {
                 "sites": n.sites, "via": n.via, "calls": n.calls, "test": test,
             }));
         }
+        // Callers past the depth: any resolved caller of the last level that the walk has not seen.
+        let walked: HashSet<String> = callers.iter().filter_map(|n| n.caller.as_ref().map(|c| format!("{}#{c}", n.file))).collect();
+        let mut depth_cut = false;
+        for n in callers.iter().filter(|n| n.depth == o.depth) {
+            let Some(c) = &n.caller else { continue };
+            let rows = expand_calls(store.calls_where("target", &format!("{}#{c}", n.file), None)?.0);
+            let seen = |r: &Value| {
+                let k = format!("{}#{}", r["file"].as_str().unwrap_or(""), r["caller"].as_str().unwrap_or(""));
+                k == key || w.nodes.contains_key(&k)
+            };
+            if rows.iter().any(|r| !seen(r)) {
+                depth_cut = true;
+                break;
+            }
+        }
         let levels: Vec<Value> = levels.iter().enumerate().filter(|(_, n)| **n > 0).map(|(i, n)| json!({ "depth": i + 1, "callers": n })).collect();
         // Sites that call this NAME and bound to no definition: they may call this one.
         let (rows, rows_cut) = store.calls_where("name", &d.name, Some(ROWS_OF_A_NAME))?;
@@ -160,6 +202,89 @@ impl Workspace {
                 json!({ "caller": who(f, r["caller"].as_str()), "file": f, "line": r["line"], "recv": r["recv"], "test": is_test_file(f) })
             })
             .collect();
+        // The same for every caller walked, each NAME read once: counted, never followed.
+        let mut by_name: indexmap::IndexMap<String, usize> = indexmap::IndexMap::new();
+        for k in &walked {
+            let name = k.split_once('#').map_or("", |(_, p)| p).rsplit('.').next().unwrap_or("").to_string();
+            if name != d.name {
+                *by_name.entry(name).or_default() += 1;
+            }
+        }
+        by_name.sort_keys();
+        let (mut deep_sites, mut deep_callers, mut deep_cut) = (0usize, 0usize, false);
+        let mut deep_tests: indexmap::IndexSet<String> = indexmap::IndexSet::new();
+        for (name, n) in &by_name {
+            let (rows, cut) = store.calls_where("name", name, Some(ROWS_OF_A_NAME))?;
+            deep_cut |= cut;
+            let sites: Vec<Value> = expand_calls(rows).into_iter().filter(|r| r["status"] == "ambiguous").collect();
+            if !sites.is_empty() {
+                deep_sites += sites.len();
+                deep_callers += n;
+            }
+            for f in sites.iter().filter_map(|r| r["file"].as_str()) {
+                if is_test_file(f) && !tests.contains(f) && !loose_tests.contains(f) {
+                    deep_tests.insert(f.to_string());
+                }
+            }
+        }
+        // The members it overrides: a call through the base type may land here.
+        let (bases, loose_bases) = self.overridden_by(&store, &d.file, &d.path, &d.kind)?;
+        let mut overridden: Vec<Value> = Vec::new();
+        for b in &bases {
+            let rows = expand_calls(store.calls_where("target", b, None)?.0);
+            let by: HashSet<String> = rows.iter().map(|r| who(r["file"].as_str().unwrap_or(""), r["caller"].as_str())).collect();
+            let t: std::collections::BTreeSet<&str> = rows.iter().filter_map(|r| r["file"].as_str()).filter(|f| is_test_file(f)).collect();
+            overridden.push(json!({ "symbol": b, "callers": by.len(), "sites": rows.len(), "tests": t }));
+        }
+        // The same for the callers walked: how many override a base member (counted, not followed).
+        let mut members: Vec<&String> = walked.iter().filter(|k| k.split_once('#').is_some_and(|(_, p)| p.contains('.'))).collect();
+        members.sort();
+        let deep_over_cut = members.len() > MEMBERS_CHECKED;
+        let mut deep_over = 0usize;
+        for k in members.into_iter().take(MEMBERS_CHECKED) {
+            let (f, p) = k.split_once('#').unwrap_or((k, ""));
+            deep_over += usize::from(!self.overridden_by(&store, f, p, "method")?.0.is_empty());
+        }
+        if !loose.is_empty() || rows_cut {
+            reasons.push(("name-only", format!("{}{} call site(s) name \"{}\" without being bound to a definition", loose.len(), if rows_cut { "+" } else { "" }, d.name)));
+        }
+        if deep_sites > 0 || deep_cut {
+            reasons.push(("name-only-deeper", format!("{deep_sites}{} call site(s) name one of {deep_callers} walked caller(s) without being bound; they are not followed", if deep_cut { "+" } else { "" })));
+        }
+        if capped {
+            reasons.push(("limit", format!("the walk stopped at {} callers", o.limit)));
+        }
+        if depth_cut {
+            reasons.push(("depth", format!("there are callers beyond depth {}", o.depth)));
+        }
+        if !overridden.is_empty() {
+            reasons.push(("overridden", format!("it overrides {} base member(s): calls through the base type are not followed", overridden.len())));
+        }
+        if deep_over > 0 || deep_over_cut {
+            reasons.push(("overridden-deeper", format!("{deep_over}{} walked caller(s) override a base member: calls through the base type are not followed", if deep_over_cut { "+" } else { "" })));
+        }
+        if loose_bases {
+            reasons.push(("unresolved-base", "its type has a base that is not resolved in this workspace: calls through it are unknown".into()));
+        }
+        if matches!(d.kind.as_str(), "class" | "interface" | "struct" | "trait" | "enum") {
+            reasons.push(("members", format!("only uses of the {} itself: callers of its members are not included", d.kind)));
+        }
+        let (mut failed, mut partial) = (0usize, 0usize);
+        for f in self.read_ix().files.values() {
+            match state_of(f) {
+                Some(State::Failed) => failed += 1,
+                Some(State::Partial) => partial += 1,
+                _ => {}
+            }
+        }
+        if failed + partial > 0 {
+            reasons.push(("not-parsed", format!("{failed} file(s) did not parse and {partial} parsed partly: calls in them may be missing (coverage)")));
+        }
+        if v.unverified {
+            reasons.push(("unverified", "the workspace could not be reached to check its files".into()));
+        }
+        reasons.push(("scope", format!("not covered: {}", SCOPE_MISSING.iter().map(|(_, t)| *t).collect::<Vec<_>>().join("; "))));
+        let reasons: Vec<Value> = reasons.into_iter().map(|(c, t)| json!({ "code": c, "text": t })).collect();
         let docs = mentions_of(&store, &[key.clone()])?;
         let doc_files: indexmap::IndexSet<String> = docs.iter().filter_map(|r| r["file"].as_str().map(String::from)).collect();
         let overrides = self.overrides_of(&store, &d.file, &d.path, &d.kind)?;
@@ -174,6 +299,11 @@ impl Workspace {
             "levels": levels,
             "impacted": impacted,
             "recursive": recursive,
+            "complete": reasons.is_empty(),
+            "reasons": reasons,
+            "scope": { "walked": SCOPE_WALKED, "notCovered": SCOPE_MISSING.iter().map(|(k, _)| *k).collect::<Vec<_>>() },
+            "declarations": d.lines.len(),
+            "depthCut": depth_cut,
             "capped": capped,
             "atLeast": if capped { json!(callers.len()) } else { Value::Null },
             "tests": tests.into_iter().collect::<Vec<_>>(),
@@ -184,7 +314,9 @@ impl Workspace {
                 "definitions": named.len(),
                 "definitionsAtLeast": named_cut,
                 "tests": loose_tests.into_iter().collect::<Vec<_>>(),
+                "deeper": { "sites": deep_sites, "callers": deep_callers, "atLeast": deep_cut, "tests": deep_tests.into_iter().collect::<Vec<_>>() },
             },
+            "overridden": overridden,
             "overrides": overrides,
             "docs": docs,
             "docFiles": doc_files.into_iter().collect::<Vec<_>>(),

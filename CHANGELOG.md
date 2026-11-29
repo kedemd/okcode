@@ -15,7 +15,9 @@
   Node (a missing file, a JSON syntax error in a config) are worded by the binary. `OKCODE_CLI_BINARY` chooses the binary.
 - `okcode impact <symbol|file#symbol> [--depth N]`, `ws.impact(symbol, { depth, limit })` and `code_impact { symbol }`: the
   callers of one definition by level, the test files among them, its overrides and the docs naming it. A shared name
-  lists its candidates (the CLI exits 1); call sites bound only by name are listed apart. The change form is unchanged.
+  lists its candidates (the CLI exits 1); call sites bound only by name are listed apart, and those of its callers counted (`nameOnly.deeper`). `complete` / `reasons` / `scope` say what may
+  be missing (name-only sites, depth, limit, base members it overrides, unparsed files, value references), and the text
+  always ends with it. The change form is unchanged.
 - The binary no longer panics when its reader goes away, the disk is full or an argument is not UTF-8, and an empty
   `OKDB_NATIVE_BINARY` counts as unset.
 - A source checkout without its native parts says how to build (`npm run build:native`) or install them.

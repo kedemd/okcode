@@ -45,6 +45,11 @@ pub fn need(v: Option<String>, usage: &str) -> Result<String, Exit> {
     }
 }
 
+/// The package's version (package.json at build time; the crates have none of their own).
+fn version() -> String {
+    serde_json::from_str::<serde_json::Value>(include_str!("../../../package.json")).ok().and_then(|v| v["version"].as_str().map(String::from)).unwrap_or_default()
+}
+
 type MgmtFn = fn(&Boot, &Args) -> Result<(), Exit>;
 type WsFn = fn(&look::Ws, &okcode_core::okcode::Opened) -> Result<(), Exit>;
 
@@ -142,6 +147,10 @@ fn run(a: &Args, no_args: bool) -> Result<(), Exit> {
         return if no_args { Err(Exit { code: 1, message: String::new() }) } else { Ok(()) };
     }
     let cmd = cmd.unwrap_or_default();
+    if std::env::var("OKCODE_VERBOSE").is_ok_and(|v| !v.is_empty()) {
+        let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "?".into());
+        err(&format!("# okcode {} {exe}", version()));
+    }
     let Some((_, how)) = COMMANDS.iter().find(|(n, _)| *n == cmd) else {
         return Err(Exit::fail(format!("unknown command \"{cmd}\" — okcode --help")));
     };

@@ -21,6 +21,8 @@ const clean = (extra = {}) => {
     for (const k of ['OKCODE_CLI_BINARY', 'OKCODE_NATIVE_BINARY', 'OKDB_NATIVE_BINARY', 'OKCODE_LAUNCHER_SPAWN', 'NODE_OPTIONS', 'NODE_PATH']) if (!(k in extra)) delete e[k];
     return e;
 };
+// 'execve' is the default mode: used for a binary that has been in place for ten minutes (a fresh copy runs as a child)
+const SETTLED = typeof process.execve === 'function' && Date.now() - Math.max(fs.statSync(process.execPath).mtimeMs, fs.statSync(process.execPath).ctimeMs) > 600000;
 const MODES = [['execve', {}], ['child process', { OKCODE_LAUNCHER_SPAWN: '1' }]];
 
 describe('the okcode launcher', { skip }, () => {
@@ -125,18 +127,21 @@ describe('the okcode launcher', { skip }, () => {
         it(`dies by the signal it gets, and leaves nothing running (${mode})`, async () => {
             const bin = putOkcode(path.join(base, `sig-${mode.replace(/ /g, '')}`), { native: false });
             // a C-less long runner: the real binary reading a body from a FIFO that never opens
+            // execve: Node's own executable, long in place; child: okcode's binary (it dies with its launcher)
+            const own = mode === 'execve' && SETTLED;
+            const EXE = own ? process.execPath : BINARY;
             const fifo = path.join(base, `fifo-${mode.replace(/ /g, '')}`);
             spawnSync('mkfifo', [fifo]);
             for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT', 'SIGKILL']) {
                 const store = path.join(base, `st-sig-${++n}`);
-                const p = spawn(process.execPath, [bin, 'write', 'x.js', '--create', '--file', fifo, '--store', store], { cwd: proj, detached: true, stdio: 'ignore', env: clean({ ...env, OKCODE_CLI_BINARY: BINARY, OKDB_NATIVE_BINARY: OKDB_NODE }) });
+                const p = spawn(process.execPath, [bin, ...(own ? ['-e', 'require("fs").mkdirSync(process.argv[1]); setInterval(() => {}, 1000)', store] : ['write', 'x.js', '--create', '--file', fifo, '--store', store])], { cwd: proj, detached: true, stdio: 'ignore', env: clean({ ...env, OKCODE_CLI_BINARY: EXE, OKDB_NATIVE_BINARY: OKDB_NODE }) });
                 const done = new Promise((res) => p.on('exit', (code, signal) => res({ code, signal })));
                 const mine = () => {
                     const out = [];
                     for (const d of fs.readdirSync('/proc').filter((x) => /^\d+$/.test(x))) {
                         try {
                             const c = fs.readFileSync(`/proc/${d}/cmdline`, 'utf8');
-                            if (c.includes(store) && c.startsWith(BINARY)) out.push(Number(d));
+                            if (c.includes(store) && c.startsWith(EXE) && !c.includes('bin/okcode.js')) out.push(Number(d));
                         } catch {}
                     }
                     return out;
@@ -152,7 +157,7 @@ describe('the okcode launcher', { skip }, () => {
                     }
                 };
                 await until(() => mine().length === 1 && fs.existsSync(store), 'the binary never started');
-                if (mode === 'execve') assert.deepEqual(mine(), [p.pid], 'the process itself became the binary');
+                if (own) assert.deepEqual(mine(), [p.pid], 'the process itself became the binary');
                 await new Promise((r) => setTimeout(r, 300));
                 process.kill(p.pid, sig); // the launcher only
                 assert.deepEqual(await done, { code: null, signal: sig });
@@ -172,12 +177,23 @@ describe('the okcode launcher', { skip }, () => {
             return f;
         };
         const named = fake(path.join(dir, 'named'), 'named');
-        fake(path.join(dir, 'beside'), 'beside');
+        const beside = path.join(dir, 'beside/okcode');
+        fs.mkdirSync(path.dirname(beside));
+        fs.copyFileSync(BINARY, beside);
+        fs.chmodSync(beside, 0o755);
         const addon = path.join(dir, 'beside/okcode.node');
         fs.writeFileSync(addon, '');
         const go = (env) => exec(process.execPath, [bin, '--help'], env);
         assert.equal(go({ OKCODE_CLI_BINARY: named, OKCODE_NATIVE_BINARY: addon }).stdout, 'named\n');
-        assert.equal(go({ OKCODE_NATIVE_BINARY: addon }).stdout, 'beside\n');
+        const which = (env) => /^# okcode (\S+) (.*)$/m.exec(exec(process.execPath, [bin, 'workspaces', '--store', path.join(dir, 'st')], { ...env, OKCODE_VERBOSE: '1', OKDB_NATIVE_BINARY: OKDB_NODE }).stderr).slice(1);
+        const V = require('../package.json').version;
+        assert.deepEqual(which({ OKCODE_NATIVE_BINARY: addon }), [V, fs.realpathSync(beside)]);
+        assert.deepEqual(which({}), [V, fs.realpathSync(path.join(dir, 'pkg/native', KEY, 'okcode'))]);
+        // a script beside the addon is not okcode
+        fake(path.join(dir, 'beside2'), 'script');
+        const scr = go({ OKCODE_NATIVE_BINARY: (fs.writeFileSync(path.join(dir, 'beside2/okcode.node'), ''), path.join(dir, 'beside2/okcode.node')) });
+        assert.deepEqual([scr.status, scr.stdout], [1, '']);
+        assert.match(scr.stderr, /^OKCODE_NO_NATIVE: .*is a script.*reinstall/);
         assert.match(go({}).stdout, /^okcode — /);
         assert.match(go({ OKCODE_NATIVE_BINARY: '/nonexistent/okcode.node' }).stdout, /^okcode — /, 'falls through');
         const gone = go({ OKCODE_CLI_BINARY: '/nonexistent/okcode' });
@@ -187,7 +203,80 @@ describe('the okcode launcher', { skip }, () => {
         fs.writeFileSync(plain, 'x');
         const no = go({ OKCODE_CLI_BINARY: plain });
         assert.equal(no.status, 1);
-        assert.match(no.stderr, /cannot run .*plain/);
+        assert.match(no.stderr, /^OKCODE_NO_NATIVE: .*plain is not executable here/);
+    });
+
+    for (const [mode, env] of MODES) {
+        it(`a real executable: argv, env, stdin, cwd, exit code, pid (${mode})`, async () => {
+            const dir = path.join(base, `elf-${mode.replace(/ /g, '')}`);
+            const bin = putOkcode(dir, { native: false });
+            const args = ['a b', '', '$(touch pwned)', '*', '"q"', "it's", '--x=é', '\n'];
+            const code = 'let i="";process.stdin.on("data",d=>i+=d).on("end",()=>{console.log(JSON.stringify({a:process.argv.slice(1),i,p:process.env.PROBE,cwd:process.cwd(),pid:process.pid}));process.exitCode=37})';
+            const p = spawn(process.execPath, [bin, '-e', code, '--', ...args], { cwd: dir, env: clean({ ...env, OKCODE_CLI_BINARY: process.execPath, PROBE: 'p q' }) });
+            let text = '';
+            p.stdout.on('data', (d) => (text += d));
+            p.stdin.end('in\n');
+            const status = await new Promise((r) => p.on('close', r));
+            const got = JSON.parse(text);
+            assert.equal(status, 37);
+            assert.deepEqual([got.a, got.i, got.p, got.cwd], [args, 'in\n', 'p q', fs.realpathSync(dir)]);
+            assert.equal(got.pid === p.pid, mode === 'execve' && SETTLED);
+        });
+
+        it(`a bundled binary that cannot run is refused, never handed to a shell (${mode})`, () => {
+            const dir = path.join(base, `bad-${mode.replace(/ /g, '')}`);
+            const bin = putOkcode(dir);
+            const file = path.join(dir, 'native', KEY, 'okcode');
+            const good = fs.readFileSync(BINARY);
+            const arm = Buffer.from(good);
+            arm.writeUInt16LE(183, 18);
+            const cases = [
+                ['empty', Buffer.alloc(0), /is empty/],
+                ['text', Buffer.from('touch pwned\n'), /no ELF header/],
+                ['script', Buffer.from('#!/bin/sh\ntouch pwned\n'), /is a script/],
+                ['other machine', arm, /is not built for x64/],
+                ['header cut', good.subarray(0, 40), /is truncated/],
+                ['cut at 1 MB', good.subarray(0, 1 << 20), /is truncated/],
+                ['last bytes cut', good.subarray(0, good.length - 100), /is truncated/],
+            ];
+            for (const [name, bytes, why] of cases) {
+                fs.writeFileSync(file, bytes);
+                const r = exec(process.execPath, [bin, 'find', 'x'], env);
+                assert.deepEqual([r.status, r.signal, r.stdout], [1, null, ''], name);
+                assert.match(r.stderr, why, name);
+                assert.match(r.stderr, /^OKCODE_NO_NATIVE: okcode: .*reinstall @kedem\/okcode.*\n$/, name);
+            }
+            assert.equal(fs.existsSync(path.join(proj, 'pwned')), false);
+            // the same through OKCODE_CLI_BINARY (a script is fine there, see above)
+            const junk = path.join(dir, 'junk');
+            fs.writeFileSync(junk, 'touch pwned\n', { mode: 0o755 });
+            assert.match(exec(process.execPath, [bin, 'find', 'x'], { ...env, OKCODE_CLI_BINARY: junk }).stderr, /no ELF header\); OKCODE_CLI_BINARY must name/);
+            // not executable, and open for writing
+            fs.writeFileSync(file, good);
+            fs.chmodSync(file, 0o644);
+            assert.match(exec(process.execPath, [bin, 'find', 'x'], env).stderr, /^OKCODE_NO_NATIVE: .*is not executable here/);
+            fs.chmodSync(file, 0o755);
+            const fd = fs.openSync(file, 'r+');
+            const busy = exec(process.execPath, [bin, 'find', 'x'], env);
+            fs.closeSync(fd);
+            assert.deepEqual([busy.status, busy.signal], [1, null]);
+            assert.match(busy.stderr, /^OKCODE_NO_NATIVE: .*is being written/);
+        });
+    }
+
+    it('child mode: a crash is 128+n; one Ctrl-C reaches the CLI once', async () => {
+        const bin = putOkcode(path.join(base, 'crash'), { native: false });
+        const go = (code, o = {}) => spawn(process.execPath, [bin, '-e', code], { ...o, env: clean({ OKCODE_LAUNCHER_SPAWN: '1', OKCODE_CLI_BINARY: process.execPath }) });
+        const end = (p) => new Promise((r) => p.on('close', (code, signal) => r([code, signal])));
+        for (const [sig, n] of [['SIGSEGV', 139], ['SIGBUS', 135]]) assert.deepEqual(await end(go(`process.kill(process.pid, '${sig}'); setInterval(() => {}, 1000)`)), [n, null]);
+        const p = go('let n=0;process.on("SIGINT",()=>{n++;if(n===1)setTimeout(()=>{console.log(n);process.exit(5)},100)});console.log("up");setInterval(()=>{},1000)', { detached: true });
+        let text = '';
+        p.stdout.on('data', (d) => {
+            text += d;
+            if (text === 'up\n') process.kill(-p.pid, 'SIGINT'); // the group, as a terminal does
+        });
+        assert.deepEqual(await end(p), [5, null]);
+        assert.equal(text, 'up\n1\n');
     });
 
     it('says what is missing: package, unsupported platform, source checkout — CLI and library', () => {

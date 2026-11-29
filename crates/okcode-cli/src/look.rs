@@ -567,6 +567,9 @@ pub fn read_at(w: &Ws) -> R {
     let from = num_pos(a.positional.get(1));
     // Number(positional[2] || positional[1])
     let to = num_pos(a.positional.get(2).filter(|x| !x.is_empty()).or(a.positional.get(1)));
+    if from.is_null() || to.is_null() {
+        return Err(Exit::fail("InvalidArg: Failed to convert js number to serde_json::Number".into()));
+    }
     let at = fv(a, "at").filter(truthy).unwrap_or(Value::Null);
     let r = w.call("readAt", vec![json!(file), from, to, at])?;
     if w.json() {
@@ -744,7 +747,16 @@ pub fn docs(w: &Ws) -> R {
 
 /// impact <symbol> [--depth N] [--limit N]
 fn impact_symbol(w: &Ws, q: &str) -> R {
-    let mut o = json!({ "symbol": q, "depth": num_or(w.a, "depth", 2.0), "limit": num_or(w.a, "limit", 500.0) });
+    let depth = match w.a.flags.get("depth") {
+        None => json!(2),
+        f => match number(f) {
+            n if w.a.on("depth") || n.is_nan() || n < 1.0 || n.fract() != 0.0 => {
+                return Err(Exit::fail(format!("--depth must be a whole number from 1 to 5, not {}", w.a.get("depth").unwrap_or_default())));
+            }
+            n => jnum(n),
+        },
+    };
+    let mut o = json!({ "symbol": q, "depth": depth, "limit": num_or(w.a, "limit", 500.0) });
     if w.a.flags.contains_key("since") {
         o["since"] = json!(w.a.get("since"));
     }
@@ -769,6 +781,10 @@ fn impact_symbol(w: &Ws, q: &str) -> R {
     out(&format!("\n{} caller(s) of {} within depth {}{capped}{again}", u(&r, "total"), u(&r, "symbol"), u(&r, "depth")));
     if truthy(&r["note"]) {
         out(&format!("  ({})", s(&r["note"])));
+    }
+    if r["declarations"].as_u64().unwrap_or(1) > 1 {
+        let lines: Vec<String> = items(&r["lines"]).iter().map(js_str).collect();
+        out(&format!("  ({} declarations of this path taken together, lines {})", u(&r, "declarations"), lines.join(", ")));
     }
     let imp = items(&r["impacted"]);
     for l in items(&r["levels"]) {
@@ -798,6 +814,15 @@ fn impact_symbol(w: &Ws, q: &str) -> R {
             out(&format!("    [showing {} of {sites}]", shown.len()));
         }
     }
+    let deep = &n["deeper"];
+    if deep["sites"].as_u64().unwrap_or(0) > 0 {
+        out(&format!(
+            "\n{}{} call site(s) by name only of {} walked caller(s) — not followed",
+            u(deep, "sites"),
+            if truthy(&deep["atLeast"]) { "+" } else { "" },
+            u(deep, "callers")
+        ));
+    }
     let ov = items(&r["overrides"]);
     if !ov.is_empty() {
         out(&format!("\n{} override(s) in subtypes — a call through the base may land there:", ov.len()));
@@ -805,16 +830,30 @@ fn impact_symbol(w: &Ws, q: &str) -> R {
             out(&format!("  {}", s(x)));
         }
     }
-    let tests = items(&r["tests"]);
-    out(&format!("\n{} test file(s) to run{}", tests.len(), if tests.is_empty() { "" } else { ":" }));
-    for t in &tests {
-        out(&format!("  {}", s(t)));
+    let up = items(&r["overridden"]);
+    if !up.is_empty() {
+        out(&format!("\noverrides {} base member(s) — a call through the base may land here; not followed:", up.len()));
+        for x in &up {
+            out(&format!("  {}  {} caller(s)", u(x, "symbol"), u(x, "callers")));
+        }
     }
-    let maybe = items(&n["tests"]);
-    if !maybe.is_empty() {
-        out(&format!("\n{} more test file(s) with name-only calls:", maybe.len()));
-        for t in &maybe {
-            out(&format!("  {}", s(t)));
+    let tests = items(&r["tests"]);
+    if tests.is_empty() {
+        out("\nno test file among these resolved callers — tests may still reach it (see incomplete / scope)");
+    } else {
+        out(&format!("\n{} test file(s) to run:", tests.len()));
+    }
+    let base_tests: Vec<Value> = up.iter().flat_map(|x| items(&x["tests"])).collect();
+    let list = |v: &[Value]| v.iter().for_each(|t| out(&format!("  {}", s(t))));
+    list(&tests);
+    for (v, what) in [
+        (items(&n["tests"]), "more test file(s) with name-only calls"),
+        (items(&deep["tests"]), "more test file(s) with name-only calls of its callers"),
+        (base_tests, "test file(s) calling an overridden base member"),
+    ] {
+        if !v.is_empty() {
+            out(&format!("\n{} {what}:", v.len()));
+            list(&v);
         }
     }
     let docs = items(&r["docs"]);
@@ -825,11 +864,19 @@ fn impact_symbol(w: &Ws, q: &str) -> R {
             out(&format!("  {}:{}{sec}  → {}", u(d, "file"), u(d, "line"), u(d, "target")));
         }
     }
+    let walked: Vec<String> = items(&r["scope"]["walked"]).iter().map(js_str).collect();
+    out(&format!("\nscope: resolved {} edges within depth {}", walked.join(", "), u(&r, "depth")));
+    for x in items(&r["reasons"]) {
+        out(&format!("  incomplete: {}", u(&x, "text")));
+    }
     Ok(())
 }
 
 /// impact [--since REF] [--depth N] | impact <symbol> [--depth N]
 pub fn impact(w: &Ws) -> R {
+    if w.a.flags.contains_key("symbol") {
+        return Err(Exit::fail("impact takes the symbol as an argument: okcode impact <symbol>".into()));
+    }
     if let Some(q) = w.a.positional.first() {
         if w.a.positional.len() > 1 {
             return Err(Exit::fail("impact takes one symbol".into()));

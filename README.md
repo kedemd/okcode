@@ -142,12 +142,13 @@ new `version` re-analyses those files on the next scan); every other path keeps 
 - edit: `edit`, `edit-batch`, `write`, `check`
 - manage: `status`, `sync [--force] [--no-wait]`, `reset --scope vectors|fts|all`, `embedders`, `workspaces`, `remove-workspace`, `stats`
 - flags: `--root`, `--store`, `--id`, `--fts full|symbols`, `--embedder-config FILE`, `--license FILE`, `--json`
-- environment: `OKCODE_VERBOSE=1` routes okdb's log to stderr; `OKDB_LICENSE_FILE` installs a license on every open.
+- environment: `OKCODE_VERBOSE=1` prints which binary (path, version) runs and routes okdb's log to stderr; `OKDB_LICENSE_FILE` installs a license on every open.
 
 `okcode impact` maps the uncommitted changes (or `--since REF`) to the functions they touch, their callers and the tests
 among them; `okcode impact <symbol|file#symbol> [--depth N]` asks the same about one definition before it is changed. A
 name several definitions share lists them and exits 1 (pick one as `file#symbol`); call sites bound only by name are
-listed apart.
+listed apart. The answer always ends with its scope and why it may be incomplete (JSON: `complete`, `reasons`, `scope`);
+only resolved calls are walked, so a function passed or stored as a value is not covered.
 
 There is one CLI: the native binary in the package. npm's `okcode` starts it, and it runs without Node as well
 ([docs/NATIVE.md](docs/NATIVE.md)).

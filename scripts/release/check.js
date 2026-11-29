@@ -52,6 +52,9 @@ for (const f of files) {
     if (/(^|\/)\.env|\.pem$|\.key$|\.license$|\.p12$|id_rsa/.test(f)) fail(`secret-looking file shipped: ${f}`);
     if (/^src\/|(^|\/)Cargo\.(toml|lock)$|\.rs$/.test(f)) fail(`Rust source shipped: ${f}`);
 }
+// what npm's bin link and the launcher execute must be executable in the tarball itself
+const modes = new Map(sh('tar', ['tvzf', D.tgz]).split('\n').map((l) => [l.trim().split(/\s+/).pop(), l.slice(0, 10)]));
+for (const f of ['bin/okcode.js', `native/${L.KEY}/okcode`]) if (modes.get(`package/${f}`) !== '-rwxr-xr-x') fail(`${f} is ${modes.get(`package/${f}`)} in the tarball, not -rwxr-xr-x (755)`);
 for (const s of SHIP) if (!files.some((f) => f === s || f.startsWith(s + '/'))) fail(`expected shipped path missing: ${s}`);
 
 step('manifest');

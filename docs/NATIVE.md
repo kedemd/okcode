@@ -26,6 +26,9 @@ turns results back into Maps, Buffers and Float32Arrays.
 Node has `process.execve` the binary replaces the Node process; elsewhere it runs as a child whose signals and exit code
 pass through. The launcher runs `$OKCODE_CLI_BINARY`, else an `okcode` beside `$OKCODE_NATIVE_BINARY`, else the bundled
 binary, and hands it the okdb addon Node resolves from the package (so every `node_modules` layout works).
+A binary that is empty, truncated, or not for this machine is refused (`OKCODE_NO_NATIVE`); a script is run only when
+`OKCODE_CLI_BINARY` names it. An `OKCODE_NATIVE_BINARY` with no `okcode` beside it leaves the CLI on the bundled binary:
+`OKCODE_VERBOSE=1` prints the path and version that runs.
 
 The binary uses okdb's own native addon, which it looks for in this order:
 

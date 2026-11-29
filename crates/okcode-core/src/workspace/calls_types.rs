@@ -28,6 +28,9 @@ impl Default for TypesOpts {
 /// Symbol kinds that are members, not types: a query naming one asks about its class.
 const MEMBER_KINDS: &[&str] = &["method", "function", "property", "field", "constructor", "getter", "setter"];
 
+/// How far up a class chain is read for the members one overrides.
+const MAX_BASES: usize = 50;
+
 /// One type found by a walk.
 struct Found {
     depth: usize,
@@ -218,6 +221,15 @@ impl Workspace {
         let keys: Vec<String> = seeds.into_iter().filter(|s| s.1.is_some()).map(|s| s.0).collect();
         let (found, _, _) = walk(store, &keys, false, super::calls::MAX_DEPTH, 500)?;
         Ok(Some(Self::overrides(store, &found, &member)?.into_iter().flatten().collect()))
+    }
+
+    /// The members that exactly the member `rel#path` overrides in its supertypes (all depths), and
+    /// whether a supertype did not resolve (its members are unknown).
+    pub(crate) fn overridden_by(&self, store: &Store, rel: &str, path: &str, kind: &str) -> Result<(Vec<String>, bool)> {
+        let Some((owner, member)) = path.rsplit_once('.').filter(|_| MEMBER_KINDS.contains(&kind)) else { return Ok((Vec::new(), false)) };
+        let (found, loose, capped) = walk(store, &[format!("{rel}#{owner}")], true, MAX_BASES, 500)?;
+        // an upward walk's key is the supertype itself
+        Ok((Self::overrides(store, &found, member)?.into_iter().flatten().collect(), !loose.is_empty() || capped))
     }
 
     /// The overrides of exactly the member `rel#path` (none when it is not a member).

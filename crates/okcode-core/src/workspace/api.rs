@@ -45,6 +45,14 @@ fn o<T: DeserializeOwned + Default>(args: &[Value], i: usize) -> Result<T> {
     }
 }
 
+/// impact of a symbol: depth null is depth not given.
+fn no_null_depth(mut v: Value) -> Value {
+    if let Some(m) = v.as_object_mut().filter(|m| m.get("depth").is_some_and(Value::is_null)) {
+        m.remove("depth");
+    }
+    v
+}
+
 impl Workspace {
     pub fn call(&self, method: &str, args: &[Value]) -> Result<Value> {
         // Symbols are loaded on first need (see `ensure_symbols`). Every verb gets them except the few
@@ -88,7 +96,14 @@ impl Workspace {
             "supertypes" => self.supertypes(&s(args, 0), o::<super::calls_types::TypesOpts>(args, 1)?),
             // impact({ since, depth, … }) | impact("symbol", { depth, limit })
             "impact" => match args.first() {
-                Some(Value::String(q)) => self.impact_symbol(q, o::<super::calls::ImpactOpts>(args, 1)?),
+                Some(Value::String(q)) => match super::impact_symbol::bad_depth(q, &arg(args, 1)) {
+                    Some(no) => Ok(no),
+                    None => self.impact_symbol(q, o::<super::calls::ImpactOpts>(&[no_null_depth(arg(args, 1))], 0)?),
+                },
+                Some(v) if v["symbol"].as_str().is_some_and(|q| !q.trim().is_empty()) => match super::impact_symbol::bad_depth(v["symbol"].as_str().unwrap_or(""), v) {
+                    Some(no) => Ok(no),
+                    None => self.impact(o::<super::calls::ImpactOpts>(&[no_null_depth(v.clone())], 0)?),
+                },
                 _ => self.impact(o::<super::calls::ImpactOpts>(args, 0)?),
             },
             "coverage" => self.coverage(o::<super::coverage::CoverageOpts>(args, 0)?),

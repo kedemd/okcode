@@ -39,6 +39,15 @@ const FILES = {
     // name only: nothing binds the receiver
     'loose.ts': 'export function loose(thing: any) { return thing.save(); }\n',
     'tests/loose.test.ts': 'export function testLoose(thing: any) { return thing.save(); }\n',
+    'deep.ts':
+        'export function deepTarget() { return 1; }\nexport function deepMid() { return deepTarget(); }\n' +
+        'export class BaseRun { go() { return 1; } }\nexport class SubRun extends BaseRun { go() { return 2; } }\n' +
+        'export function useBase() { const b = new BaseRun(); return b.go(); }\n' +
+        'export function under() { return 1; }\nexport class SubTwo extends BaseRun {\n  go() {\n    return under();\n  }\n}\n' +
+        "import { Outside } from 'some-lib';\nexport class Ext extends Outside { go2() { return 1; } }\n",
+    'far.ts': 'export function farCaller(x: any) { return x.deepMid(); }\n',
+    'tests/far.test.ts': 'export function testFar(x: any) { return x.deepMid(); }\n',
+    'java/A.java': 'public class A {\n  int over(int a) { return a; }\n  int over(String a) { return 1; }\n}\n',
     'README.md': '# R\n\nUse `helper` here.\n',
 };
 
@@ -65,6 +74,7 @@ describe('impact of one symbol', () => {
         await db.close();
         fs.rmSync(base, { recursive: true, force: true });
     });
+    const cli = (...a) => spawnSync(CLI[0], [...CLI.slice(1), 'impact', ...a, '--root', root, '--store', path.join(base, 'cli')], { encoding: 'utf8', timeout: 60000, env: { ...process.env, OKCODE_VERBOSE: '' } });
     const at = (r, d) => r.impacted.filter((c) => c.depth === d).map((c) => c.caller).sort();
 
     it('callers by level through aliased imports and a re-export, with the tests and docs', async () => {
@@ -79,6 +89,8 @@ describe('impact of one symbol', () => {
         assert.deepEqual([...r.tests].sort(), ['tests/alias.test.ts', 'tests/top.test.ts']);
         assert.deepEqual(r.docFiles, ['README.md']);
         assert.deepEqual(r, await ws.impact({ symbol: 'helper', depth: 4 }), 'both forms');
+        assert.equal(r.depthCut, false);
+        assert.equal((await ws.impact('helper', { depth: 3 })).depthCut, true);
     });
 
     it('depth: default 2, limited, at most 5; limit caps', async () => {
@@ -116,6 +128,70 @@ describe('impact of one symbol', () => {
         assert.deepEqual(r.nameOnly.tests, ['tests/loose.test.ts']);
         assert.deepEqual(r.overrides, ['lib/util.ts#SubRepo.save']);
         assert.equal((await ws.impact('alone')).nameOnly.sites, 0);
+    });
+
+    const codes = (r) => r.reasons.map((x) => x.code);
+
+    it('name-only sites of the callers walked are counted, not followed, with their tests', async () => {
+        const r = await ws.impact('deepTarget', { depth: 3 });
+        assert.deepEqual(r.impacted.map((c) => c.caller), ['deep.ts#deepMid']);
+        assert.equal(r.nameOnly.sites, 0);
+        assert.deepEqual(r.nameOnly.deeper, { sites: 2, callers: 1, atLeast: false, tests: ['tests/far.test.ts'] });
+        assert.equal(r.complete, false);
+        assert.deepEqual(codes(r), ['name-only-deeper', 'scope']);
+        const out = cli('deepTarget', '--depth', '3').stdout;
+        assert.match(out, /2 call site\(s\) by name only of 1 walked caller\(s\) — not followed/);
+        assert.match(out, /no test file among these resolved callers — tests may still reach it/);
+        assert.match(out, /1 more test file\(s\) with name-only calls of its callers:\n {2}tests\/far\.test\.ts/);
+    });
+
+    it('overridden: the base members a method overrides, with their callers and tests', async () => {
+        const r = await ws.impact('SubRun.go');
+        assert.deepEqual(r.overridden, [{ symbol: 'deep.ts#BaseRun.go', callers: 1, sites: 1, tests: [] }]);
+        assert.ok(codes(r).includes('overridden'));
+        assert.deepEqual((await ws.impact('BaseRun.go')).overridden, []);
+        const under = await ws.impact('under');
+        assert.deepEqual(under.impacted.map((c) => c.caller), ['deep.ts#SubTwo.go']);
+        assert.ok(codes(under).includes('overridden-deeper'), JSON.stringify(under.reasons));
+        assert.match(cli('SubRun.go').stdout, /overrides 1 base member\(s\)[^]*deep\.ts#BaseRun\.go {2}1 caller\(s\)/);
+    });
+
+    it('a method of a class with a base outside the workspace says so', async () => {
+        assert.ok(codes(await ws.impact('Ext.go2')).includes('unresolved-base'));
+    });
+
+    it('every answer carries its scope; complete and reasons follow what was cut', async () => {
+        const alone = await ws.impact('alone');
+        assert.deepEqual([alone.complete, codes(alone)], [false, ['scope']], 'value references are never covered');
+        assert.deepEqual(alone.scope, { walked: ['call'], notCovered: ['value-reference', 'dynamic', 'other-reference'] });
+        assert.ok(codes(await ws.impact('helper', { depth: 1 })).includes('depth'));
+        assert.ok(codes(await ws.impact('helper', { depth: 5, limit: 1 })).includes('limit'));
+        assert.ok(codes(await ws.impact('lib/util.ts#Repo')).includes('members'));
+        const out = cli('alone').stdout;
+        assert.match(out, /scope: resolved call edges within depth 2\n {2}incomplete: not covered: a function passed, stored or aliased as a value/);
+        assert.doesNotMatch(out, /none found|0 test/);
+        const tools = createTools({ workspace: async () => ws, workspaces: () => [{ id: 'impact', root }] });
+        const t = await tools.render('code_impact', { symbol: 'alone' });
+        assert.match(t, /no test file among these resolved callers[^]*scope: resolved call edges within depth 2\n {2}incomplete: not covered/);
+        assert.doesNotMatch(t, /none found|tests to run/);
+    });
+
+    it('overloads are one definition, and it says so', async () => {
+        const r = await ws.impact('over');
+        assert.deepEqual([r.ok, r.declarations], [true, 2]);
+        assert.match(cli('over').stdout, /\(2 declarations of this path taken together, lines \d+-\d+, \d+-\d+\)/);
+    });
+
+    it('a bad depth and a misplaced symbol are errors', async () => {
+        for (const d of ['x', '0', '-1', '1.5', '']) {
+            const r = cli('helper', `--depth=${d}`);
+            assert.equal(r.status, 1, d);
+            assert.match(r.stderr, /--depth must be a whole number/, d);
+        }
+        assert.equal(cli('helper', '--depth').status, 1, 'bare');
+        assert.match(cli('--symbol', 'helper').stderr, /takes the symbol as an argument/);
+        for (const depth of [0, -1, 1.5, 'x', '2', true]) assert.match((await ws.impact('helper', { depth })).reason, /depth must be/);
+        assert.equal((await ws.impact({ symbol: 'helper', depth: null })).depth, 2);
     });
 
     it('cycles and recursion end, and the symbol is not its own caller', async () => {

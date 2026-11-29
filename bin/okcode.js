@@ -30,7 +30,7 @@ function findBinary() {
     const tried = [];
     if (process.env.OKCODE_CLI_BINARY) {
         // an explicit choice is never silently replaced
-        if (isFile(process.env.OKCODE_CLI_BINARY)) return { file: process.env.OKCODE_CLI_BINARY };
+        if (isFile(process.env.OKCODE_CLI_BINARY)) return { file: process.env.OKCODE_CLI_BINARY, explicit: true };
         const e = new Error(`okcode: OKCODE_CLI_BINARY points to a missing file: ${process.env.OKCODE_CLI_BINARY}`);
         e.code = 'OKCODE_NO_NATIVE';
         return { error: e };
@@ -41,7 +41,7 @@ function findBinary() {
         tried.push(beside);
     }
     // The bundled key is known without asking which libc this is (process.report is slow): a binary for
-    // another libc fails to start, and that is reported as an unsupported platform.
+    // another libc names a loader that is not here, and that is reported as an unsupported platform.
     if (process.platform === 'linux') {
         const bundled = path.join(ROOT, 'native', `linux-${process.arch}-gnu`, 'okcode');
         if (isFile(bundled)) return { file: bundled };
@@ -67,21 +67,83 @@ function okdbAddon() {
     }
 }
 
+function noNative(message) {
+    const e = new Error(`okcode: ${message}`);
+    e.code = 'OKCODE_NO_NATIVE';
+    return e;
+}
+const REINSTALL = 'reinstall @kedem/okcode (in a source checkout: npm run build:native)';
+
 function spawnFailure(file, e) {
-    if (e.code === 'ENOENT' && isFile(file)) {
-        // the file is there: its ELF loader is not (musl)
-        const { platformKey, SUPPORTED, missing } = require('../lib/native/platform');
-        const key = platformKey();
-        if (!SUPPORTED.includes(key)) return missing('CLI binary', key, [file]);
+    if (e.code === 'ETXTBSY') return noNative(`${file} is being written (an install in progress?): try again`);
+    if (e.code === 'EACCES') return noNative(`${file} is not executable here (its mode, or a noexec mount): chmod +x it or ${REINSTALL}`);
+    return noNative(`cannot run ${file}: ${e.message}`);
+}
+
+// What `file` is, from its headers: { script }, { loader } (an ELF for this machine and the interpreter it names) or
+// { bad } (why it cannot be run). Nothing else is ever handed to the system: a file execvp cannot load is run by /bin/sh.
+function inspect(file) {
+    const fd = fs.openSync(file, 'r');
+    try {
+        const size = fs.fstatSync(fd).size;
+        if (size === 0) return { bad: 'is empty' };
+        const h = Buffer.alloc(64);
+        const n = fs.readSync(fd, h, 0, 64, 0);
+        if (n >= 2 && h.toString('latin1', 0, 2) === '#!') return { script: true };
+        if (process.platform !== 'linux') return {};
+        if (n < 4 || h.readUInt32BE(0) !== 0x7f454c46) return { bad: 'is not an executable (no ELF header)' };
+        if (n < 64) return { bad: 'is truncated' };
+        const machine = { x64: 62, arm64: 183 }[process.arch];
+        const type = h.readUInt16LE(16);
+        if (h[4] !== 2 || h[5] !== 1 || (machine && h.readUInt16LE(18) !== machine)) return { bad: `is not built for ${process.arch}` };
+        if (type !== 2 && type !== 3) return { bad: 'is not an executable' };
+        const off = Number(h.readBigUInt64LE(32));
+        const entry = h.readUInt16LE(54);
+        const count = h.readUInt16LE(56);
+        // the section table is at the end of the file: the surest sign of a cut one
+        const sections = Number(h.readBigUInt64LE(40));
+        if (off + entry * count > size || (sections && sections + h.readUInt16LE(58) * h.readUInt16LE(60) > size)) return { bad: 'is truncated' };
+        if (!count || entry < 56) return { bad: 'is not an executable' };
+        const table = Buffer.alloc(entry * count);
+        fs.readSync(fd, table, 0, table.length, off);
+        let loader = null;
+        for (let i = 0; i < count; i++) {
+            const p = i * entry;
+            const at = Number(table.readBigUInt64LE(p + 8));
+            const len = Number(table.readBigUInt64LE(p + 32));
+            const kind = table.readUInt32LE(p);
+            if (kind === 1 && at + len > size) return { bad: 'is truncated' };
+            if (kind !== 3) continue;
+            if (len > 4096 || at + len > size) return { bad: 'is truncated' };
+            const b = Buffer.alloc(len);
+            fs.readSync(fd, b, 0, len, at);
+            loader = b.toString('latin1').replace(/\0.*$/, '');
+        }
+        return { loader };
+    } finally {
+        fs.closeSync(fd);
     }
-    const err = new Error(`okcode: cannot run ${file}: ${e.message}`);
-    err.code = 'OKCODE_NO_NATIVE';
-    return err;
 }
 
 function main() {
-    const { file, error } = findBinary();
+    const { file: found, explicit, error } = findBinary();
     if (error) return fail(error);
+    const file = path.resolve(found);
+    let what;
+    try {
+        fs.accessSync(file, fs.constants.X_OK);
+        what = inspect(file);
+    } catch (e) {
+        return fail(spawnFailure(file, e));
+    }
+    if (what.script && !explicit) what = { bad: 'is a script, not okcode\'s binary' };
+    if (what.bad) return fail(noNative(`${file} ${what.bad}; ${explicit ? 'OKCODE_CLI_BINARY must name an okcode binary or a script' : REINSTALL}`));
+    if (what.loader && !fs.existsSync(what.loader)) {
+        // built for another libc (musl)
+        const { platformKey, SUPPORTED, missing } = require('../lib/native/platform');
+        const key = platformKey();
+        return fail(SUPPORTED.includes(key) ? noNative(`cannot run ${file}: its loader ${what.loader} is missing`) : missing('CLI binary', key, [file]));
+    }
     const env = { ...process.env };
     if (!env.OKDB_NATIVE_BINARY) {
         const okdb = okdbAddon();
@@ -89,15 +151,7 @@ function main() {
     }
     delete env.OKCODE_LAUNCHER_PID;
     const args = process.argv.slice(2);
-    // execve aborts the process when the kernel refuses the file, so ask first what can be asked.
-    let runnable = true;
-    try {
-        fs.accessSync(file, fs.constants.X_OK);
-    } catch (e) {
-        return fail(spawnFailure(file, e));
-    }
-    if (process.platform === 'linux') runnable = elfLoaderPresent(file);
-    if (runnable && typeof process.execve === 'function' && process.env.OKCODE_LAUNCHER_SPAWN !== '1') {
+    if (process.env.OKCODE_LAUNCHER_SPAWN !== '1' && typeof process.execve === 'function' && !what.script && settled(file, args)) {
         try {
             process.execve(file, [file, ...args], env);
         } catch {
@@ -107,49 +161,44 @@ function main() {
     runChild(file, args, env);
 }
 
-// Whether the program interpreter an ELF file names exists (true when it names none or the file is not read).
-function elfLoaderPresent(file) {
-    try {
-        const fd = fs.openSync(file, 'r');
-        try {
-            const h = Buffer.alloc(4096);
-            const n = fs.readSync(fd, h, 0, h.length, 0);
-            if (n < 64 || h.readUInt32BE(0) !== 0x7f454c46 || h[4] !== 2 || h[5] !== 1) return false;
-            const off = Number(h.readBigUInt64LE(32));
-            const size = h.readUInt16LE(54);
-            const count = h.readUInt16LE(56);
-            for (let i = 0; i < count && off + (i + 1) * size <= n; i++) {
-                const p = off + i * size;
-                if (h.readUInt32LE(p) !== 3) continue; // PT_INTERP
-                const b = Buffer.alloc(Number(h.readBigUInt64LE(p + 32)));
-                fs.readSync(fd, b, 0, b.length, Number(h.readBigUInt64LE(p + 8)));
-                return fs.existsSync(b.toString('latin1').replace(/\0.*$/, ''));
-            }
-            return true;
-        } finally {
-            fs.closeSync(fd);
-        }
-    } catch {
-        return false;
-    }
+// A refused execve aborts Node, so it is used only where the kernel has no reason left to refuse: not for a file that
+// changed in the last ten minutes (it may still be open for writing) nor near the argument size limit.
+function settled(file, args) {
+    const s = fs.statSync(file);
+    if (Date.now() - Math.max(s.mtimeMs, s.ctimeMs) < 600000) return false;
+    return args.reduce((n, a) => n + a.length * 3, 0) < 100000;
 }
 
 function runChild(file, args, env) {
     const { spawn } = require('child_process');
-    const child = spawn(file, args, { stdio: 'inherit', shell: false, env: { ...env, OKCODE_LAUNCHER_PID: String(process.pid) } });
+    let child;
+    try {
+        child = spawn(file, args, { stdio: 'inherit', shell: false, env: { ...env, OKCODE_LAUNCHER_PID: String(process.pid) } });
+    } catch (e) {
+        return fail(spawnFailure(file, e));
+    }
     const signals = ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT', 'SIGUSR2'];
-    const forward = (s) => child.kill(s);
+    // A terminal sends these to the child as well: passed on only if it has not ended by itself.
+    const fromTerminal = new Set(['SIGINT', 'SIGQUIT', 'SIGHUP']);
+    const alive = () => child.exitCode === null && child.signalCode === null;
+    const forward = (s) => {
+        if (!fromTerminal.has(s)) return child.kill(s);
+        setTimeout(() => alive() && child.kill(s), 200);
+    };
     for (const s of signals) process.on(s, forward);
     child.on('error', (e) => fail(spawnFailure(file, e)));
     child.on('exit', (code, signal) => {
-        for (const s of signals) process.removeListener(s, forward);
-        if (signal) {
-            // end the way the CLI did, so the caller sees the same status
-            process.kill(process.pid, signal);
-            setTimeout(() => process.exit(1), 1000);
-        } else {
+        if (!signal) {
             process.exitCode = code;
+            for (const s of signals) process.removeListener(s, forward);
+            return;
         }
+        // End the way the CLI did where that is safe to copy; a crash (SIGSEGV, SIGABRT…) is reported as 128+n, as a shell does.
+        const status = 128 + (require('os').constants.signals[signal] || 0);
+        if (!signals.includes(signal) && signal !== 'SIGKILL') process.exit(status);
+        for (const s of signals) process.removeListener(s, forward);
+        process.kill(process.pid, signal);
+        setTimeout(() => process.exit(status), 500); // ignored here (nohup)
     });
 }
 

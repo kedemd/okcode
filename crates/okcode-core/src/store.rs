@@ -835,9 +835,9 @@ impl Store {
 
         let stash: Arc<Mutex<Stash>> = Arc::new(Mutex::new(Stash::default()));
         let (acc, ts, sh) = (access.clone(), text_source.clone(), stash.clone());
-        // get-or-create: openEnv throws ENV_NOT_FOUND for a name never registered, which is exactly the first run.
-        match db.call("db", None, "openEnv", vec![json!(env_name)]) {
-            Ok(_) => {
+        // get-or-create
+        match db.open_or_create_env(&env_name)? {
+            true => {
                 // A store written before file ids (symbol rows carry their path as a string) is rebuilt:
                 // dropped here, re-indexed by the first sync.
                 let first = db.call("env", Some(&env_name), "getRange", vec![json!(SYMBOLS), json!({ "limit": 1 })]).unwrap_or(Value::Null);
@@ -852,10 +852,7 @@ impl Store {
                     db.call("db", None, "createEnvironment", vec![json!(env_name), json!({})])?;
                 }
             }
-            Err(e) if e.code.as_deref() == Some("ENV_NOT_FOUND") => {
-                db.call("db", None, "createEnvironment", vec![json!(env_name), json!({})])?;
-            }
-            Err(e) => return Err(e),
+            false => {}
         }
         // Registered per PROCESS, before any profile attaches: okdb calls back into headedChunks.
         static CHUNK_FN: OnceLock<u64> = OnceLock::new();

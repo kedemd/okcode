@@ -482,13 +482,7 @@ impl Okcode {
 
     fn open_inner(&self, opts: &OpenOptions) -> Result<()> {
         // meta env: open or create
-        match self.db.call("db", None, "openEnv", vec![json!(META_ENV)]) {
-            Ok(_) => {}
-            Err(e) if e.code.as_deref() == Some("ENV_NOT_FOUND") => {
-                self.db.call("db", None, "createEnvironment", vec![json!(META_ENV)])?;
-            }
-            Err(e) => return Err(e),
-        }
+        self.db.open_or_create_env(META_ENV)?;
         for t in [T_WS, T_EMB, T_SET] {
             self.mc(false, "ensureType", vec![json!(t)])?;
         }

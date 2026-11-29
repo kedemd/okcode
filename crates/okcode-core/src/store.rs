@@ -627,9 +627,16 @@ fn owner_read(acc: &Arc<dyn Access>, rels: Vec<String>) -> Vec<Option<Vec<u8>>> 
     if !start.is_empty() {
         let a = acc.clone();
         std::thread::spawn(move || {
-            let got = a.read(&start).unwrap_or_default();
+            let got = a.read(&start);
             let mut g = READS.lock().unwrap_or_else(|e| e.into_inner());
             let m = g.get_or_insert_with(HashMap::new);
+            // a failed read is not "no content": forgotten, the next ask reads again (the item stays pending)
+            let Ok(got) = got else {
+                for r in &start {
+                    m.remove(&key(r));
+                }
+                return;
+            };
             let mut have: HashMap<String, Vec<u8>> = got.into_iter().collect();
             for r in &start {
                 // unreadable/missing: an empty answer ("no content"), same as JS's read failure path
@@ -703,37 +710,19 @@ fn tri_config() -> Value {
     json!({ "kind": "trigram", "fields": [CONTENT] })
 }
 
-/// Does this okdb have trigram indexes grep can narrow with? Capability first, without creating anything (an
-/// older okdb may accept and BUILD an index that ignores `kind`, reading every file's content on each open):
-/// `capabilities()`, else the probe — only an okdb with trigram indexes answers `contains(.., {detail: true})`
-/// with an object, here asked of the word index `text`. On an okdb without them an existing `tri` is dropped: okdb
-/// would maintain it as a second word index over all content, and its trigrams are stale the moment this
-/// okdb drains one change (a newer okdb then rebuilds it anyway). Not while another process builds it.
+/// May grep build and ask a trigram index? Only an okdb whose builds park and are fenced (`buildParks`): with an earlier
+/// one a build over a resolved field re-reads everything on every pending read, and a peer's open can clear it under a
+/// READY. An existing `tri` is dropped otherwise (and when it is not a trigram index): such an okdb keeps it up as a
+/// second word index over all content, and an okdb with `buildParks` rebuilds it on return anyway.
 fn trigram_supported(db: &Arc<DbHost>, env_name: &str, log: &LogFn, caps: Option<FtsCaps>, builder: &Builder) -> bool {
-    if let Some(caps) = caps {
-        return caps.detail;
-    }
-    let probe = |name: &str| -> Option<Value> {
-        db.call("fts", None, "contains", vec![json!(FILES), json!(name), json!("\u{1}okcode-probe"), json!({ "detail": true }), json!(env_name)]).ok()
-    };
+    let ok = caps.is_some_and(|c| c.detail && c.parks);
     if let Some(e) = builder.entry(TRI_NAME) {
-        let is_tri = e.get("config").and_then(|c| c.get("kind")).and_then(Value::as_str) == Some("trigram");
-        // null = a trigram index that is not ready — or this okdb's word index that is not: the `text` probe decides
-        let ok = match probe(TRI_NAME) {
-            Some(v) if v.is_object() => true,
-            Some(v) if v.is_null() => probe(FTS_NAME).is_some_and(|v| v.is_object()),
-            _ => false,
-        };
-        if is_tri && ok {
-            return true;
-        }
-        if !builder.held_elsewhere() {
+        if !ok || e.get("config").and_then(|c| c.get("kind")).and_then(Value::as_str) != Some("trigram") {
             let _ = db.call("fts", None, "drop", vec![json!(FILES), json!(TRI_NAME), json!(env_name)]);
             log("[okcode] dropped a content index `tri` this okdb cannot use as a trigram index");
         }
-        return false;
     }
-    probe(FTS_NAME).is_some_and(|v| v.is_object())
+    ok
 }
 
 /// `fts.capabilities()` (okdb with containsQuery and later): feature detection without probing.
@@ -743,13 +732,16 @@ pub struct FtsCaps {
     pub detail: bool,
     /// `containsQuery`
     pub query: bool,
+    /// builds park on a pending resolver, one owner per index, READY fenced (fts-trigram.md §16)
+    pub parks: bool,
 }
 
 /// None = this okdb has no `capabilities()` (or it threw): probe as before.
 fn fts_caps(db: &Arc<DbHost>) -> Option<FtsCaps> {
     let v = db.call("fts", None, "capabilities", vec![]).ok()?;
     let o = v.as_object()?;
-    Some(FtsCaps { detail: o.get("containsDetail") == Some(&json!(true)), query: o.get("containsQuery") == Some(&json!(true)) })
+    let t = |k: &str| o.get(k) == Some(&json!(true));
+    Some(FtsCaps { detail: t("containsDetail"), query: t("containsQuery"), parks: t("buildParks") })
 }
 
 fn ensure_fts(db: &Arc<DbHost>, env_name: &str, ty: &str, config: &Value, drains: bool, log: &LogFn) -> bool {
@@ -777,7 +769,7 @@ fn ensure_fts_named(db: &Arc<DbHost>, env_name: &str, ty: &str, name: &str, conf
         Err(e) if matches!(e.code.as_deref(), Some("FIELD_RESOLVER_PENDING") | Some("FTS_BUILD_CONTINUE")) => {
             // The index is registered. okdb-node's `ensure` (the JS `await db.fts.ensure`) finishes the
             // build whatever the processor role, so every process drives it here, not only a draining one.
-            let first = if e.code.as_deref() == Some("FIELD_RESOLVER_PENDING") { Some(Value::Bool(true)) } else { None };
+            let first = if e.code.as_deref() == Some("FIELD_RESOLVER_PENDING") && !crate::db::parked(&e) { Some(Value::Bool(true)) } else { None };
             crate::db::drive_build(db, ty, name, env_name, first).map_err(|e| e.message)
         }
         Err(e) => Err(e.message),
@@ -893,15 +885,15 @@ impl Store {
             .ok()
             .and_then(|v| v.as_array().map(|a| !a.is_empty()))
             .unwrap_or(false);
-        let builder = Builder::new(db.clone(), env_name.clone(), access.clone(), text_source.clone(), log.clone());
-        let bld = builder.clone();
+        let builder = Builder::new(db.clone(), env_name.clone(), log.clone());
+        builder.clean_legacy(db.path());
         // ── resolved content ────────────────────────────────────
         // The workspace holds the text it has already read, keyed by rel and hash. A resolver batch
         // asks there first, then the stash the saving thread filled, and reads through the facade only
         // for what neither has. They run on okdb's owner thread (attached: the JS thread): they must never
         // be the reason the JS thread is waited on (see `Stash`); a read still in flight answers PENDING and
         // okdb holds and retries the item.
-        let texts_of = Arc::new(move |items: &[Value], spooled: bool| -> Vec<std::result::Result<Option<String>, ()>> {
+        let texts_of = Arc::new(move |items: &[Value]| -> Vec<std::result::Result<Option<String>, ()>> {
             let mut out: Vec<std::result::Result<Option<String>, ()>> = (0..items.len()).map(|_| Ok(None)).collect();
             let mut need: Vec<usize> = Vec::new();
             let source = ts.read().ok().and_then(|g| g.clone());
@@ -916,8 +908,6 @@ impl Store {
                 let cached = source.as_ref().and_then(|f| f(rel, hash)).or_else(|| sh.lock().ok().and_then(|g| g.get(rel, hash)));
                 match cached {
                     Some(t) => out[i] = Ok(Some(t.to_string())),
-                    // a build is running: its spool has the text, or its driver reads it (fts_build.rs)
-                    None if spooled && bld.active() => out[i] = bld.resolve(rel, hash).map(Some).ok_or(()),
                     None => need.push(i),
                 }
             }
@@ -938,7 +928,7 @@ impl Store {
         let t1 = texts_of.clone();
         let content_fn = register_callback(Arc::new(move |a: &[Value]| {
             let items = items_of(a);
-            Ok(Value::Array(t1(&items, true).into_iter().map(|t| match t {
+            Ok(Value::Array(t1(&items).into_iter().map(|t| match t {
                 Ok(Some(t)) => Value::String(t),
                 Ok(None) => Value::Null,
                 Err(()) => pending(),
@@ -947,7 +937,7 @@ impl Store {
         let t2 = texts_of.clone();
         let prepared_fn = register_callback(Arc::new(move |a: &[Value]| {
             let items = items_of(a);
-            let texts = t2(&items, false);
+            let texts = t2(&items);
             Ok(Value::Array(items.iter().zip(texts).map(|(it, t)| match t {
                 Err(()) => pending(),
                 Ok(t) => {
@@ -986,20 +976,8 @@ impl Store {
                 // In place: READY, or being (re)built — never waited for here (`fts.ready` waits for EVERY index
                 // of the type, so for `tri` too). A broken one is rebuilt in the background below.
                 Some(e) if shape(e.get("config").filter(|c| !c.is_null())) == shape(Some(&config)) => true,
-                found => {
-                    if found.is_some() {
-                        let _ = db.call("fts", None, "drop", vec![json!(FILES), json!(FTS_NAME), json!(env_name)]);
-                    }
-                    if has_files {
-                        // built over existing rows (`symbols` → `full`): waited for, as before, however long it progresses
-                        if let Err(e) = builder.build_now(&[(FTS_NAME, config)]) {
-                            log(&format!("[okcode] {FTS_NAME} index on {FILES} unavailable: {}", e.message));
-                        }
-                        builder.entry(FTS_NAME).is_some()
-                    } else {
-                        ensure_fts(&db, &env_name, FILES, &config, drains, &log)
-                    }
-                }
+                // absent (or another shape): built now, over existing rows too (`symbols` → `full`), as before
+                _ => ensure_fts(&db, &env_name, FILES, &config, drains, &log),
             }
         };
         // grep's trigram pre-filter rides on the content index (same type, so the docIds are shared).
@@ -1011,23 +989,9 @@ impl Store {
         if tri_supported && !has_files && builder.entry(TRI_NAME).is_none() {
             ensure_fts_named(&db, &env_name, FILES, TRI_NAME, &tri_config(), false, &log);
         }
-        if content_fts && drains {
-            let ready = |n: &str| builder.ready(n);
-            let mut wanted = vec![];
-            if !ready(FTS_NAME) {
-                wanted.push((FTS_NAME, fts_config(&["rel", CONTENT])));
-            }
-            if tri_supported && (!ready(TRI_NAME) || builder.lease().get("owner").and_then(Value::as_str).is_some()) {
-                if let Some(e) = builder.entry(TRI_NAME) {
-                    if shape(e.get("config").filter(|c| !c.is_null())) != shape(Some(&tri_config())) && !builder.held_elsewhere() {
-                        let _ = db.call("fts", None, "drop", vec![json!(FILES), json!(TRI_NAME), json!(env_name)]);
-                    }
-                }
-                wanted.push((TRI_NAME, tri_config()));
-            }
-            if !wanted.is_empty() {
-                builder.start(wanted);
-            }
+        // Only where builds park: an earlier okdb would re-read every file per pending read (a broken `text` stays as it is).
+        if tri_supported && drains {
+            builder.start(vec![(FTS_NAME, fts_config(&["rel", CONTENT])), (TRI_NAME, tri_config())]);
         }
 
         let store = Store {
@@ -1081,14 +1045,6 @@ impl Store {
     }
     pub fn builder(&self) -> &Arc<Builder> {
         &self.builder
-    }
-    /// Rebuild the content indexes from scratch, now (`reset(id, { scope: 'fts' })`).
-    pub fn rebuild_content(&self) -> Result<()> {
-        let mut names = vec![(FTS_NAME, fts_config(&["rel", CONTENT]))];
-        if self.tri_supported {
-            names.push((TRI_NAME, tri_config()));
-        }
-        self.builder.build_now(&names)
     }
 
     fn log(&self, msg: &str) {
@@ -2205,14 +2161,13 @@ impl Store {
                 if fts {
                     let _ = self.db.call("fts", None, "flush", vec![json!(SYMBOLS), json!(self.env_name)]);
                 }
-                // (the type's processor is paused during a build: nothing to wait for)
-                if content_fts && !self.builder.active() {
+                if content_fts {
                     let _ = self.db.call("fts", None, "flush", vec![json!(FILES), json!(self.env_name)]);
                 }
             }
             Ok(SaveOutcome { written, failed })
         })();
-        if let (Ok(_), true, true) = (&outcome, self.drains && self.content_fts && !self.builder.active(), self.profiles.lock().map_or(true, |p| p.is_empty())) {
+        if let (Ok(_), true, true) = (&outcome, self.drains && self.content_fts, self.profiles.lock().map_or(true, |p| p.is_empty())) {
             // indexed, and nothing else will want the text: let go of it
             if let Ok(mut g) = self.stash.lock() {
                 for rel in &rels {

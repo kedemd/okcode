@@ -48,16 +48,10 @@ pub fn sync(b: &Boot, a: &Args) -> R {
         // No daemon: this process is what keeps indexing alive, so by default it stays until the
         // embeddings are current. Other commands leave unfinished embedding to the next run.
         if !a.on("no-wait") {
-            if let Some(st) = &opened.store {
-                // grep's trigram index, when this store's is (re)building: other commands are too short to
-                let mut last = String::new();
-                st.builder().wait(|p| {
-                    let l = format!("# trigram index: {} {}/{}", p.phase, p.read, p.total);
-                    if l != last {
-                        eprintln!("{l}");
-                        last = l;
-                    }
-                });
+            if let Some(st) = opened.store.as_ref().filter(|st| st.builder().active()) {
+                // grep's trigram index, when this store's is being built: other commands are too short to
+                eprintln!("# trigram index: building");
+                st.builder().wait();
             }
             wait_embedded(s, &opened, &b.ws_id);
         }

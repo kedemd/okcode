@@ -771,11 +771,10 @@ impl Okcode {
         }
     }
 
-    /// grep's trigram index: `{ kind, status, reason?, progress? }`. status: 'ready' (grep asks it) | 'building' |
-    /// 'pending' (wanted, waiting to start or to retry) | 'error' | 'absent' | 'unsupported' (this okdb has none).
-    /// Anything but 'ready': grep uses its other paths.
+    /// grep's trigram index: `{ kind, status, reason? }`. status: 'ready' (grep asks it) | 'building' (some process) |
+    /// 'error' | 'absent' | 'unsupported' (this okdb has no trigram index grep may build). Anything but 'ready': grep uses
+    /// its other paths.
     fn trigram_status(&self, env: &str, store: Option<&Arc<Store>>) -> Value {
-        use crate::fts_build::now_ms;
         let mut out = json!({ "kind": "trigram" });
         if store.is_some_and(|s| !s.tri_supported()) {
             out["status"] = json!(if store.is_some_and(|s| s.fts_mode == FtsMode::Symbols) { "absent" } else { "unsupported" });
@@ -789,36 +788,19 @@ impl Okcode {
                 return out;
             }
         };
-        let lease = self.db.call("env", Some(env), "get", vec![json!(crate::store::META), json!("fts.build")]).unwrap_or(Value::Null);
-        let p = store.map(|s| s.builder().progress());
-        let here = store.is_some_and(|s| s.builder().active());
-        let live = crate::fts_build::lease_live(&lease);
         let st = entry.get("status").and_then(Value::as_str).unwrap_or("");
-        let failed = lease.get("error").and_then(Value::as_str).map(String::from);
-        let err = entry.get("error").and_then(|e| e.get("message")).and_then(Value::as_str).map(String::from);
-        if here || live {
-            out["status"] = json!("building");
-            if let (true, Some(p)) = (here, &p) {
-                out["progress"] = json!({ "phase": p.phase, "index": p.index, "read": p.read, "total": p.total });
-            } else {
-                out["reason"] = json!("another process is building it");
-            }
-        } else if st == "ready" && entry.get("config").and_then(|c| c.get("kind")).and_then(Value::as_str) == Some("trigram") && lease.get("owner").and_then(Value::as_str).is_none() {
-            out["status"] = json!("ready");
+        let building = entry.get("building") == Some(&json!(true)) || store.is_some_and(|s| s.builder().active());
+        out["status"] = json!(match st {
+            "" if !building => "absent",
+            "ready" if !building => "ready",
+            "error" if !building => "error",
+            _ => "building",
+        });
+        if st == "ready" && !building {
             out["lag"] = entry.get("lag").cloned().unwrap_or(Value::Null);
-        } else if p.as_ref().is_some_and(|p| p.phase == "waiting" || p.next_at > now_ms()) {
-            out["status"] = json!("pending");
-            if let Some(m) = failed.or(err) {
-                out["reason"] = json!(m);
-            }
-            if let Some(t) = p.map(|p| p.next_at).filter(|t| *t > now_ms()) {
-                out["retryInMs"] = json!(t - now_ms());
-            }
-        } else if st.is_empty() && failed.is_none() {
-            out["status"] = json!("absent");
-        } else {
-            out["status"] = json!("error");
-            out["reason"] = json!(failed.or(if st == "error" { err } else { None }).unwrap_or_else(|| "an interrupted build; the next open that indexes rebuilds it".into()));
+        }
+        if let Some(m) = entry.get("error").and_then(|e| e.get("message")).filter(|_| st == "error") {
+            out["reason"] = m.clone();
         }
         out
     }
@@ -1078,18 +1060,18 @@ impl Okcode {
                     if has != json!(true) {
                         continue;
                     }
-                    if ty == FILES {
-                        // the content indexes (grep's trigram index with them: not reported, it has no ranking state)
-                        if let Some(s) = &o.opened.store {
-                            s.rebuild_content()?;
-                        }
-                    } else {
-                        self.db.call("fts", None, "reset", vec![json!(ty), json!(FTS_NAME), json!(true), json!(env)])?;
-                        if drains {
-                            let _ = self.db.call("fts", None, "ready", vec![json!(ty), json!(FTS_NAME), json!(env)]);
-                        }
+                    self.db.call("fts", None, "reset", vec![json!(ty), json!(FTS_NAME), json!(true), json!(env)])?;
+                    if drains {
+                        let _ = self.db.call("fts", None, "ready", vec![json!(ty), json!(FTS_NAME), json!(env)]);
                     }
                     out.push(json!(ty));
+                }
+                // grep's trigram index over file content rebuilds with it (not reported: it has no ranking state).
+                if self.db.call("fts", None, "has", vec![json!(FILES), json!(crate::store::TRI_NAME), json!(env)]).ok() == Some(json!(true)) {
+                    let _ = self.db.call("fts", None, "reset", vec![json!(FILES), json!(crate::store::TRI_NAME), json!(true), json!(env)]);
+                    if drains {
+                        let _ = self.db.call("fts", None, "ready", vec![json!(FILES), json!(crate::store::TRI_NAME), json!(env)]);
+                    }
                 }
                 Ok(json!({ "id": id, "scope": scope, "reset": out }))
             }

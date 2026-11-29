@@ -686,6 +686,119 @@ fn import_rows(rel: &str, edges: &[Edge]) -> Vec<Value> {
         .collect()
 }
 
+// ── what a file's imports could name ─────────────────────────────────────
+//
+// An import is resolved against the files there are; when one appears or goes, the importers whose
+// specifiers could name it must be found without reading every file. Each file stores, per distinct key,
+// a `want` row (`name` = `\w:KEY`):
+//   `p:PATH`  a relative specifier, joined to the importer's directory (JS/TS, PHP literal includes)
+//   `b:STEM`  the last name of any other specifier (packages, tsconfig paths, Python modules and the names
+//             a `from` import may take as submodules, anchored PHP includes): a superset, by stem
+// A file is found by the keys `keys_of_file` derives from its path (with and without extension, its
+// directory for an index file, the emitted name of a TypeScript source).
+
+const JS_EXT: &[&str] = &[".d.ts", ".d.mts", ".d.cts", ".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", ".jsx"];
+
+fn norm_rel(dir: &str, spec: &str) -> String {
+    let joined = match spec.strip_prefix('/') {
+        Some(s) => s.to_string(),
+        None if dir.is_empty() => spec.to_string(),
+        None => format!("{dir}/{spec}"),
+    };
+    let mut out: Vec<&str> = Vec::new();
+    for seg in joined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            x => out.push(x),
+        }
+    }
+    out.join("/")
+}
+fn stem(name: &str) -> &str {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    for e in JS_EXT.iter().chain(&[".py", ".php", ".phtml", ".json"]) {
+        if let Some(s) = base.strip_suffix(e) {
+            return s;
+        }
+    }
+    base
+}
+
+fn want_rows(rel: &str, lang: &str, imports: &[okcode_analysis::edges::edges::Import]) -> Vec<Value> {
+    let dir = rel.rsplit_once('/').map_or("", |x| x.0);
+    let mut keys: std::collections::BTreeSet<String> = Default::default();
+    for i in imports {
+        let Some(from) = i.from.as_deref() else { continue };
+        let kind = i.kind.as_deref().unwrap_or("");
+        match lang {
+            "javascript" | "typescript" if !matches!(kind, "component" | "component-tag") => {
+                if from.starts_with('.') || from.starts_with('/') {
+                    keys.insert(format!("p:{}", norm_rel(dir, from)));
+                } else {
+                    keys.insert(format!("b:{}", stem(from.trim_end_matches('/'))));
+                }
+            }
+            "python" => {
+                let m = from.trim_start_matches('.');
+                match m.rsplit('.').next().filter(|x| !x.is_empty()) {
+                    Some(last) => keys.insert(format!("b:{last}")),
+                    // `from . import x`: the package itself
+                    None => keys.insert(format!("b:{}", dir.rsplit('/').next().unwrap_or(""))),
+                };
+                for n in i.names.iter().flatten().filter_map(|n| n.imported.as_deref()) {
+                    keys.insert(format!("b:{n}"));
+                }
+            }
+            "php" if kind == "require" => {
+                keys.insert(format!("p:{}", norm_rel(dir, from)));
+            }
+            "php" if kind == "requiredir" => {
+                keys.insert(format!("b:{}", stem(from)));
+            }
+            _ => {}
+        }
+    }
+    keys.into_iter().map(|k| json!({ "kind": "want", "file": rel, "line": 0, "name": format!("\\w:{k}") })).collect()
+}
+
+/// The keys under which importers that could name `rel` are found.
+fn keys_of_file(rel: &str) -> Vec<String> {
+    let mut out = vec![format!("p:{rel}")];
+    let (dir, base) = rel.rsplit_once('/').unwrap_or(("", rel));
+    let s = stem(base);
+    if s != base {
+        let bare = format!("{}{s}", if dir.is_empty() { String::new() } else { format!("{dir}/") });
+        out.push(format!("p:{bare}"));
+        // TypeScript ESM names the emitted file
+        if JS_EXT.iter().any(|e| base.ends_with(e)) {
+            for e in [".js", ".mjs", ".cjs", ".jsx"] {
+                out.push(format!("p:{bare}{e}"));
+            }
+        }
+    }
+    out.push(format!("b:{s}"));
+    if matches!(s, "index" | "__init__" | "mod") {
+        out.push(format!("p:{dir}"));
+        out.push(format!("b:{}", dir.rsplit('/').next().unwrap_or("")));
+    }
+    out
+}
+
+/// A file whose coming or going can move every resolution of a language.
+fn config_langs(rel: &str) -> &'static [&'static str] {
+    match rel.rsplit('/').next().unwrap_or(rel) {
+        "tsconfig.json" => &["javascript", "typescript"],
+        "pyproject.toml" | "setup.py" | "__init__.py" => &["python"],
+        "composer.json" => &["php"],
+        "go.mod" => &["go"],
+        "Cargo.toml" => &["rust"],
+        _ => &[],
+    }
+}
+
 /// An `import` row back as the edge it was written from.
 pub(crate) fn edge_of_row(r: &Value) -> Edge {
     let s = |k: &str| r.get(k).and_then(Value::as_str).map(String::from);
@@ -1118,6 +1231,29 @@ impl Workspace {
                 let (rows, _) = store.calls_where_prefix("target", &format!("{rel}#"))?;
                 extra.extend(rows.iter().filter(|r| is_kind(r, "value")).filter_map(|r| r.get("file").and_then(Value::as_str).map(String::from)));
             }
+            // Files that appeared or went: the importers whose specifiers could name them (resolved or not)
+            // resolve again; a project config or a Python package marker can move every resolution of its
+            // language. A file whose symbols moved, or that went: whoever imports it relinks.
+            let came: Vec<&String> = moved.iter().filter(|r| !done.contains_key(*r)).chain(removed.iter()).collect();
+            let mut langs: HashSet<&'static str> = HashSet::new();
+            for rel in &came {
+                for k in keys_of_file(rel) {
+                    let (rows, _) = store.calls_where("name", &format!("\\w:{k}"), None)?;
+                    extra.extend(rows.iter().filter(|r| is_kind(r, "want")).filter_map(|r| r["file"].as_str().map(String::from)));
+                }
+                langs.extend(config_langs(rel));
+            }
+            for rel in &dirty {
+                langs.extend(config_langs(rel));
+            }
+            if !langs.is_empty() {
+                let ix = self.read_ix();
+                extra.extend(ix.files.values().filter(|f| f.indexed && langs.contains(f.lang.as_str())).map(|f| f.rel.clone()));
+            }
+            for rel in moved.iter().chain(removed.iter()) {
+                let (rows, _) = store.calls_where("target", rel, None)?;
+                extra.extend(rows.iter().filter(|r| is_kind(r, "import")).filter_map(|r| r["file"].as_str().map(String::from)));
+            }
             for rel in moved.iter().chain(removed.iter()) {
                 let (rows, _) = store.calls_where_prefix("target", &format!("{rel}#"))?;
                 extra.extend(rows.iter().filter_map(|r| r.get("file").and_then(Value::as_str).map(String::from)));
@@ -1317,6 +1453,7 @@ impl Workspace {
                         };
                         let mut rows = ctx.rows_of(f, refs);
                         rows.extend(import_rows(rel, edges.get(rel).map(Vec::as_slice).unwrap_or(&[])));
+                        rows.extend(want_rows(rel, &f.lang, &super::graph::file_row(f).imports));
                         Some((rel.clone(), rows, cur.get(rel).cloned().unwrap_or_default()))
                     })
                     .collect();

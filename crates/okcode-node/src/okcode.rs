@@ -7,7 +7,7 @@
 //!   okcodeAddWorkspace(okc, id, accessHandle, { options, index, fts, accessKind, accessRoot })
 //!     → Promise<{ ws: WorkspaceHandle, store: StoreHandle | null }>
 //!   okcodeAddEmbedder(okc, { name, cfg, fnKeys }) → Promise<result>
-//!   okcodeCall(okc, method, args) → Promise<result>   (Okcode::call, threadpool)
+//!   okcodeCall(okc, method, args) → Promise<result>   (Okcode::call, worker thread)
 //!   okcodeCallSync(okc, method, args) → result        (workspaces, useEmbedder, active, embedders)
 //!   okcodeToolWs(okc, id, root) → ToolWsHandle | null (tools over an okcode ws: ask = wsAsk)
 use crate::access_bridge::AccessHandle;
@@ -56,7 +56,7 @@ impl Task for OpenOkcode {
 
 /// okcodeOpen(db, options, warn)
 #[napi(ts_return_type = "Promise<OkcodeHandle>")]
-pub fn okcode_open(env: Env, db: &DbHandle, options: Option<Value>, warn: Option<JsFunction>) -> napi::Result<AsyncTask<OpenOkcode>> {
+pub fn okcode_open(env: Env, db: &DbHandle, options: Option<Value>, warn: Option<JsFunction>) -> napi::Result<JsObject> {
     let o = options.unwrap_or(Value::Null);
     let opts = OpenOptions {
         owns_db: o["ownsDb"].as_bool().unwrap_or(false),
@@ -70,7 +70,7 @@ pub fn okcode_open(env: Env, db: &DbHandle, options: Option<Value>, warn: Option
         workspace: o["workspace"].clone(),
         log: log_bridge(&env, warn)?,
     };
-    Ok(AsyncTask::new(OpenOkcode { db: db.host.clone(), opts: Some(opts) }))
+    crate::blocking::spawn(&env, OpenOkcode { db: db.host.clone(), opts: Some(opts) })
 }
 
 pub struct AddWs {
@@ -101,11 +101,11 @@ impl Task for AddWs {
 
 /// okcodeAddWorkspace(okc, id, access, { options, index, fts, accessKind, accessRoot })
 #[napi(ts_return_type = "Promise<{ ws: WorkspaceHandle, store: StoreHandle | null }>")]
-pub fn okcode_add_workspace(okc: &OkcodeHandle, id: String, access: &AccessHandle, options: Option<Value>) -> AsyncTask<AddWs> {
+pub fn okcode_add_workspace(jsenv: Env, okc: &OkcodeHandle, id: String, access: &AccessHandle, options: Option<Value>) -> napi::Result<JsObject> {
     let o = options.unwrap_or(Value::Null);
     let s = |k: &str| o[k].as_str().map(String::from);
     let opts = AddOptions { options: o["options"].clone(), index: o["index"].clone(), fts: o["fts"].clone(), access_kind: s("accessKind"), access_root: s("accessRoot") };
-    AsyncTask::new(AddWs { okc: okc.okc.clone(), id, access: access.access.clone(), caps: access.caps, opts })
+    crate::blocking::spawn(&jsenv, AddWs { okc: okc.okc.clone(), id, access: access.access.clone(), caps: access.caps, opts })
 }
 
 /// serde_json::Value that converts like the sync path (ToNapiValue for Value): integers within
@@ -149,13 +149,13 @@ impl Task for OkcodeCall {
 
 /// okcodeAddEmbedder(okc, { name, cfg, fnKeys })
 #[napi(ts_return_type = "Promise<unknown>")]
-pub fn okcode_add_embedder(okc: &OkcodeHandle, profile: Value) -> AsyncTask<OkcodeCall> {
-    AsyncTask::new(OkcodeCall { okc: okc.okc.clone(), method: "addEmbedder".into(), args: Vec::new(), profile: Some(host_profile(&profile)) })
+pub fn okcode_add_embedder(jsenv: Env, okc: &OkcodeHandle, profile: Value) -> napi::Result<JsObject> {
+    crate::blocking::spawn(&jsenv, OkcodeCall { okc: okc.okc.clone(), method: "addEmbedder".into(), args: Vec::new(), profile: Some(host_profile(&profile)) })
 }
 
 #[napi(ts_return_type = "Promise<unknown>")]
-pub fn okcode_call(okc: &OkcodeHandle, method: String, args: Option<Vec<Value>>) -> AsyncTask<OkcodeCall> {
-    AsyncTask::new(OkcodeCall { okc: okc.okc.clone(), method, args: args.unwrap_or_default(), profile: None })
+pub fn okcode_call(jsenv: Env, okc: &OkcodeHandle, method: String, args: Option<Vec<Value>>) -> napi::Result<JsObject> {
+    crate::blocking::spawn(&jsenv, OkcodeCall { okc: okc.okc.clone(), method, args: args.unwrap_or_default(), profile: None })
 }
 
 /// The sync okcode methods (workspaces, useEmbedder, active, embedders) on the JS thread: db reads
@@ -194,9 +194,9 @@ impl Task for WsAsk {
 
 /// okcodeWsAsk(okc, ws, store, query, opts) — ws.ask of the okcode workspace built over these handles.
 #[napi(ts_return_type = "Promise<unknown>")]
-pub fn okcode_ws_ask(okc: &OkcodeHandle, ws: &WorkspaceHandle, store: &StoreHandle, query: Value, opts: Option<Value>) -> AsyncTask<WsAsk> {
+pub fn okcode_ws_ask(jsenv: Env, okc: &OkcodeHandle, ws: &WorkspaceHandle, store: &StoreHandle, query: Value, opts: Option<Value>) -> napi::Result<JsObject> {
     let o = Opened { ws: ws.ws.clone(), store: Some(store.store.clone()) };
-    AsyncTask::new(WsAsk { okc: okc.okc.clone(), o, query, opts: opts.unwrap_or(Value::Null) })
+    crate::blocking::spawn(&jsenv, WsAsk { okc: okc.okc.clone(), o, query, opts: opts.unwrap_or(Value::Null) })
 }
 
 /// okcodeWorkspace(okc, id) — the CURRENT open `{ ws, store }` handles (after reset({ scope: 'all' })

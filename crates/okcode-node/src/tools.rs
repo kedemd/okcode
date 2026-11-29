@@ -8,7 +8,7 @@
 //!         op 'workspaces' {}                 → value [{ id, root?, description? }]
 //!         op 'wsCall' { key, method, args }  → value (the JSON result of ws[method](...args))
 //!         op 'release' { key }               → (fire and forget, id 0)
-//!   toolsRender(tools, name, args) → Promise<string>   (threadpool; never rejects by design)
+//!   toolsRender(tools, name, args) → Promise<string>   (worker thread; never rejects by design)
 //!   toolsSchemas(known) → schema list                   (sync: `known` is workspaces() from JS)
 //!   toolsPure(name, args)                              (isTool, subjectOf, hitWithin, …)
 //!
@@ -199,32 +199,8 @@ pub fn tools_reply(id: u32, err: Option<String>, value: Option<Value>, tool_ws: 
     }
 }
 
-type Job = Box<dyn FnOnce() + Send>;
-
-/// A dedicated, bounded set of std threads for renders. A render blocks on JS host round trips,
-/// and those need libuv pool threads, so renders must never occupy the pool themselves.
-fn render_pool() -> &'static Mutex<std::sync::mpsc::Sender<Job>> {
-    static P: OnceLock<Mutex<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
-    P.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<Job>();
-        let rx = Arc::new(Mutex::new(rx));
-        for i in 0..8 {
-            let rx = rx.clone();
-            let _ = std::thread::Builder::new().name(format!("okcode-tools-{i}")).spawn(move || loop {
-                let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                match job {
-                    Ok(j) => {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(j));
-                    }
-                    Err(_) => break,
-                }
-            });
-        }
-        Mutex::new(tx)
-    })
-}
-
-/// toolsRender(tools, name, args, done): runs on the render pool; `done(text)` is called on the JS
+/// toolsRender(tools, name, args, done): runs on the addon's worker threads (blocking.rs: a render
+/// blocks on JS host round trips, so never on the libuv pool); `done(text)` is called on the JS
 /// thread with the result (lib/tools.js wraps it in a promise). Never fails.
 #[napi]
 pub fn tools_render(tools: &ToolsHandle, name: String, args: Option<Value>, done: JsFunction) -> napi::Result<()> {
@@ -232,16 +208,12 @@ pub fn tools_render(tools: &ToolsHandle, name: String, args: Option<Value>, done
         done.create_threadsafe_function(0, |ctx: ThreadSafeCallContext<String>| Ok(vec![ctx.env.create_string(&ctx.value)?]))?;
     let tools = tools.tools.clone();
     let args = args.unwrap_or(Value::Null);
-    let job: Job = Box::new(move || {
+    let job: crate::blocking::Job = Box::new(move || {
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tools.render(&name, &args)))
             .unwrap_or_else(|_| format!("({name}) failed: internal error"));
         tsfn.call(out, ThreadsafeFunctionCallMode::NonBlocking);
     });
-    let sent = render_pool().lock().unwrap_or_else(|e| e.into_inner()).send(job);
-    if sent.is_err() {
-        return Err(napi::Error::from_reason("tools render pool is gone"));
-    }
-    Ok(())
+    crate::blocking::submit(job).map_err(napi::Error::from_reason)
 }
 
 #[napi]

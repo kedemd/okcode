@@ -328,6 +328,8 @@ describe('bin/okcode.js and the standalone binary are the same CLI', { skip }, (
                 const f = tmp(W[side], 'pipe.sh', `CLI=(${q(cli)})\nWS=(${q(ws()(W[side]))})\n${script}\n`);
                 got[side] = await runCmd('bash', [f], { cwd: W[side].scratch, side });
                 got[side] = shape(side, got[side]);
+                // head may be gone before or after the last write: 0 and 1 are both right, anything else is not
+                if (name === 'reader takes one line') got[side].stdout = got[side].stdout.replace(/code [01]\n$/, 'code 0|1\n');
             }
             if (JSON.stringify(got.js) !== JSON.stringify(got.rs)) differences.push({ name, known: null, ...got });
             assert.doesNotMatch(got.rs.stdout + got.rs.stderr, /panicked|code 101/, name);

@@ -425,3 +425,27 @@ fn fn_and_memory_are_read_only_and_confined() {
     assert_eq!(f.read(&v(&["new.js"])).unwrap()[0].1, b"n");
     assert!(f.read(&v(&["../x"])).is_err());
 }
+
+/// stat over enough paths to use threads: request order, missing ones, duplicates, the rows of one-by-one stats.
+#[test]
+fn local_stat_threads_agree_with_serial() {
+    let w = Ws::new(&[]);
+    let mut names: Vec<String> = (0..700).map(|i| format!("d{}/f{i}.js", i % 9)).collect();
+    for (i, n) in names.iter().enumerate() {
+        w.write(n, &vec![b'x'; i]);
+    }
+    names.insert(13, s("nope"));
+    names.push(s("d0"));
+    for n in [511usize, 512, 513, 701, 702] {
+        let mut ask: Vec<String> = names[..n.min(names.len())].to_vec();
+        ask.push(names[5].clone());
+        let f = LocalFs::new(&w.root).unwrap();
+        let want: Vec<(String, StatRow)> = ask.iter().map(|p| f.stat(std::slice::from_ref(p), false).unwrap().remove(0)).collect();
+        assert_eq!(f.stat(&ask, false).unwrap(), want, "{n}");
+        let hashed = f.stat(&ask, true).unwrap();
+        assert!(hashed.iter().zip(&want).all(|(a, b)| a.0 == b.0 && (a.1 == StatRow::Missing) == (b.1 == StatRow::Missing)));
+    }
+    let mut bad = names.clone();
+    bad[600] = s("../x");
+    assert!(LocalFs::new(&w.root).unwrap().stat(&bad, false).is_err());
+}

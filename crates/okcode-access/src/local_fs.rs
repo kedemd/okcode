@@ -10,6 +10,9 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// `stat` without hashes uses threads from this many paths on.
+const STAT_THREADS_MIN: usize = 512;
+
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn tmp_name() -> String {
@@ -196,23 +199,34 @@ impl Access for LocalFs {
 
     fn stat(&self, paths: &[String], hash: bool) -> Result<Vec<(String, StatRow)>, String> {
         let files = paths.iter().map(|p| self.abs(p)).collect::<Result<Vec<_>, _>>()?;
-        Ok(paths
-            .iter()
-            .zip(files)
-            .map(|(p, file)| {
-                let row = (|| {
-                    // stat BEFORE hashing: a racing write then yields a newer hash
-                    // against an older mtime, which the next stat corrects.
-                    let m = fs::metadata(&file).ok()?;
-                    if !m.is_file() {
-                        return None;
-                    }
-                    let h = if hash { Some(sha1_upper(&fs::read(&file).ok()?)) } else { None };
-                    Some(StatRow::Found { size: m.len(), mtime: mtime_of(m.mtime(), m.mtime_nsec()), hash: h })
-                })();
-                (p.clone(), row.unwrap_or(StatRow::Missing))
+        let one = |file: &PathBuf| {
+            let row = (|| {
+                // stat BEFORE hashing: a racing write then yields a newer hash
+                // against an older mtime, which the next stat corrects.
+                let m = fs::metadata(file).ok()?;
+                if !m.is_file() {
+                    return None;
+                }
+                let h = if hash { Some(sha1_upper(&fs::read(file).ok()?)) } else { None };
+                Some(StatRow::Found { size: m.len(), mtime: mtime_of(m.mtime(), m.mtime_nsec()), hash: h })
+            })();
+            row.unwrap_or(StatRow::Missing)
+        };
+        let workers = if hash || files.len() < STAT_THREADS_MIN { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min(4) };
+        let rows: Vec<StatRow> = if workers < 2 {
+            files.iter().map(one).collect()
+        } else {
+            let part = |c: &[PathBuf]| c.iter().map(one).collect::<Vec<_>>();
+            std::thread::scope(|sc| {
+                let hs: Vec<_> = files
+                    .chunks(files.len().div_ceil(workers))
+                    .map(|c| (c, std::thread::Builder::new().spawn_scoped(sc, move || part(c)).ok()))
+                    .collect();
+                // No thread to be had (or it panicked): the chunk is done here.
+                hs.into_iter().flat_map(|(c, h)| h.and_then(|h| h.join().ok()).unwrap_or_else(|| part(c))).collect()
             })
-            .collect())
+        };
+        Ok(paths.iter().cloned().zip(rows).collect())
     }
 
     fn read(&self, paths: &[String]) -> Result<Vec<(String, Vec<u8>)>, String> {

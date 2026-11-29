@@ -166,10 +166,10 @@ describe('relinking imports', () => {
 
 describe('relinking imports, cost', () => {
     // what each relink resolved, as the sync reports it (time on a shared machine is not a measure)
-    const counts = (n) =>
+    const counts = (n, lang) =>
         new Promise((resolve, reject) => {
             const base = area('relcost');
-            const p = spawn(process.execPath, [path.join(__dirname, 'fixtures/relink-cost-child.js'), base, String(n)], { env: { ...process.env, OKCODE_TRACE_SYNC: '1' }, timeout: 300000, killSignal: 'SIGKILL' });
+            const p = spawn(process.execPath, [path.join(__dirname, 'fixtures/relink-cost-child.js'), base, String(n), lang || 'ts'], { env: { ...process.env, OKCODE_TRACE_SYNC: '1' }, timeout: 300000, killSignal: 'SIGKILL' });
             let err = '';
             let out = '';
             p.stderr.on('data', (d) => (err += d));
@@ -185,5 +185,92 @@ describe('relinking imports, cost', () => {
         const b = await counts(1200);
         assert.deepEqual(a, b);
         assert.ok(Math.max(...b) <= 21, JSON.stringify(b));
+    });
+    it('PHP: follows the callers of the name, not the size of the workspace', async () => {
+        const a = await counts(300, 'php');
+        const b = await counts(1200, 'php');
+        assert.deepEqual(a, b);
+        assert.ok(Math.max(...b) <= 21, JSON.stringify(b));
+    });
+});
+
+describe('relinking past the budget', () => {
+    it('answers what it can now, and finishes first what a question depends on', async () => {
+        const OKDB = require('@kedem/okdb');
+        const { openWorkspace } = require('../lib/workspace');
+        const { openStore } = require('../lib/store');
+        const { localFs } = require('../lib/access');
+        const prev = [process.env.OKCODE_TEST_SYNC_BUDGET, process.env.OKCODE_TEST_NO_BACKGROUND];
+        process.env.OKCODE_TEST_SYNC_BUDGET = '1';
+        process.env.OKCODE_TEST_NO_BACKGROUND = '1';
+        try {
+            const base = area('budget');
+            const root = path.join(base, 'root');
+            const files = {
+                'other.ts': 'export function other() {}\n',
+                'o.ts': "import { other } from './other';\nexport function o() { other(); }\n",
+                'u1.ts': "import { util } from './util';\nexport function u1() { util(); }\n",
+                'u2.ts': "import { util } from './util';\nexport function u2() { util(); }\n",
+                'u3.ts': "import { util } from './util';\nexport function u3() { util(); }\n",
+            };
+            put(root, files);
+            const access = localFs(root);
+            const db = new OKDB(path.join(base, 'db'), { auth: { open: true } });
+            await db.open();
+            const st = await openStore({ db, id: 'w', access });
+            const ws = await openWorkspace({ id: 'w', access, store: st });
+            await ws.refresh();
+            await ws.callers('other');
+            apply(root, ['util.ts', 'export function util() {}\n']);
+            await ws.refresh({ force: true });
+            // about something no pending file can change: now, and says what is pending
+            const o = await ws.callers('other');
+            assert.deepEqual(o.callers.map((c) => c.caller), ['o.ts#o']);
+            assert.equal(o.stale.pending, 2);
+            assert.equal((await ws.importers('other.ts')).stale.pending, 2);
+            assert.equal((await ws.callees('o.ts#o')).stale.pending, 2);
+            // about the file that changed: the pending ones first
+            const u = await ws.callers('util');
+            assert.deepEqual(u.callers.map((c) => c.caller).sort(), ['u1.ts#u1', 'u2.ts#u2', 'u3.ts#u3']);
+            assert.equal(u.stale, undefined);
+            assert.equal((await ws.callers('other')).stale, undefined);
+            // a pending file's own rows: asking about it settles
+            apply(root, ['util.ts', null]);
+            await ws.refresh({ force: true });
+            const c = await ws.callees('u2.ts#u2');
+            assert.equal(c.stale, null);
+            assert.deepEqual(c.callees.filter((x) => x.target), []);
+            await ws.close();
+            await db.close();
+        } finally {
+            for (const [k, v] of [['OKCODE_TEST_SYNC_BUDGET', prev[0]], ['OKCODE_TEST_NO_BACKGROUND', prev[1]]]) {
+                if (v === undefined) delete process.env[k];
+                else process.env[k] = v;
+            }
+        }
+    });
+    it('pending work survives a kill and equals a fresh build', async () => {
+        const base = area('budget2');
+        const root = path.join(base, 'root');
+        put(root, BASE);
+        const db = path.join(base, 'db');
+        process.env.OKCODE_TEST_SYNC_BUDGET = '1';
+        process.env.OKCODE_TEST_NO_BACKGROUND = '1';
+        try {
+            await child(root, db);
+            for (const [i, step] of STEPS.slice(0, 8).entries()) {
+                apply(root, step);
+                await child(root, db, 1 + (i % 4));
+                // the child's own question settles what it depends on; the rest is checked by a fresh build
+                process.env.OKCODE_TEST_SYNC_BUDGET = '100000';
+                delete process.env.OKCODE_TEST_NO_BACKGROUND;
+                assert.deepEqual(await child(root, db), await fresh(base, root, 100 + i), `step ${i}`);
+                process.env.OKCODE_TEST_SYNC_BUDGET = '1';
+                process.env.OKCODE_TEST_NO_BACKGROUND = '1';
+            }
+        } finally {
+            delete process.env.OKCODE_TEST_SYNC_BUDGET;
+            delete process.env.OKCODE_TEST_NO_BACKGROUND;
+        }
     });
 });

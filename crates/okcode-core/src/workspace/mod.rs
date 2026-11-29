@@ -198,6 +198,7 @@ impl Workspace {
             calls: Default::default(),
             symbols_load: Default::default(),
         });
+        let _ = ws.calls.me.set(Arc::downgrade(&ws));
         if let Some(st) = &store {
             let weak = Arc::downgrade(&ws);
             st.set_text_source(Some(Arc::new(move |rel: &str, hash: &str| {

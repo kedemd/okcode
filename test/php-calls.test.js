@@ -144,46 +144,4 @@ describe('PHP calls', () => {
         assert.deepEqual(names((await ws.callers('wp_uniq', q)).nameOnly), []);
     });
 });
-
-describe('PHP relinking cost', () => {
-    it('follows the name, not the size of the workspace', async () => {
-        const time = async (n) => {
-            const { base, root } = tmpRoot('phprelink');
-            fs.mkdirSync(root, { recursive: true });
-            for (let i = 0; i < n; i++) fs.writeFileSync(path.join(root, `f${i}.php`), `<?php\nfunction f${i}() {\n  f${(i + 1) % n}();\n  shared_${i % 50}();\n}\n`);
-            fs.writeFileSync(path.join(root, 'def.php'), '<?php\nfunction target_fn() {}\n');
-            for (let i = 0; i < 20; i++) fs.writeFileSync(path.join(root, `c${i}.php`), `<?php\nfunction c${i}() {\n  target_fn();\n}\n`);
-            const access = localFs(root);
-            let reads = 0;
-            const counted = { ...access, kind: 'x', root: null, list: (o) => access.list(o), stat: (p, o) => access.stat(p, o), read: (p) => ((reads += p.length), access.read(p)) };
-            const db = new OKDB(path.join(base, 'okdb'), { auth: { open: true } });
-            await db.open();
-            const st = await openStore({ db, id: 'r', access: counted });
-            const ws = await openWorkspace({ id: 'r', access: counted, store: st });
-            await ws.refresh();
-            assert.equal((await ws.callers('target_fn')).uniqueName.total, 20);
-            let best = Infinity;
-            let read = 0;
-            for (let k = 0; k < 4; k++) {
-                fs.writeFileSync(path.join(root, 'other.php'), '<?php\nfunction target_fn() {}\n');
-                await ws.refresh({ force: true });
-                reads = 0;
-                const t = process.hrtime.bigint();
-                assert.equal((await ws.callers('def.php#target_fn')).uniqueName.total, 0);
-                best = Math.min(best, Number(process.hrtime.bigint() - t) / 1e6);
-                read = reads;
-                fs.rmSync(path.join(root, 'other.php'));
-                await ws.refresh({ force: true });
-                assert.equal((await ws.callers('target_fn')).uniqueName.total, 20);
-            }
-            await ws.close();
-            await db.close();
-            fs.rmSync(base, { recursive: true, force: true });
-            return { best, read };
-        };
-        const a = await time(300);
-        const b = await time(1200);
-        assert.ok(b.read <= 2, `re-read ${b.read} files`);
-        assert.ok(b.best < a.best * 3 + 20, `x4 files: ${a.best.toFixed(1)} → ${b.best.toFixed(1)} ms`);
-    });
-});
+// (relinking cost: test/relink-imports.test.js counts what each relink resolves)

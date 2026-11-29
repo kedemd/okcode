@@ -143,11 +143,11 @@ pub fn ws_call(jsenv: Env, ws: &WorkspaceHandle, method: String, args: Option<Va
     crate::blocking::spawn(&jsenv, WsCall { ws: ws.ws.clone(), method, args: args_of(args) })
 }
 
-/// nativeThreads() → { live, idle }: the worker threads blocking.rs has running (for tests).
+/// nativeThreads() → { live, idle, queued, floor }: the worker threads blocking.rs has running (for tests).
 #[napi]
 pub fn native_threads() -> Value {
-    let (live, idle) = blocking::stats();
-    json!({ "live": live, "idle": idle })
+    let (live, idle, queued, floor) = blocking::stats();
+    json!({ "live": live, "idle": idle, "queued": queued, "floor": floor })
 }
 
 /// The sync methods (isLibraryPath, scanWarnings) on the JS thread. They must never touch the facade.

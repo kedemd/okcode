@@ -14,15 +14,16 @@ const path = require('path');
 const { spawn } = require('child_process');
 
 const HELPER = path.join(__dirname, 'helpers', 'facade-load.js');
+const NESTED = path.join(__dirname, 'helpers', 'nested-load.js');
 const WRITES = ['grep', 'find', 'read', 'edit', 'sync'];
 // ask runs in a child of its own, with an embedding profile and no writes: with a JS facade, a profile
 // and concurrent writes, okdb's content resolvers can stall the JS thread on a read that needs it (a
 // separate, pre-existing issue — not the threadpool deadlock this file is about)
 const READS = ['ask', 'grep', 'find', 'read'];
 
-function run(cfg, env = {}, timeoutMs = 60000) {
+function run(cfg, env = {}, timeoutMs = 60000, script = HELPER) {
     return new Promise((resolve) => {
-        const child = spawn(process.execPath, [HELPER, JSON.stringify(cfg)], {
+        const child = spawn(process.execPath, [script, typeof cfg === 'string' ? cfg : JSON.stringify(cfg)], {
             env: { ...process.env, OKCODE_THREAD_IDLE_MS: '200', FC_WATCHDOG_MS: String(timeoutMs - 10000), ...env },
             stdio: ['ignore', 'pipe', 'ignore'],
             detached: true, // its own process group: a timeout kills everything it started
@@ -46,8 +47,9 @@ function check({ code, signal, r, out }, what, { failures = true } = {}) {
     assert.ok(r, `${what}: no result (exit ${code}, ${signal || 'no signal'}) — a hang: ${out.slice(-300)}`);
     assert.ok(r.ok, `${what}: ${JSON.stringify(r).slice(0, 400)}`);
     if (failures) assert.deepEqual(r.failures, [], what);
-    // no leaked threads: every worker retired once idle, the process is back to (or below) where it started
-    assert.equal(r.workers.live, 0, `${what}: workers still live`);
+    // no leaked threads: every worker above the warm floor retired once idle, the process is back to
+    // (or below) where it started
+    assert.ok(r.workers.live <= r.workers.floor, `${what}: ${r.workers.live} workers live, floor ${r.workers.floor}`);
     assert.ok(r.tasksAfter <= r.tasksBefore, `${what}: threads ${r.tasksBefore} before, ${r.tasksAfter} after`);
 }
 
@@ -67,12 +69,23 @@ describe('concurrent calls over a JS facade', { concurrency: 4 }, () => {
         }
     }
 
-    it('worker threads are bounded: OKCODE_MAX_THREADS caps them, the rest queue and still finish', async () => {
+    it('worker threads are bounded: OKCODE_MAX_THREADS is a soft cap, the rest queue and still finish', async () => {
         const res = await run({ n: 64, facade: 'slow', phases: [WRITES] }, { UV_THREADPOOL_SIZE: '1', OKCODE_MAX_THREADS: '8' });
         check(res, 'cap 8');
-        assert.ok(res.r.livePeak <= 8, `live workers peaked at ${res.r.livePeak}`);
+        // past the cap only by single steps when the queue stalls
+        assert.ok(res.r.livePeak <= 16, `live workers peaked at ${res.r.livePeak}`);
         assert.ok(res.r.livePeak >= 2, `the pool grew (${res.r.livePeak})`);
     });
+
+    // a facade whose methods call another workspace: okcode calls blocked on okcode calls
+    for (const [n, cap] of [[8, '8'], [64, '4'], [300, '']]) {
+        it(`nested calls through a JS facade never deadlock the pool: ${n} concurrent, cap ${cap || 'default'}`, async () => {
+            const env = { UV_THREADPOOL_SIZE: '2' };
+            if (cap) env.OKCODE_MAX_THREADS = cap;
+            const { r, out, code } = await run(String(n), env, 60000, NESTED);
+            assert.ok(r && r.ok, `exit ${code}: ${JSON.stringify(r) || out.slice(-300)}`);
+        });
+    }
 
     it('close while calls are in flight: every call settles (some reject), no hang, no leak', async () => {
         for (const pool of [1, 4]) {

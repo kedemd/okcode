@@ -13,7 +13,7 @@ const { localFs } = require('../../lib/access');
 
 const cfg = JSON.parse(process.argv[2]);
 // nativeThreads: absent in addons before the worker pool (lets this run against an older build)
-const workers = () => (native.nativeThreads ? native.nativeThreads() : { live: 0, idle: 0 });
+const workers = () => (native.nativeThreads ? native.nativeThreads() : { live: 0, idle: 0, floor: 0 });
 const tasks = () => fs.readdirSync('/proc/self/task').length;
 // '# stage' lines (sync writes): where a hung child stopped
 const stage = (s) => fs.writeSync(1, `# ${s}\n`);
@@ -131,10 +131,10 @@ function facadeOver(inner, slow) {
     stage('ws closed');
     await db.close();
     stage('db closed');
-    // idle workers retire after OKCODE_THREAD_IDLE_MS
+    // workers above the warm floor retire after OKCODE_THREAD_IDLE_MS
     const idle = Number(process.env.OKCODE_THREAD_IDLE_MS || 5000);
     const until = Date.now() + idle + 3000;
-    while (workers().live > 0 && Date.now() < until) await sleep(20);
+    while (workers().live > workers().floor && Date.now() < until) await sleep(20);
     await sleep(50);
     const tasksAfter = tasks();
     fs.rmSync(base, { recursive: true, force: true });

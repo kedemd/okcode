@@ -4,7 +4,7 @@
 //! `analysisReply(id, err, value)`. The JS thread never waits on itself: a claimed path reached from
 //! it is extracted natively.
 use napi::threadsafe_function::{ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction, ThreadsafeFunctionCallMode};
-use napi::{Env, JsFunction, Status};
+use napi::{Env, JsFunction};
 use napi_derive::napi;
 use okcode_core::host_analysis::{self, Host};
 use serde_json::{json, Value};
@@ -31,6 +31,7 @@ fn pending() -> &'static Mutex<HashMap<u32, SyncSender<Result<Value, String>>>> 
 struct JsHost {
     tsfn: ThreadsafeFunction<Req, ErrorStrategy::Fatal>,
     main: ThreadId,
+    life: Arc<crate::blocking::Life>,
 }
 
 impl JsHost {
@@ -41,14 +42,14 @@ impl JsHost {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed).max(1);
         let (tx, rx) = sync_channel(1);
         pending().lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
-        let st = self.tsfn.call(Req { id, kind, rel: rel.to_string(), text: text.map(String::from) }, ThreadsafeFunctionCallMode::Blocking);
-        if st != Status::Ok {
-            pending().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-            return None;
-        }
-        match rx.recv() {
+        let post = || self.tsfn.call(Req { id, kind, rel: rel.to_string(), text: text.map(String::from) }, ThreadsafeFunctionCallMode::Blocking);
+        match crate::blocking::round_trip(&self.life, post, &rx) {
             Ok(Ok(v)) if !v.is_null() => Some(v),
-            _ => None,
+            Ok(_) => None,
+            Err(_) => {
+                pending().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                None
+            }
         }
     }
 }
@@ -81,7 +82,7 @@ pub fn analysis_host(env: Env, langs: Vec<String>, extensions: bool, host: Optio
                 Ok(vec![ctx.env.create_uint32(r.id)?.into_unknown(), ctx.env.create_string(r.kind)?.into_unknown(), ctx.env.create_string_from_std(r.rel)?.into_unknown(), text])
             })?;
             tsfn.unref(&env)?;
-            host_analysis::set_host(Arc::new(JsHost { tsfn, main: std::thread::current().id() }));
+            host_analysis::set_host(Arc::new(JsHost { tsfn, main: std::thread::current().id(), life: crate::blocking::Life::watch(&env)? }));
             let _ = INSTALLED.set(());
         }
     }

@@ -10,7 +10,7 @@
 //! it is refused, it would deadlock).
 use napi::bindgen_prelude::Buffer;
 use napi::threadsafe_function::{ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction, ThreadsafeFunctionCallMode};
-use napi::{Env, JsFunction, JsObject, JsUnknown, Status, Task};
+use napi::{Env, JsFunction, JsObject, JsUnknown, Task};
 use napi_derive::napi;
 use okcode_core::analysis::access::{
     self as acc, fn_access, CommitOpts, FileRow, ListOpts, LockOutcome, Runner, Shell, ShellDialect, StatRow, DEFAULT_SKIP,
@@ -50,6 +50,7 @@ fn pending() -> &'static Mutex<HashMap<u32, SyncSender<CReply>>> {
 struct Callout {
     tsfn: ThreadsafeFunction<CReq, ErrorStrategy::Fatal>,
     main: ThreadId,
+    life: Arc<crate::blocking::Life>,
 }
 
 impl Callout {
@@ -63,7 +64,7 @@ impl Callout {
         })?;
         tsfn.unref(env)?;
         let main = *MAIN.get_or_init(|| std::thread::current().id());
-        Ok(Callout { tsfn, main })
+        Ok(Callout { tsfn, main, life: crate::blocking::Life::watch(env)? })
     }
 
     /// Post one request to the JS dispatcher and block for its reply.
@@ -74,12 +75,10 @@ impl Callout {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed).max(1);
         let (tx, rx) = sync_channel(1);
         pending().lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
-        let st = self.tsfn.call(CReq { id, kind, args }, ThreadsafeFunctionCallMode::Blocking);
-        if st != Status::Ok {
+        let r = crate::blocking::round_trip(&self.life, || self.tsfn.call(CReq { id, kind, args }, ThreadsafeFunctionCallMode::Blocking), &rx).map_err(|e| {
             pending().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-            return Err(format!("access.{kind}: the JS thread is gone ({st:?})"));
-        }
-        let r = rx.recv().map_err(|_| format!("access.{kind}: no reply"))?;
+            format!("access.{kind}: {e}")
+        })?;
         match r.err {
             Some(e) => Err(e),
             None => Ok((r.value, r.bufs)),
@@ -377,12 +376,16 @@ impl Facade {
         if !self.callout {
             return Ok(env.spawn(call)?.promise_object());
         }
-        let (deferred, promise) = env.create_deferred::<JsUnknown, Box<dyn FnOnce(Env) -> napi::Result<JsUnknown>>>()?;
-        crate::blocking::submit(Box::new(move || match run_guarded(&mut call) {
-            Ok(out) => deferred.resolve(Box::new(move |env| out_to_js(env, out))),
-            Err(e) => deferred.reject(e),
-        }))
-        .map_err(gen_err)?;
+        let (settle, promise) = crate::blocking::Settle::<JsUnknown>::new(&env)?;
+        crate::blocking::submit(Box::new(move |fail: Option<String>| {
+            if let Some(why) = fail {
+                return settle.reject(gen_err(why));
+            }
+            match run_guarded(&mut call) {
+                Ok(out) => settle.settle(move |env| out_to_js(env, out)),
+                Err(e) => settle.reject(e),
+            }
+        }));
         Ok(promise)
     }
 }
@@ -401,15 +404,17 @@ pub fn facade_sha1(b: Buffer) -> String {
 pub fn facade_local_run(env: Env, dialect: String, script: String, stdin: Option<String>) -> napi::Result<JsObject> {
     let d = dialect_of(&dialect)?;
     let stdin = stdin.unwrap_or_default();
-    let (deferred, promise) = env.create_deferred::<String, Box<dyn FnOnce(Env) -> napi::Result<String>>>()?;
-    crate::blocking::submit(Box::new(move || {
+    let (settle, promise) = crate::blocking::Settle::<String>::new(&env)?;
+    crate::blocking::submit(Box::new(move |fail: Option<String>| {
+        if let Some(why) = fail {
+            return settle.reject(gen_err(why));
+        }
         let run = acc::local_runner(d);
         match std::panic::catch_unwind(AssertUnwindSafe(|| run(&script, stdin.as_bytes()))) {
-            Ok(Ok(out)) => deferred.resolve(Box::new(move |_| Ok(out))),
-            Ok(Err(e)) => deferred.reject(gen_err(e)),
-            Err(_) => deferred.reject(gen_err("local runner panicked".into())),
+            Ok(Ok(out)) => settle.settle(move |_| Ok(out)),
+            Ok(Err(e)) => settle.reject(gen_err(e)),
+            Err(_) => settle.reject(gen_err("local runner panicked".into())),
         }
-    }))
-    .map_err(gen_err)?;
+    }));
     Ok(promise)
 }

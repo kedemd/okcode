@@ -18,7 +18,7 @@
 use crate::{guarded, ToolWsHandle};
 
 use napi::threadsafe_function::{ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction, ThreadsafeFunctionCallMode};
-use napi::{Env, JsFunction, Status};
+use napi::{Env, JsFunction};
 use napi_derive::napi;
 use okcode_core::host::{ToolHost, ToolWorkspace};
 use okcode_core::tools::{ToolOptions, Tools};
@@ -58,6 +58,7 @@ struct Req {
 struct JsHost {
     tsfn: ThreadsafeFunction<Req, ErrorStrategy::Fatal>,
     main: ThreadId,
+    life: Arc<crate::blocking::Life>,
 }
 
 impl JsHost {
@@ -68,18 +69,10 @@ impl JsHost {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed).max(1);
         let (tx, rx) = sync_channel(1);
         pending().lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
-        let st = self.tsfn.call(Req { id, op, payload }, ThreadsafeFunctionCallMode::Blocking);
-        if st != Status::Ok {
+        let r = crate::blocking::round_trip(&self.life, || self.tsfn.call(Req { id, op, payload }, ThreadsafeFunctionCallMode::Blocking), &rx).map_err(|e| {
             pending().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-            return Err(Error::msg(format!("tools host {op}: the JS thread is gone ({st:?})")));
-        }
-        let r = match rx.recv() {
-            Ok(r) => r,
-            Err(_) => {
-                pending().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-                return Err(Error::msg(format!("tools host {op}: no reply")));
-            }
-        };
+            Error::msg(format!("tools host {op}: {e}"))
+        })?;
         match r.err {
             Some(e) => Err(parse_err(&e)),
             None => Ok(r),
@@ -87,7 +80,7 @@ impl JsHost {
     }
 
     fn post(&self, op: &'static str, payload: Value) {
-        let _ = self.tsfn.call(Req { id: 0, op, payload }, ThreadsafeFunctionCallMode::NonBlocking);
+        let _ = self.life.alive(|| self.tsfn.call(Req { id: 0, op, payload }, ThreadsafeFunctionCallMode::NonBlocking));
     }
 }
 
@@ -186,7 +179,7 @@ pub fn tools_create(env: Env, options: Option<Value>, host: JsFunction) -> napi:
             opts.grep_max_chars = n as usize;
         }
     }
-    let h = Arc::new(JsHost { tsfn, main: std::thread::current().id() });
+    let h = Arc::new(JsHost { tsfn, main: std::thread::current().id(), life: crate::blocking::Life::watch(&env)? });
     Ok(ToolsHandle { tools: Arc::new(Tools::new(Arc::new(HostRef(h)), opts)) })
 }
 
@@ -208,12 +201,17 @@ pub fn tools_render(tools: &ToolsHandle, name: String, args: Option<Value>, done
         done.create_threadsafe_function(0, |ctx: ThreadSafeCallContext<String>| Ok(vec![ctx.env.create_string(&ctx.value)?]))?;
     let tools = tools.tools.clone();
     let args = args.unwrap_or(Value::Null);
-    let job: crate::blocking::Job = Box::new(move || {
-        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tools.render(&name, &args)))
-            .unwrap_or_else(|_| format!("({name}) failed: internal error"));
+    let job: crate::blocking::Job = Box::new(move |fail: Option<String>| {
+        let out = match fail {
+            Some(why) => format!("({name}) failed: {why}"),
+            None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tools.render(&name, &args)))
+                .unwrap_or_else(|_| format!("({name}) failed: internal error")),
+        };
+        // a threadsafe function knows when its env is gone (the call is then refused)
         tsfn.call(out, ThreadsafeFunctionCallMode::NonBlocking);
     });
-    crate::blocking::submit(job).map_err(napi::Error::from_reason)
+    crate::blocking::submit(job);
+    Ok(())
 }
 
 #[napi]

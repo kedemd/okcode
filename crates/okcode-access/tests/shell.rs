@@ -373,3 +373,50 @@ fn a_stat_that_died_on_the_way_is_an_error_never_missing_files() {
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&bin);
 }
+
+/// A PATH whose find (and with `all`, stat, base64, sha1sum, …) is busybox's. None: no busybox here.
+fn busybox(all: bool) -> Option<(PathBuf, String)> {
+    let bb = ["/usr/bin/busybox", "/bin/busybox"].into_iter().find(|p| std::path::Path::new(p).exists())?;
+    let d = ws(&[]);
+    for a in if all { &["find", "stat", "base64", "sha1sum", "head", "xargs", "dirname"][..] } else { &["find"][..] } {
+        std::os::unix::fs::symlink(bb, d.join(a)).unwrap();
+    }
+    let p = format!("PATH={}:$PATH\n", d.display());
+    Some((d, p))
+}
+
+#[test]
+fn without_gnu_find_list_and_stat_agree() {
+    let odd = ["-x", "new\nline", "sp ace ", "back\\slash", "d/%s", "d/(", "\u{5d0}"];
+    let files: Vec<(&str, &[u8])> = odd.iter().map(|n| (*n, n.as_bytes())).collect();
+    let root = ws(&files);
+    let mut ask: Vec<String> = odd.iter().map(|s| s.to_string()).collect();
+    ask.extend(["nope".to_string(), "d".into()]);
+    let gnu = sh(&root, edited(String::new(), &[])).stat(&ask, true).unwrap();
+    for all in [false, true] {
+        let Some((bin, prefix)) = busybox(all) else { return };
+        let f = sh(&root, edited(prefix.clone(), &[]));
+        let st = f.stat(&ask, true).unwrap();
+        let lite = f.stat(&ask, false).unwrap();
+        let rows = f.list(&ListOpts::default()).unwrap().rows;
+        assert_eq!(rows.len(), odd.len(), "all {all}");
+        for (i, (p, r)) in st.iter().enumerate() {
+            let (StatRow::Found { size, mtime, hash }, StatRow::Found { size: gs, mtime: gm, hash: gh }) = (r, &gnu[i].1) else {
+                assert_eq!((r, &gnu[i].1), (&StatRow::Missing, &StatRow::Missing), "{p}");
+                continue;
+            };
+            assert_eq!((size, hash), (gs, gh));
+            // GNU stat: find's own number. busybox: its whole second.
+            assert_eq!(*mtime, if all { gm.floor() } else { *gm }, "{p}");
+            let l = rows.iter().find(|x| x.path == *p).unwrap();
+            assert_eq!((l.size, l.mtime), (*size, *mtime), "list and stat agree on {p}");
+            assert_eq!(lite[i].1, StatRow::Found { size: *size, mtime: *mtime, hash: None });
+        }
+        // a later stat that dies is an error here too
+        fs::write(bin.join("cut"), "").unwrap();
+        let kill = format!("{prefix}stat() {{ case \"$*\" in *new*) kill -9 $BASHPID;; esac; command stat \"$@\"; }}\n");
+        assert!(sh(&root, edited(kill, &[])).stat(&ask, false).is_err(), "all {all}: killed stat");
+        let _ = fs::remove_dir_all(&bin);
+    }
+    let _ = fs::remove_dir_all(&root);
+}

@@ -93,7 +93,8 @@ Speaks shell scripts over any transport. `run(script, stdin) → Promise<stdout>
 
 - Bytes travel as base64 in both directions; paths and payloads go on stdin, not interpolated into the script.
 - One script per method call; batches are one call.
-- Works against a stock bash (GNU or BSD userland) or Windows PowerShell — nothing to install on the target.
+- Works against a stock bash (GNU, BSD or busybox userland) or Windows PowerShell — nothing to install on the target. Without GNU find, mtimes come from `stat`: nanoseconds from GNU coreutils, whole seconds from BSD and busybox (a same-size edit within the second an mtime was recorded is not seen until `sync({ force: true })`), one fork per file.
+- `stat` answers only whole: if `find`, `xargs` or the transport dies on the way, the call rejects. A file is never `missing` because the answer was cut.
 - `okcode.access.shell.localRunner(dialect)` is a ready `run` that executes the scripts in a local `bash` or `powershell` (tests, or a local folder reached the way a remote one is).
 
 Example — a remote workspace over OpenSSH:

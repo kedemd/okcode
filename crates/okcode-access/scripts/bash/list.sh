@@ -80,7 +80,7 @@ else
     find . -mindepth 1 \( -type d \( "${args[@]}" \) -prune \) -o \( -type f -print0 \) 2>/dev/null |
     while IFS= read -r -d '' f; do
         [ -r "$f" ] || continue
-        s=$(stat -f '%z %m' "$f" 2>/dev/null) || continue
+        s=$(stat "${sf[@]}" "$f" 2>/dev/null) || continue
         printf '%s\0%s\0%s\0' "$pfx${f#./}" "${s% *}" "${s#* }"
         n=$((n + 1))
         [ "${limit:-0}" -gt 0 ] && [ "$n" -gt "$limit" ] && break

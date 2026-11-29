@@ -1952,6 +1952,7 @@ mod tests {
         let f = ("a.php", "<?php\nfunction cb() {}\nclass C {\n  static function m() {}\n  private function p() {}\n}\n");
         assert_eq!(v(&[f, ("b.php", "<?php\nfunction t() {\n  add_action('init', 'cb');\n}\n")]), ["b.php#t → a.php#cb [unique-name]"]);
         assert_eq!(v(&[f, ("b.php", "<?php\nfunction t() {\n  add_filter('x', 'C::m');\n  add_filter('x', ['C', 'm']);\n  add_filter('x', ['C', 'p']);\n}\n")]), ["b.php#t → a.php#C.m [unique-name]", "b.php#t → a.php#C.m [unique-name]"]);
+        assert_eq!(v(&[("a.php", "<?php\nif (!function_exists('cb')) {\n  function cb() {}\n}\nfunction t() {\n  array_map('cb', $x);\n}\n")]), ["a.php#t → a.php#cb [unique-name-guarded]"]);
         assert_eq!(v(&[f, ("c.php", "<?php\nfunction cb() {}\n"), ("b.php", "<?php\nfunction t() {\n  add_action('init', 'cb');\n  add_action('init', 'strlen');\n  add_action('init', 'a b');\n}\n")]), Vec::<String>::new());
         assert_eq!(v(&[f, ("b.php", "<?php\nclass D extends C {\n  function t() {\n    add_action('init', [$this, 'm']);\n    add_action('init', [$this, 'p']);\n  }\n}\n")]), ["b.php#D.t → a.php#C.m [unique-name]"]);
     }
@@ -2156,7 +2157,8 @@ mod tests {
 
     #[test]
     fn php_values() {
-        let v = |body: &str| bound(&[("a.php", &format!("<?php\n{body}"))], "value");
+        // the resolved ones (a guarded function is the unique-name tier's: php_cross_file_values)
+        let v = |body: &str| php_rows(&[("a.php", &format!("<?php\n{body}"))], "value").into_iter().filter(|r| !r.contains("[unique-name")).map(|r| r.split(" [").next().unwrap_or("").to_string()).collect::<Vec<_>>();
         for body in [
             "function cb() {}\nfunction t() { array_map('cb', $x); }",
             "function cb() {}\nfunction t() { usort($x, \"cb\"); }",

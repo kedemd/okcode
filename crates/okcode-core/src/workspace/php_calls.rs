@@ -24,11 +24,13 @@ use std::sync::OnceLock;
 pub(crate) const UNIQUE: &str = "unique-name";
 const PRIVATE: u64 = 1;
 const PROTECTED: u64 = 2;
+const FINAL: u64 = 8;
+const ABSTRACT: u64 = 16;
 const MAX_CHAIN: usize = 50;
 
 pub(crate) fn is_builtin(lower: &str) -> bool {
     static B: OnceLock<HashSet<&'static str>> = OnceLock::new();
-    B.get_or_init(|| include_str!("php_builtins.txt").split_whitespace().collect()).contains(lower)
+    B.get_or_init(|| include_str!("php_builtins.txt").lines().filter(|l| !l.starts_with('#')).flat_map(str::split_whitespace).collect()).contains(lower)
 }
 
 pub(crate) fn fn_key(fqn: &str) -> String {
@@ -54,6 +56,7 @@ pub(crate) struct Def {
     ifaces: Vec<String>,
     traits: Vec<String>,
     adapts: bool,
+    is_final: bool,
     /// lowercase name → (name, flags)
     methods: BTreeMap<String, (String, u64)>,
 }
@@ -64,7 +67,7 @@ fn strs(v: &Value) -> Vec<String> {
 
 impl Def {
     fn function(file: &str, v: &Value) -> Option<Def> {
-        Some(Def { file: file.into(), fqn: v[0].as_str()?.into(), flat: v[1] == 1, path: v[2].as_str()?.into(), kind: String::new(), parent: None, ifaces: vec![], traits: vec![], adapts: false, methods: BTreeMap::new() })
+        Some(Def { file: file.into(), fqn: v[0].as_str()?.into(), flat: v[1] == 1, path: v[2].as_str()?.into(), kind: String::new(), parent: None, ifaces: vec![], traits: vec![], adapts: false, is_final: false, methods: BTreeMap::new() })
     }
     fn class(file: &str, v: &Value) -> Option<Def> {
         let methods = v["m"].as_array().into_iter().flatten().filter_map(|m| Some((m[0].as_str()?.to_ascii_lowercase(), (m[0].as_str()?.to_string(), m[1].as_u64()?)))).collect();
@@ -78,6 +81,7 @@ impl Def {
             ifaces: strs(&v["i"]),
             traits: strs(&v["t"]),
             adapts: v["ad"] == true,
+            is_final: v["final"] == true || v["k"] == "enum",
             methods,
         })
     }
@@ -291,41 +295,43 @@ impl<'a> File<'a> {
                 let Some(c) = i.parse::<usize>().ok().and_then(|i| self.t.classes.get(i)) else { return none };
                 let caller = Some(format!("{}.{m}", c.path));
                 let got = if r == "parent" { self.parent(c, Sure::Yes).and_then(|(p, s)| self.method(&p, name, s, c)) } else { self.method(c, name, Sure::Yes, c) };
-                (got.map_or(("ambiguous", "receiver", None), |(t, s)| { let (st, via) = s.say(match r { "$this" => "this", "self" => "self", "static" => "static", _ => "parent" }); (st, via, Some(t)) }), caller)
+                let say = |(t, s, fixed): (String, Sure, bool)| {
+                    // `static::m()`: whichever class was called decides, unless no subclass can replace m
+                    let late = r == "static" && !fixed;
+                    let (st, via) = s.say(match r { "$this" => "this", "self" => "self", "static" if late => "late-bound", "static" => "static", _ => "parent" });
+                    (st, if late && st == UNIQUE { "unique-name-late-bound" } else { via }, Some(t))
+                };
+                (got.map_or(("ambiguous", "receiver", None), say), caller)
             }
             Some(r) if r.starts_with(['$', '?']) => none,
             Some(r) => {
+                let caller = match self.fact(name, r, line) {
+                    Ok(Some(x)) => x.split_once(':').and_then(|(i, m)| Some(format!("{}.{m}", self.t.classes.get(i.parse::<usize>().ok()?)?.path))),
+                    _ => None,
+                };
                 let got = self.t.class_name(r).and_then(|f| self.class(&f, self.rel)).filter(|(c, _)| c.kind == "class" || c.kind == "enum").and_then(|(c, s)| {
                     let (t, s, flags, decl) = self.find(&c, name, s, 0)?;
                     // from outside, a hidden method is __callStatic's business
                     if flags & (PRIVATE | PROTECTED) != 0 {
-                        let inside = self.enclosing_names(line);
-                        let ok = if flags & PRIVATE != 0 { inside.iter().any(|c| *c == decl) } else { !inside.is_empty() && inside.iter().any(|c| self.related(c, &decl)) };
+                        // the class whose method this very call is written in (none in a closure or a plain function)
+                        let inside = self.fact(name, r, line).ok().flatten().and_then(|x| self.t.classes.get(x.split(':').next()?.parse::<usize>().ok()?));
+                        let ok = inside.is_some_and(|c| if flags & PRIVATE != 0 { c.fqn == decl } else { c.fqn == decl || self.inherits(c, &decl) });
                         if !ok {
                             return None;
                         }
                     }
                     Some((t, s))
                 });
-                (got.map_or(("ambiguous", "receiver", None), |(t, s)| { let (st, via) = s.say("static"); (st, via, Some(t)) }), None)
+                (got.map_or(("ambiguous", "receiver", None), |(t, s)| { let (st, via) = s.say("static"); (st, via, Some(t)) }), caller)
             }
         }
     }
-    /// The classes of this file a hidden static call could be written in: only when there is just one.
-    fn enclosing_names(&self, _line: i64) -> Vec<String> {
-        match &self.t.classes[..] {
-            [c] if c.kind == "class" => vec![c.fqn.clone()],
-            _ => vec![],
-        }
-    }
-    fn related(&self, class: &str, decl: &str) -> bool {
-        let mut at = class.to_string();
+    fn inherits(&self, c: &Def, from: &str) -> bool {
+        let mut at = c.clone();
         for _ in 0..MAX_CHAIN {
-            if at == decl {
-                return true;
-            }
-            match self.class(&at, self.rel).and_then(|(c, _)| c.parent) {
-                Some(p) => at = p,
+            match self.parent(&at, Sure::Yes) {
+                Some((p, _)) if p.fqn == from => return true,
+                Some((p, _)) => at = p,
                 None => return false,
             }
         }
@@ -403,10 +409,11 @@ impl<'a> File<'a> {
         let (p, s2) = self.class(c.parent.as_deref()?, &c.file)?;
         (p.kind == "class").then(|| (p, s.max(s2)))
     }
-    /// The method `name` found from class `c` up, as code inside `scope` may call it: (target, how sure).
-    fn method(&self, c: &Def, name: &str, s: Sure, scope: &Def) -> Option<(String, Sure)> {
+    /// The method `name` found from class `c` up, as code inside `scope` may call it: (target, how sure,
+    /// whether no subclass can replace it).
+    fn method(&self, c: &Def, name: &str, s: Sure, scope: &Def) -> Option<(String, Sure, bool)> {
         let (t, s, flags, decl) = self.find(c, name, s, 0)?;
-        (flags & PRIVATE == 0 || decl == scope.fqn).then_some((t, s))
+        (flags & PRIVATE == 0 || decl == scope.fqn).then_some((t, s, flags & (PRIVATE | FINAL) != 0 || c.is_final))
     }
     /// (target, how sure, flags, the declaring class)
     fn find(&self, c: &Def, name: &str, s: Sure, depth: usize) -> Option<(String, Sure, u64, String)> {
@@ -421,7 +428,7 @@ impl<'a> File<'a> {
             if c.adapts {
                 return None;
             }
-            let mut hit = None;
+            let mut hits: Vec<(Def, bool)> = Vec::new();
             let mut sure = s;
             for t in &c.traits {
                 let (t, s2) = self.class(t, &c.file)?;
@@ -429,15 +436,24 @@ impl<'a> File<'a> {
                     return None;
                 }
                 sure = sure.max(s2);
-                if self.declares(&t, &low, 0)? {
-                    if hit.is_some() {
-                        return None;
-                    }
-                    hit = Some(t);
+                if let Some(concrete) = self.declares(&t, &low, 0)? {
+                    hits.push((t, concrete));
                 }
             }
-            if let Some(t) = hit {
-                let (target, s, flags, _) = self.find(&t, name, sure, depth + 1)?;
+            // a concrete one is the class's own; an abstract one only demands what the class or a parent has
+            let concrete: Vec<&Def> = hits.iter().filter(|h| h.1).map(|h| &h.0).collect();
+            let from = match (&concrete[..], &hits[..]) {
+                ([t], _) => Some(*t),
+                ([], []) => None,
+                ([], _) if c.parent.is_some() => {
+                    let (p, s2) = self.parent(c, sure)?;
+                    return self.find(&p, name, s2, depth + 1);
+                }
+                ([], [(t, _)]) => Some(t),
+                _ => return None,
+            };
+            if let Some(t) = from {
+                let (target, s, flags, _) = self.find(t, name, sure, depth + 1)?;
                 // a trait's method is the using class's own
                 return Some((target, s, flags, c.fqn.clone()));
             }
@@ -447,21 +463,20 @@ impl<'a> File<'a> {
         let (p, s) = self.parent(c, s)?;
         self.find(&p, name, s, depth + 1)
     }
-    /// Whether a trait, or one it uses, has the method (None: cannot tell).
-    fn declares(&self, t: &Def, low: &str, depth: usize) -> Option<bool> {
+    /// Whether a trait, or one it uses, has the method, and a concrete one (None: cannot tell).
+    fn declares(&self, t: &Def, low: &str, depth: usize) -> Option<Option<bool>> {
         if depth > MAX_CHAIN || t.adapts {
             return None;
         }
-        if t.methods.contains_key(low) {
-            return Some(true);
+        if let Some((_, flags)) = t.methods.get(low) {
+            return Some(Some(flags & ABSTRACT == 0));
         }
+        let mut got = None;
         for u in &t.traits {
             let (u, _) = self.class(u, &t.file)?;
-            if self.declares(&u, low, depth + 1)? {
-                return Some(true);
-            }
+            got = got.max(self.declares(&u, low, depth + 1)?);
         }
-        Some(false)
+        Some(got)
     }
 
     /// A callable value (`gf:` / `gm:` facts).
@@ -472,7 +487,7 @@ impl<'a> File<'a> {
         }
         let x = fact.strip_prefix("gm:")?;
         let local = x.strip_prefix("this:").or_else(|| x.strip_prefix("self:")).and_then(|i| i.parse::<usize>().ok()).and_then(|i| self.t.classes.get(i));
-        let (t, s) = match local {
+        let (t, s, _) = match local {
             Some(c) => self.method(c, name, Sure::Yes, c)?,
             None => {
                 let (c, s) = self.class(x, self.rel).filter(|(c, _)| c.kind == "class" || c.kind == "enum")?;
@@ -480,7 +495,7 @@ impl<'a> File<'a> {
                 if flags & (PRIVATE | PROTECTED) != 0 {
                     return None; // callable only from inside: which scope calls it is unknown
                 }
-                (t, s)
+                (t, s, true)
             }
         };
         let (st, via) = s.say("callable");

@@ -149,7 +149,7 @@ fn is_effect(k: &str) -> bool {
         k,
         "program" | "php_tag" | "comment" | "name" | "variable_name" | "string" | "string_content" | "escape_sequence" | "integer" | "float" | "boolean" | "null"
             | "parenthesized_expression" | "expression_statement" | "compound_statement" | "colon_block" | "if_statement" | "function_definition" | "namespace_definition"
-            | "namespace_name" | "case_statement" | "default_statement" | "switch_block"
+            | "namespace_name" | "case_statement" | "default_statement" | "switch_block" | "empty_statement"
     )
 }
 
@@ -447,6 +447,8 @@ impl<'t, 's> P<'t, 's> {
         let mut base = vec![NONE; len];
         let mut head = vec![0u8; len];
         let mut forced = vec![false; len];
+        // the parameter a node is (in)
+        let mut param = vec![NONE; len];
         // proper ancestors that are effects / loops; loops by how many contain them
         let mut eff_depth = vec![0u32; len];
         let mut loop_depth = vec![0u32; len];
@@ -466,6 +468,7 @@ impl<'t, 's> P<'t, 's> {
                     _ if opens => 0,
                     _ => head[p],
                 };
+                param[i] = if pk == "formal_parameters" { i } else { param[p] };
                 forced[i] = anon_args || (forced[p] && !opens);
                 eff_depth[i] = eff_depth[p] + u32::from(is_effect(pk));
                 loop_depth[i] = loop_depth[p] + u32::from(is_loop(pk));
@@ -486,11 +489,8 @@ impl<'t, 's> P<'t, 's> {
                     match head[i] {
                         // a parameter; its default cannot read variables
                         1 => {
-                            let mut x = i;
-                            while a.parent_kind(x) != "formal_parameters" && a.p[x] != h {
-                                x = a.p[x];
-                            }
-                            if a.children(x).iter().any(|&c| matches!(a.kind(c), "reference_modifier" | "by_ref")) {
+                            let x = param[i];
+                            if x != NONE && a.children(x).iter().any(|&c| matches!(a.kind(c), "reference_modifier" | "by_ref")) {
                                 scopes.entry(h).or_default().by_ref.insert(v);
                             }
                         }
@@ -520,7 +520,9 @@ impl<'t, 's> P<'t, 's> {
             if writes_any {
                 scopes.entry(h).or_default().poison.push(i);
             }
-            if a.kind(h) == "program" && is_effect(k) {
+            // a variable in an interpolated string is converted to one as it is reached
+            let converted = k == "variable_name" && matches!(a.parent_kind(i), "encapsed_string" | "heredoc_body" | "shell_command_expression");
+            if a.kind(h) == "program" && (is_effect(k) || converted) {
                 scopes.entry(h).or_default().effects.push(i);
             }
         }
@@ -758,7 +760,21 @@ pub fn facts(root: Node, s: &[u8]) -> Facts {
             let text = obj.map_or("?", |o| if k == "scoped_call_expression" && p.a.kind(o) == "variable_name" { "?" } else { p.t(o) });
             let low = text.to_ascii_lowercase();
             let text = if matches!(low.as_str(), "self" | "static" | "parent") { low } else { text.to_string() };
-            if matches!(text.as_str(), "$this" | "self" | "static" | "parent") {
+            let args = p.a.field(i, "arguments");
+            let first_class = args.is_some_and(|l| p.a.children(l).iter().any(|&c| p.a.kind(c) == "variadic_placeholder"));
+            if first_class {
+                // `$this->m(...)`: a value, not a call
+                out.not_calls.insert(range);
+                let who = match text.as_str() {
+                    "$this" | "static" => p.enclosing(i, text == "$this").map(|c| format!("this:{c}")),
+                    "self" => p.enclosing(i, false).map(|c| format!("self:{c}")),
+                    _ if k == "scoped_call_expression" => obj.and_then(|o| p.class_name(o)),
+                    _ => None,
+                };
+                if let (Some(n), Some(w)) = (p.a.field(i, "name").filter(|&n| p.a.kind(n) == "name"), who) {
+                    out.binds.push((range.0, p.t(n).to_string(), format!("=gm:{w}")));
+                }
+            } else if text != "?" && (text == "$this" || !text.starts_with('$')) {
                 let name = p.a.field(i, "name").filter(|&n| p.a.kind(n) == "name");
                 if let (Some(n), Some(c)) = (name, p.enclosing(i, text == "$this")) {
                     let m = p.a.field(p.scope[i], "name").map_or("", |x| p.t(x));
@@ -895,6 +911,9 @@ pub(crate) mod tests {
             ("methods and $this calls", Box::new(move |n| format!("<?php\nclass K {{ {} }}", each(n, &|i| format!("function m{i}() {{ $this->m{i}(); self::m{i}(); }}\n"))))),
             ("classes", Box::new(move |n| format!("<?php\n{}", each(n, &|i| format!("class K{i} extends K0 {{ use T; function t() {{ parent::t(); K{i}::t(); \\a\\f{i}(); }} }}\n"))))),
             ("imports", Box::new(move |n| format!("<?php\nnamespace N;\n{}", each(n, &|i| format!("use A\\B{i};\nB{i}::m();\n"))))),
+            ("deep parameter default", Box::new(move |n| format!("<?php\nfunction t($a = {}1{}) {{}}", "[$x, ".repeat(n), "]".repeat(n)))),
+            ("hidden static calls", Box::new(move |n| format!("<?php\nclass K {{ private static function h() {{}} function t() {{ {} }} }}", "K::h();\n".repeat(n)))),
+            ("first-class callables", Box::new(move |n| format!("<?php\nclass K {{ function t() {{ {} }} }}", "$f = $this->t(...);\n".repeat(n)))),
             ("calls on one line", Box::new(move |n| format!("{g}function t() {{ $g = new G(); {} }}", "$g->run();".repeat(n)))),
         ];
         for (what, text) in cases {

@@ -934,6 +934,52 @@ pub(crate) fn walk_callers(store: &crate::store::Store, seeds: &[(String, String
     Ok(Walk { sure, unique, names })
 }
 
+// ── a sync that survives being killed ────────────────────────────────────
+//
+// A relink writes many files' rows, one commit each, and each file's version says "these rows are current".
+// Killed half way, some files would claim to be current against definitions that were never recorded (or,
+// worse, were changed back since). So what is being relinked is written down FIRST, in one row no file can
+// have (`//sync`), and that row is what says the table can be trusted:
+//   `ok`        the last sync finished
+//   `p:[rels]`  these files were being resolved (`p:*`: all of them): they are resolved again
+//   no row      a first build that did not finish, or an okcode without this row wrote here (it drops the
+//               row as a file that is gone): everything is resolved again (from the store, no file is re-read)
+// One process at a time (a lock file beside the database, freed by the kernel when its holder dies).
+const SYNC_ROW: &str = "//sync";
+const PENDING_MAX: usize = 5000;
+
+fn sync_state(store: &crate::store::Store, state: &str) -> Result<()> {
+    store.calls_replace(&[(SYNC_ROW.to_string(), Vec::new(), (state.to_string(), String::new()))], &[], true)
+}
+
+/// Test hook: OKCODE_TEST_KILL_SYNC=n kills this process (SIGKILL) at the n-th step of its first sync that writes.
+fn kill_point(n: &mut usize) {
+    *n += 1;
+    if std::env::var("OKCODE_TEST_KILL_SYNC").ok().and_then(|v| v.parse::<usize>().ok()) == Some(*n) {
+        let _ = std::process::Command::new("kill").args(["-9", &std::process::id().to_string()]).status();
+        std::process::abort();
+    }
+}
+fn sync_chunk() -> usize {
+    std::env::var("OKCODE_TEST_SYNC_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(SYNC_CHUNK)
+}
+
+/// Held while the link table is written. None: no lock file can be made there (then only this process's own
+/// lock holds).
+fn sync_lock(store: &crate::store::Store) -> Result<Option<std::fs::File>> {
+    let path = store.db_path().join(format!("{}.links.lock", store.env_name));
+    let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path) else { return Ok(None) };
+    let t = std::time::Instant::now();
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(Some(f)),
+            Err(std::fs::TryLockError::WouldBlock) if t.elapsed().as_secs() < 600 => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(std::fs::TryLockError::WouldBlock) => return Err(Error::msg("another process has been resolving this workspace's calls for 10 minutes")),
+            Err(_) => return Ok(None),
+        }
+    }
+}
+
 /// The part of a file other files' resolution reads: its symbols' paths and kinds.
 fn sig_of(f: &FileRecord) -> String {
     use sha1::{Digest, Sha1};
@@ -948,29 +994,46 @@ fn sig_of(f: &FileRecord) -> String {
 }
 
 impl Workspace {
+    /// Whether the link table needs work, the files to resolve and those gone, by what it says it holds.
+    fn sync_needed(&self, done: &HashMap<String, (String, String)>) -> (bool, Vec<String>, Vec<String>) {
+        let state = done.get(SYNC_ROW).map(|d| d.0.as_str());
+        let pending: Option<HashSet<String>> = match state {
+            Some("ok") => Some(HashSet::new()),
+            Some(s) => s.strip_prefix("p:").and_then(|l| serde_json::from_str(l).ok()),
+            None => None,
+        };
+        let ix = self.read_ix();
+        let stale = |f: &FileRecord| pending.as_ref().map_or(true, |p| p.contains(&f.rel)) || done.get(&f.rel).map_or(true, |d| d.0 != version_of(f));
+        let dirty: Vec<String> = ix.files.values().filter(|f| f.indexed && stale(f)).map(|f| f.rel.clone()).collect();
+        let removed: Vec<String> = done.keys().filter(|r| *r != SYNC_ROW && !ix.files.get(*r).is_some_and(|f| f.indexed)).cloned().collect();
+        (!dirty.is_empty() || !removed.is_empty() || (state != Some("ok") && !done.is_empty()), dirty, removed)
+    }
+
     /// Bring the `calls` rows up to date with the index (resolve what moved, see the module doc).
     pub fn calls_sync(&self) -> Result<Value> {
         let Some(store) = self.store.clone() else { return Ok(json!({ "resolved": 0 })) };
         let _one = self.calls.sync.lock().unwrap_or_else(|e| e.into_inner());
-        let done = store.callfiles()?;
+        if !self.sync_needed(&store.callfiles()?).0 {
+            return Ok(json!({ "resolved": 0 }));
+        }
+        let _all = sync_lock(&store)?;
+        let mut done = store.callfiles()?;
         // what every PHP file being resolved declares (filled below, before any is resolved)
         let mut php = php_calls::Defs::default();
         // What needs resolving is decided by VERSION alone (bytes, analyser, resolver): no symbols are
         // needed for that, and a store whose rows were written before its symbols were loaded is not
         // mistaken for a store whose every file moved.
-        let (mut dirty, removed): (Vec<String>, Vec<String>) = {
-            let ix = self.read_ix();
-            let dirty: Vec<String> = ix
-                .files
-                .values()
-                .filter(|f| f.indexed && done.get(&f.rel).map_or(true, |d| d.0 != version_of(f)))
-                .map(|f| f.rel.clone())
-                .collect();
-            let removed: Vec<String> = done.keys().filter(|r| !ix.files.get(*r).is_some_and(|f| f.indexed)).cloned().collect();
-            (dirty, removed)
-        };
-        if dirty.is_empty() && removed.is_empty() {
+        // (what an unfinished sync was resolving is dirty whatever its versions say)
+        let (needed, mut dirty, removed) = self.sync_needed(&done);
+        if !needed {
             return Ok(json!({ "resolved": 0 }));
+        }
+        let mut step = 0usize;
+        done.remove(SYNC_ROW);
+        // Until this says otherwise the table is not to be trusted at all, even by what follows here.
+        if dirty.len() >= PENDING_MAX || done.is_empty() {
+            sync_state(&store, "p:*")?;
+            kill_point(&mut step);
         }
         let trace = std::env::var("OKCODE_TRACE_SYNC").is_ok();
         let t0 = std::time::Instant::now();
@@ -1101,6 +1164,12 @@ impl Workspace {
             }
         }
         let total = dirty.len();
+        if total < PENDING_MAX && !done.is_empty() {
+            sync_state(&store, &format!("p:{}", json!(dirty)))?;
+            kill_point(&mut step);
+        } else if !done.is_empty() {
+            sync_state(&store, "p:*")?;
+        }
         ph.push(("plan", lap()));
         // The workspace's resolution context, once; edges are then resolved per chunk (never all held).
         // Edge resolution reads symbols only for Java/C# type indexes and okjs components: load just those.
@@ -1140,7 +1209,7 @@ impl Workspace {
         let mut exports: HashMap<String, HashMap<String, String>> = HashMap::new();
         let first_build = done.is_empty();
         let (mut t_refs, mut t_edges, mut t_rows, mut t_docs, mut t_write) = (0.0, 0.0, 0.0, 0.0, 0.0);
-        for chunk in dirty.chunks(SYNC_CHUNK) {
+        for chunk in dirty.chunks(sync_chunk()) {
             lap();
             // Call sites: a freshly parsed record carries its own; the rest are read from the store.
             let need: Vec<String> = {
@@ -1258,8 +1327,11 @@ impl Workspace {
             t_docs += lap();
             store.calls_replace(&batch, &[], first_build)?;
             t_write += lap();
+            kill_point(&mut step);
         }
         store.calls_replace(&[], &removed, false)?;
+        kill_point(&mut step);
+        sync_state(&store, "ok")?;
         if trace {
             ph.extend([("refs", t_refs), ("edges", t_edges), ("rows", t_rows), ("docs", t_docs), ("write", t_write)]);
             eprintln!("calls_sync {} files in {:.1}s: {}", total, t0.elapsed().as_secs_f64(), ph.iter().map(|(k, v)| format!("{k}={v:.1}")).collect::<Vec<_>>().join(" "));
@@ -1871,9 +1943,9 @@ mod tests {
     fn php_methods() {
         let one = |files: &[(&str, &str)]| php_rows(files, "call");
         let c = |head: &str, more: &str, body: &str| format!("<?php\n{head} {{\n  {more}\n  function t() {{\n    {body}\n  }}\n}}\n");
-        for (call, via) in [("$this->step()", "this"), ("self::step()", "self"), ("static::step()", "static"), ("C::step()", "static"), ("\\C::step()", "static")] {
+        for (call, via) in [("$this->step()", "this"), ("self::step()", "self"), ("static::step()", "late-bound"), ("C::step()", "static"), ("\\C::step()", "static")] {
             for vis in ["private", "public", "protected", "final public", "private static"] {
-                assert_eq!(one(&[("a.php", &c("class C", &format!("{vis} function step() {{}}"), &format!("{call};")))]), [format!("a.php#C.t → a.php#C.step [{via}]")], "{call} {vis}");
+                assert_eq!(one(&[("a.php", &c("class C", &format!("{vis} function step() {{}}"), &format!("{call};")))]), [format!("a.php#C.t → a.php#C.step [{}]", if via == "late-bound" && (vis.contains("private") || vis.contains("final")) { "static" } else { via })], "{call} {vis}");
             }
         }
         // the whole class on one line: the caller is still the method
@@ -1885,7 +1957,8 @@ mod tests {
         let p = "<?php\nclass P {\n  function step() {}\n  private function own() {}\n}\n";
         for call in ["$this->step()", "self::step()", "static::step()", "parent::step()", "P::step()"] {
             let got = one(&[("p.php", p), ("a.php", &c("class C extends P", "", &format!("{call};")))]);
-            assert_eq!(got, ["a.php#C.t → p.php#P.step [unique-name]"], "{call}");
+            let via = if call.starts_with("static") { "unique-name-late-bound" } else { "unique-name" };
+            assert_eq!(got, [format!("a.php#C.t → p.php#P.step [{via}]")], "{call}");
         }
         assert_eq!(one(&[("a.php", &format!("{p}{}", &c("class C extends P", "", "parent::step();")[6..]))]), ["a.php#C.t → a.php#P.step [parent]"]);
         assert_eq!(one(&[("p.php", p), ("a.php", &c("class C extends P", "", "$this->own(); parent::own(); P::own();"))]), Vec::<String>::new(), "a parent's private");
@@ -1933,6 +2006,37 @@ mod tests {
         assert_eq!(one(&[("s.php", svc), ("b.php", "<?php\nnamespace N;\nuse Svc as Z;\nfunction t() {\n  Z::stat();\n}\n")]), ["b.php#t → s.php#Svc.stat [unique-name]"]);
         let app = "{\"autoload\":{\"psr-4\":{\"App\\\\\":\"src/\"}}}";
         assert_eq!(one(&[("composer.json", app), ("src/Svc.php", "<?php\nnamespace App;\nclass Svc {\n  static function stat() {}\n}\n"), ("b.php", "<?php\nuse App\\Svc;\nfunction t() {\n  Svc::stat();\n}\n")]), ["b.php#t → src/Svc.php#Svc.stat [static]"], "PSR-4");
+        // whose class a hidden static call is written in: by its place, not its file
+        let hid = "class H {\n  private static function hid() {}\n  protected static function prot() {}\n  static function __callStatic($n, $a) {}\n  function t() {\n    BODY\n  }\n}\n";
+        let h = |body: &str, more: &str| one(&[("h.php", &format!("<?php\n{}{more}", hid.replace("BODY", body)))]);
+        assert_eq!(h("H::hid(); H::prot();", ""), ["h.php#H.t → h.php#H.hid [static]", "h.php#H.t → h.php#H.prot [static]"]);
+        for (body, more) in [
+            ("", "function out() {\n  H::hid();\n  H::prot();\n}\n"),
+            ("", "H::hid();\n"),
+            ("$f = function () {\n H::hid(); };", ""),
+            ("$f = fn() =>\n H::prot();", ""),
+            ("function inner() {\n H::hid(); }", ""),
+            ("$x = new class {\n function u() {\n H::hid(); } };", ""),
+            ("", "class Other {\n  function u() {\n    H::hid();\n    H::prot();\n  }\n}\n"),
+            ("H::hid(); $f = function () { H::hid(); };", ""),
+        ] {
+            assert_eq!(h(body, more), Vec::<String>::new(), "{body} / {more}");
+        }
+        assert_eq!(h("", "class Kid extends H {\n  function u() {\n    H::hid();\n    H::prot();\n  }\n}\n"), ["h.php#Kid.u → h.php#H.prot [static]"]);
+        assert_eq!(one(&[("base.php", "<?php\nclass ProtBase {\n  protected static function prot() {}\n}\n"), ("kid.php", "<?php\nclass ProtKid extends ProtBase {\n}\nfunction kid_outside() {\n  ProtBase::prot();\n}\n")]), Vec::<String>::new());
+        // an abstract trait method demands, it does not provide
+        let abs = "<?php\ntrait Needs {\n  abstract function step();\n}\ntrait Has {\n  function step() {}\n}\nclass SB {\n  function step() {}\n}\nclass Bare {\n}\n";
+        let at = |head: &str, uses: &str| one(&[("a.php", &format!("{abs}{}", &c(head, uses, "$this->step();")[6..]))]);
+        assert_eq!(at("class C extends SB", "use Needs;"), ["a.php#C.t → a.php#SB.step [this]"]);
+        assert_eq!(at("class C extends SB", "use Has;"), ["a.php#C.t → a.php#Has.step [this]"]);
+        assert_eq!(at("class C extends SB", "use Needs, Has;"), ["a.php#C.t → a.php#Has.step [this]"]);
+        assert_eq!(at("abstract class C", "use Needs;"), ["a.php#C.t → a.php#Needs.step [this]"]);
+        assert_eq!(at("class C extends Bare", "use Needs;"), Vec::<String>::new());
+        assert_eq!(at("class C extends Gone", "use Needs;"), Vec::<String>::new());
+        // a first-class callable is a value
+        let fc = c("class C", "function step() {} static function st() {}", "$f = $this->step(...); $g = self::st(...); $h = C::st(...); $i = $o->step(...);");
+        assert_eq!(one(&[("a.php", &fc)]), Vec::<String>::new());
+        assert_eq!(php_rows(&[("a.php", &fc)], "value"), ["a.php#C.t → a.php#C.st [callable]", "a.php#C.t → a.php#C.st [callable]", "a.php#C.t → a.php#C.step [callable]"]);
         // a function's name never takes a method's, nor one class's method another's
         for m in ["get", "run", "init"] {
             let files = [
@@ -1978,7 +2082,7 @@ mod tests {
             assert_eq!(php_calls(body), ["a.php#t → a.php#Guarded.run"], "{body}");
         }
         assert_eq!(php_calls("$g = new Guarded();\n$g->run();"), ["a.php# → a.php#Guarded.run"]);
-        for body in ["$g = new Guarded(); /* c */ if ($x) { echo 'a' . $g->run(); }", "$g = new Guarded(); f($g->run());"] {
+        for body in ["$g = new Guarded(); /* c */ if ($x) { echo 'a' . $g->run(); }", "$g = new Guarded(); f($g->run());", "$g = new Guarded();;; $g->run();", "$g = new Guarded(); $x = \"{$g->run()} $o\";"] {
             assert!(php_calls(body).contains(&"a.php# → a.php#Guarded.run".to_string()), "{body}");
         }
         assert_eq!(php_calls("function t() { $g = new Guarded(); $g->run(); $g->stop(); }"), ["a.php#t → a.php#Guarded.run", "a.php#t → a.php#Guarded.stop"]);
@@ -2024,6 +2128,7 @@ mod tests {
             "$g = new Guarded(); rebind(); $g->run();",
             "$g = new Guarded(); require 'x.php'; $g->run();",
             "while (1) { $g->run(); $g = new Guarded(); }",
+            "$g = new Guarded(); \"$o {$g->run()}\";",
             "$g = new Guarded(); echo $o; $g->run();",
             "$g = new Guarded(); $x = \"a$o\"; $g->run();",
             "$g = new Guarded(); $o . 'x'; $g->run();",
@@ -2202,6 +2307,7 @@ mod tests {
         assert_eq!(v("from pkg.m import target\ndef t():\n    apply(target)\n"), ["a.py#t → pkg/m.py#target"]);
         assert_eq!(v("from pkg.m import target as q\ndef t():\n    apply(q)\n"), ["a.py#t → pkg/m.py#target"]);
         assert_eq!(v("import pkg.m as mm\ndef t():\n    apply(mm.target)\n"), ["a.py#t → pkg/m.py#target"]);
+        assert_eq!(v("def target(): pass\nvars(x)['target'] = 1\ndef t():\n    apply(target)\n"), ["a.py#t → a.py#target"]);
         // a class attribute or method of the name does not hide the module's function from a method body
         assert_eq!(v("def target(): pass\nclass C:\n    def target(self): pass\n    def t(self):\n        apply(target)\n"), ["a.py#C.t → a.py#target"]);
         for body in [

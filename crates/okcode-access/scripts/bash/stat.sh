@@ -4,6 +4,8 @@
 #   S <path> "<size> <mtime>"   a regular file (links followed)
 #   H <path> <sha1>             its hash (only when asked)
 #   "<sha1>  <path>"            the same, straight from `sha1sum -z`
+#   D <path> <key>              a directory; only for a path sent as "./<rel>/" (the
+#                               root: "./"), which no file can be (statTree)
 #   E <n>                       n of the paths were looked at ("*": all of them)
 #   T ok                        the last record: nothing died on the way
 # A path with no S record is missing / not a regular file; with hash asked and
@@ -39,14 +41,14 @@ if [ "$want" != 1 ] && [ -n "$gnufind" ]; then
     { e=$(printf './.\0' | find -L -files0-from - -maxdepth 0 \( -type f -printf 'S\0%p\0%s %T@\0' \) -o \( -path ./. -printf 'E\0*\0' \)); } 2>/dev/null
     if [ "$e" = 'E*' ]; then
         {
-            find -L -files0-from - -maxdepth 0 \( -type f -printf 'S\0%p\0%s %T@\0' \) -o \( -path ./. -printf 'E\0*\0' \) 2>/dev/null
+            find -L -files0-from - -maxdepth 0 \( -type f -printf 'S\0%p\0%s %T@\0' \) -o \( -path ./. -printf 'E\0*\0' \) -o \( -type d -path '*/' -printf 'D\0%p\0%T@ %C@ %D %i\0' \) 2>/dev/null
             [ $? -le 1 ] && done_ok
         } | base64
         exit
     fi
     if slices && printf 'a\0' | xargs -0 -n 500 true >/dev/null 2>&1; then
         {
-            xargs -0 -n 500 sh -c 'find -L "$@" .//. -maxdepth 0 \( -type f -printf "S\0%p\0%s %T@\0" \) -o \( -path .//. -printf "E\000$#\0" \) 2>/dev/null; [ $? -le 1 ] || exit 255' sh 2>/dev/null && done_ok
+            xargs -0 -n 500 sh -c 'find -L "$@" .//. -maxdepth 0 \( -type f -printf "S\0%p\0%s %T@\0" \) -o \( -path .//. -printf "E\000$#\0" \) -o \( -type d -path "*/" -printf "D\0%p\0%T@ %C@ %D %i\0" \) 2>/dev/null; [ $? -le 1 ] || exit 255' sh 2>/dev/null && done_ok
         } | base64
         exit
     fi
@@ -62,7 +64,7 @@ if [ "$want" = 1 ] && [ "$sha1cmd" = sha1sum ] && sha1sum -z < /dev/null > /dev/
     if slices; then
         for ((o = 0; o < n; o += 500)); do
             c=("${ps[@]:o:500}")
-            find -L "${c[@]}" .//. -maxdepth 0 \( -type f -printf 'S\0%p\0%s %T@\0' \) -o \( -path .//. -printf "E\000${#c[@]}\0" \) 2>/dev/null
+            find -L "${c[@]}" .//. -maxdepth 0 \( -type f -printf 'S\0%p\0%s %T@\0' \) -o \( -path .//. -printf "E\000${#c[@]}\0" \) -o \( -type d -path '*/' -printf 'D\0%p\0%T@ %C@ %D %i\0' \) 2>/dev/null
             [ $? -le 1 ] || exit 5
         done
         if [ "$want" = 1 ]; then
@@ -82,6 +84,21 @@ if [ "$want" = 1 ] && [ "$sha1cmd" = sha1sum ] && sha1sum -z < /dev/null > /dev/
         fi
     else
         for f in "${ps[@]}"; do
+            case $f in
+            ./.) continue ;;
+            */)
+                [ -d "$f" ] || continue
+                # the same form tree.sh answers here
+                if [ -n "$gnufind" ]; then
+                    s=$(find -L "$f" -maxdepth 0 -type d -printf '%T@ %C@ %D %i' 2>/dev/null)
+                else
+                    s=$(stat -L "${df[@]}" "$f" 2>/dev/null)
+                fi
+                [ $? -le 1 ] || exit 5
+                [ -n "$s" ] && printf 'D\0%s\0%s\0' "$f" "$s"
+                continue
+                ;;
+            esac
             s=$(statf "$f")
             [ $? -le 1 ] || exit 5
             [ -n "$s" ] || continue

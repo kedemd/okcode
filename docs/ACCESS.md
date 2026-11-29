@@ -69,6 +69,15 @@ Run a command in the workspace root (`out` = stdout, or stdout+stderr on failure
 
 A pre-filter for grep: which of `paths` contain the literal `text` (one line, no NUL), decided where the files live so a remote search moves only the files that match. It must return a **superset** of the files okcode's own matcher would accept — byte-exact for a case-sensitive search, ASCII-only case folding for `ignoreCase` (okcode only asks that for an ASCII literal) — or `null` when it cannot answer; `null` makes okcode read every file, so a facade must never answer "none" when it means "don't know". The bash shell facade implements it with a C-locale `grep -l -a -s -F --null` (probed first; GNU, BSD and ugrep); PowerShell and localFs do not (a local read is already cheap).
 
+### `statTree(paths, dirs) → { files: Map, dirs: Map<dir, key | null> } | null` and `listDirs(dirs, { recursive, skip }) → { files, dirs: [{ path, key, changed? }], now? } | null`
+
+With both, okcode sees new, renamed and deleted files without a sync (DESIGN.md §6); without them, or on `null`, a rejection or a malformed answer, it behaves as if they did not exist. A directory is a relative path, `''` the root.
+
+- `statTree` is `stat(paths)` (a row for **every** path) plus each directory's `key` in the same round trip: an opaque string, `null` for what is not a directory. The key must differ after an entry was added to, removed from or renamed in the directory, and after the directory was replaced by another. It may differ more often (that costs a listing).
+- `listDirs` lists the named directories: their files (`{ path, size, mtime }`, as `list`) and their subdirectories, each with its key, and their own rows (a named one that is not there is absent). `recursive` goes all the way down. `recursive` from `['']` must hold exactly the files `list()` does: same skip names, links, permissions. A key is taken **before** its directory is read. `changed` (seconds, when the directory last changed) and `now` (the same clock, when the listing began) let an old directory be trusted at once; leave them out if unsure.
+- A host whose `list` has rules of its own (a git-aware walk) implements them here too: whatever can change what `list` answers for a directory, such as an ignore file or the git index, must change that directory's key or the root's. One that cannot say so leaves both out, and calls `sync()`.
+- A shipped `statTree`/`listDirs` is used only with the shipped `list` and `stat` (`{ ...localFs(r), list: mine }` goes without).
+
 ### `remove(paths) → void`
 
 Delete files (best effort). Not used by edits today; reserved for file deletion verbs.

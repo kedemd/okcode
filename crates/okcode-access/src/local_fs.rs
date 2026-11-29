@@ -33,6 +33,16 @@ fn row_of(rel: String, m: &fs::Metadata) -> FileRow {
     FileRow { path: rel, size: m.len(), mtime: mtime_of(m.mtime(), m.mtime_nsec()) }
 }
 
+/// A real directory (not a link to one) and its key.
+fn dir_row(abs: &Path, rel: &str) -> Option<DirRow> {
+    let m = if rel.is_empty() { fs::metadata(abs) } else { fs::symlink_metadata(abs) }.ok()?;
+    m.is_dir().then(|| DirRow {
+        path: rel.to_string(),
+        key: format!("{}.{:09} {}.{:09} {} {}", m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec(), m.dev(), m.ino()),
+        changed: Some(mtime_of(m.mtime().max(m.ctime()), 0)),
+    })
+}
+
 fn is_enoent(e: &std::io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR))
 }
@@ -60,6 +70,21 @@ impl LocalFs {
             p.push(seg);
         }
         Ok(p)
+    }
+
+    fn abs_dir(&self, rel: &str) -> Result<PathBuf, String> {
+        if rel.is_empty() { Ok(self.base.clone()) } else { self.abs(rel) }
+    }
+
+    /// `scan_dir` for a directory whose record will be trusted: not being allowed to read it is an empty
+    /// directory (as a walk has it), any other failure is an error.
+    fn scan_dir_strict(dir: &Path, rel_dir: &str, skip: &HashSet<&str>, out: &mut Vec<FileRow>) -> Result<Vec<(PathBuf, String)>, String> {
+        match fs::read_dir(dir).map(|es| es.filter_map(|e| e.err()).next()) {
+            Ok(None) => Ok(Self::scan_dir(dir, rel_dir, skip, out)),
+            Ok(Some(e)) => Err(e.to_string()),
+            Err(e) if is_enoent(&e) || e.kind() == std::io::ErrorKind::PermissionDenied => Ok(vec![]),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     fn walk(&self, dir: &Path, rel_dir: &str, skip: &HashSet<&str>, cap: usize, out: &mut Vec<FileRow>) {
@@ -227,6 +252,58 @@ impl Access for LocalFs {
             })
         };
         Ok(paths.iter().cloned().zip(rows).collect())
+    }
+
+    fn stat_tree(&self, paths: &[String], dirs: &[String]) -> Result<Option<(Vec<StatRow>, Vec<Option<String>>)>, String> {
+        let abs = dirs.iter().map(|d| self.abs_dir(d)).collect::<Result<Vec<_>, _>>()?;
+        let root = fs::metadata(&self.base).map_err(|e| format!("workspace root not found: {e}"))?;
+        if !root.is_dir() {
+            return Err("workspace root is not a directory".into());
+        }
+        let files = self.stat(paths, false)?.into_iter().map(|(_, r)| r).collect();
+        Ok(Some((files, abs.iter().map(|p| dir_row(p, if *p == self.base { "" } else { "." }).map(|r| r.key)).collect())))
+    }
+
+    fn list_dirs(&self, dirs: &[String], recursive: bool, skip: &[String]) -> Result<Option<DirList>, String> {
+        let skip: HashSet<&str> = skip.iter().map(|s| s.as_str()).collect();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs_f64());
+        fs::metadata(&self.base).map_err(|e| format!("workspace root not found: {e}"))?;
+        let mut todo: Vec<(PathBuf, String)> = dirs.iter().map(|d| Ok((self.abs_dir(d)?, d.clone()))).collect::<Result<_, String>>()?;
+        let mut out = DirList { now, ..Default::default() };
+        let workers = if recursive { std::thread::available_parallelism().map_or(1, |n| n.get()).min(8) } else { 1 };
+        // Level by level; a wide level is shared out among threads.
+        while !todo.is_empty() {
+            let one = |c: &[(PathBuf, String)]| -> Result<(Vec<FileRow>, Vec<DirRow>, Vec<(PathBuf, String)>), String> {
+                let (mut files, mut rows, mut subs) = (vec![], vec![], vec![]);
+                for (abs, rel) in c {
+                    let Some(row) = dir_row(abs, rel) else { continue };
+                    rows.push(row);
+                    subs.extend(Self::scan_dir_strict(abs, rel, &skip, &mut files)?);
+                }
+                Ok((files, rows, subs))
+            };
+            let parts: Vec<_> = if workers < 2 || todo.len() < 16 {
+                vec![one(&todo)]
+            } else {
+                std::thread::scope(|sc| {
+                    let one = &one;
+                    let hs: Vec<_> = todo.chunks(todo.len().div_ceil(workers)).map(|c| (c, std::thread::Builder::new().spawn_scoped(sc, move || one(c)).ok())).collect();
+                    hs.into_iter().map(|(c, h)| h.and_then(|h| h.join().ok()).unwrap_or_else(|| one(c))).collect()
+                })
+            };
+            todo = vec![];
+            for p in parts {
+                let (f, d, s) = p?;
+                out.files.extend(f);
+                out.dirs.extend(d);
+                todo.extend(s);
+            }
+            if !recursive {
+                out.dirs.extend(todo.iter().filter_map(|(abs, rel)| dir_row(abs, rel)));
+                break;
+            }
+        }
+        Ok(Some(out))
     }
 
     fn read(&self, paths: &[String]) -> Result<Vec<(String, Vec<u8>)>, String> {

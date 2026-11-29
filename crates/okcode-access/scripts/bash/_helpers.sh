@@ -7,10 +7,12 @@ if find . -maxdepth 0 -printf '' >/dev/null 2>&1; then gnufind=1; else gnufind=;
 # Without it, on Linux: GNU stat's %.9Y is the same instant as find's %T@ (so what one recorded
 # the other confirms); busybox answers whole seconds to it.
 sf=(-f '%z %m')
+df=(-f '%m %c %d %i') # a directory's key: mtime, ctime, device, inode (find: %T@ %C@ %D %i)
 if [ -z "$gnufind" ]; then
     for y in %.9Y %Y; do
         if [[ $(stat -c "%s $y" . 2>/dev/null) =~ ^[0-9]+\ -?[0-9]+(\.[0-9]+)?$ ]]; then
             sf=(-c "%s $y")
+            df=(-c "$y ${y%Y}Z %d %i")
             break
         fi
     done

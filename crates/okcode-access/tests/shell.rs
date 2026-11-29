@@ -3,6 +3,7 @@
 use okcode_access::common::sha1_upper;
 use okcode_access::shell::*;
 use okcode_access::*;
+use okcode_access::{DirList};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -212,11 +213,16 @@ const BRANCHES: [(&str, Edits); 4] = [
 
 /// `prefix` goes before the script (a PATH with shims), `edits` take a branch away.
 fn edited(prefix: String, edits: Edits) -> Runner {
+    edited_as(prefix, edits, true)
+}
+
+/// `strict`: every edit must apply (else only those that do: the scripts a branch is not about).
+fn edited_as(prefix: String, edits: Edits, strict: bool) -> Runner {
     let local = local_runner(ShellDialect::Bash);
     Arc::new(move |s: &str, i: &[u8]| {
         let mut s = format!("{prefix}{s}");
         for (a, b) in edits {
-            assert!(s.contains(a), "{a}");
+            assert!(!strict || s.contains(a), "{a}");
             s = s.replace(a, b);
         }
         local(&s, i)
@@ -453,5 +459,76 @@ fn a_find_without_the_sentinel_only_costs_speed() {
         }
         let _ = fs::remove_dir_all(&bin);
     }
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// statTree / listDirs: bash answers as localFs (keys excepted: same where both use find's form).
+#[test]
+fn tree_bash_agrees_with_local() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let root = ws(&[("a.js", b"a"), ("d/b.js", b"b"), ("d/e e/c.js", b"c"), ("d/node_modules/x.js", b"x"), ("d/.cache/y", b"y"), ("n\nl/z", b"z"), ("-d/w", b"w")]);
+    fs::create_dir_all(root.join("empty/deeper")).unwrap();
+    symlink("d", root.join("dlink")).unwrap();
+    fs::create_dir(root.join("shut")).unwrap();
+    fs::write(root.join("shut/s"), "s").unwrap();
+    fs::set_permissions(root.join("shut"), fs::Permissions::from_mode(0)).unwrap();
+    let local = LocalFs::new(&root).unwrap();
+    let skip: Vec<String> = DEFAULT_SKIP.iter().map(|s| s.to_string()).collect();
+    let norm = |l: DirList| {
+        let mut f: Vec<(String, u64, f64)> = l.files.into_iter().map(|r| (r.path, r.size, r.mtime)).collect();
+        let mut d: Vec<String> = l.dirs.into_iter().map(|r| r.path).collect();
+        f.sort_by(|a, b| a.0.cmp(&b.0));
+        d.sort();
+        (f, d)
+    };
+    let dirs = v(&["", "d", "nope", "a.js", "dlink", "n\nl", "-d", "shut"]);
+    let paths = v(&["a.js", "d", "nope", "dlink/b.js"]);
+    let bb = busybox(true);
+    let mut ways: Vec<(&str, Edits, String)> = BRANCHES.iter().map(|(b, e)| (*b, *e, String::new())).collect();
+    if let Some((_, p)) = &bb {
+        ways.push(("busybox", &[], p.clone()));
+    }
+    for (b, e, pre) in ways {
+        let f = sh(&root, edited_as(pre.clone(), e, false));
+        for (asked, rec) in [(v(&[""]), true), (dirs.clone(), false), (v(&["d", "-d"]), true)] {
+            let mut want = norm(local.list_dirs(&asked, rec, &skip).unwrap().unwrap());
+            if b == "busybox" {
+                want.0.iter_mut().for_each(|x| x.2 = x.2.floor());
+            }
+            assert_eq!(norm(f.list_dirs(&asked, rec, &skip).unwrap().unwrap()), want, "{b} {asked:?} {rec}");
+        }
+        let full: Vec<String> = norm(local.list_dirs(&v(&[""]), true, &skip).unwrap().unwrap()).0.into_iter().map(|x| x.0).collect();
+        let mut listed: Vec<String> = f.list(&ListOpts::default()).unwrap().rows.into_iter().map(|r| r.path).collect();
+        listed.sort();
+        assert_eq!(listed, full, "{b}: recursive from the root is list()");
+        let (rows, keys) = f.stat_tree(&paths, &dirs).unwrap().unwrap();
+        let (lrows, lkeys) = local.stat_tree(&paths, &dirs).unwrap().unwrap();
+        let floor = |r: &StatRow| match r {
+            StatRow::Found { size, mtime, .. } if b == "busybox" => StatRow::Found { size: *size, mtime: mtime.floor(), hash: None },
+            r => r.clone(),
+        };
+        assert_eq!(rows, lrows.iter().map(floor).collect::<Vec<_>>(), "{b}");
+        let present: Vec<bool> = keys.iter().map(|k| k.is_some()).collect();
+        if b == "busybox" {
+            // whole seconds: the key of a directory changed within the second may not move
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+        }
+        // local: a link to a directory is not one; bash follows it (it is then a different key from "d")
+        assert_eq!(present, vec![true, true, false, false, true, true, true, true], "{b}");
+        assert_eq!(lkeys.iter().map(|k| k.is_some()).collect::<Vec<_>>(), vec![true, true, false, false, false, true, true, true]);
+        let before = keys.clone();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(root.join("d/new.js"), "n").unwrap();
+        let after = f.stat_tree(&paths, &dirs).unwrap().unwrap().1;
+        assert_ne!(after[1], before[1], "{b}: a new entry changes the key");
+        assert_eq!(after[0], before[0], "{b}: not its parent's");
+        fs::remove_file(root.join("d/new.js")).unwrap();
+        // the listing as much as the stat must come back whole
+        let inner = edited_as(pre.clone(), e, false);
+        let cut: Runner = Arc::new(move |s, i| inner(s, i).map(|o| o[..o.len() - 6].to_string()));
+        assert!(sh(&root, cut.clone()).list_dirs(&v(&[""]), true, &skip).is_err(), "{b}");
+        assert!(sh(&root, cut).stat_tree(&paths, &dirs).is_err(), "{b}");
+    }
+    fs::set_permissions(root.join("shut"), fs::Permissions::from_mode(0o755)).unwrap();
     let _ = fs::remove_dir_all(&root);
 }

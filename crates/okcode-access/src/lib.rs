@@ -56,6 +56,24 @@ pub enum StatRow {
     Found { size: u64, mtime: f64, hash: Option<String> },
 }
 
+/// What [`Access::list_dirs`] found. `now`/`changed`: the target's clock, seconds; None = unknown.
+#[derive(Clone, Debug, Default)]
+pub struct DirList {
+    pub files: Vec<FileRow>,
+    pub dirs: Vec<DirRow>,
+    pub now: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirRow {
+    /// "" = the root
+    pub path: String,
+    /// Opaque, compared for equality: differs when an entry was added, removed or renamed, or the
+    /// directory became another one.
+    pub key: String,
+    pub changed: Option<f64>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CommitOpts {
     pub expected_hash: Option<String>,
@@ -149,6 +167,18 @@ pub trait Access: Send + Sync {
     fn stat(&self, paths: &[String], hash: bool) -> Result<Vec<(String, StatRow)>, String>;
     /// Present files only, in request order.
     fn read(&self, paths: &[String]) -> Result<Vec<(String, Vec<u8>)>, String>;
+
+    /// `stat(paths)` and the key of each directory ("" = the root; None = not a directory), in request
+    /// order, in one round trip. Ok(None) = not supported.
+    fn stat_tree(&self, _paths: &[String], _dirs: &[String]) -> Result<Option<(Vec<StatRow>, Vec<Option<String>>)>, String> {
+        Ok(None)
+    }
+    /// The named directories (a named one that is not there is absent): their files and subdirectories,
+    /// or with `recursive` everything below, by `list`'s rules. A directory's key is taken before it is
+    /// read. Ok(None) = not supported.
+    fn list_dirs(&self, _dirs: &[String], _recursive: bool, _skip: &[String]) -> Result<Option<DirList>, String> {
+        Ok(None)
+    }
 
     /// None = read-only facade.
     fn commit(&self, _path: &str, _bytes: &[u8], _opts: &CommitOpts) -> Option<Result<CommitResult, String>> {

@@ -78,6 +78,59 @@ describe('close() is final', () => {
         }
     });
 
+    it('a close armed inside a facade method that fires after the call returned (an idle timer) works', async () => {
+        const { base, root } = tmpRoot('close-idle');
+        writeFixture(root);
+        try {
+            const inner = localFs(root);
+            const access = { ...inner };
+            let ws;
+            let timer;
+            let closed = null;
+            access.read = async (...a) => {
+                clearTimeout(timer);
+                timer = setTimeout(() => (closed = ws.close().then(() => 'closed', (e) => e.code)), 100);
+                return inner.read(...a);
+            };
+            ws = await openWorkspace({ id: 'idle', access });
+            await ws.refresh();
+            fs.writeFileSync(path.join(root, 'lib', 'math.js'), 'function changed() {}\n');
+            await ws.read('lib/math.js');
+            await new Promise((r) => setTimeout(r, 300));
+            assert.ok(closed, 'the timer fired');
+            assert.equal(await closed, 'closed');
+        } finally {
+            fs.rmSync(base, { recursive: true, force: true });
+        }
+    });
+
+    it('okcode: close() from inside an open workspace\'s facade method is refused', async () => {
+        const { base, root } = tmpRoot('close-oc-cb');
+        writeFixture(root);
+        const oc = await okcode.open({ path: path.join(base, 'okdb') });
+        try {
+            const inner = localFs(root);
+            const access = { ...inner };
+            let armed = false;
+            let seen = null;
+            access.read = async (...a) => {
+                if (armed) {
+                    armed = false;
+                    seen = await oc.close().then(() => 'closed', (e) => e.code);
+                }
+                return inner.read(...a);
+            };
+            const ws = await oc.addWorkspace('app', { access });
+            fs.writeFileSync(path.join(root, 'lib', 'math.js'), 'function changed() {}\n');
+            armed = true;
+            await ws.read('lib/math.js').catch(() => {});
+            assert.equal(seen, 'OKCODE_CLOSE_IN_CALLBACK');
+        } finally {
+            await oc.close();
+            fs.rmSync(base, { recursive: true, force: true });
+        }
+    });
+
     it('okcode: close refuses later calls', async () => {
         const { base, root } = tmpRoot('close-oc');
         writeFixture(root);

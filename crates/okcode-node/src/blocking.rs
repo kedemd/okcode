@@ -37,6 +37,9 @@ pub(crate) type Job = Box<dyn FnOnce(Option<String>) + Send>;
 const STACK: usize = 16 << 20;
 const GROW_DELAY: Duration = Duration::from_micros(1500);
 const STALL: Duration = Duration::from_millis(50);
+thread_local! {
+    static IS_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 /// Workers parked in a JS round trip (round_trip).
 static BLOCKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -101,6 +104,8 @@ fn start_worker(p: &'static Pool) -> std::io::Result<()> {
 }
 
 fn worker(p: &'static Pool) {
+    okcode_core::db::count_parked_here();
+    IS_WORKER.with(|c| c.set(true));
     let mut st = lock(&p.st);
     loop {
         if let Some(q) = st.queue.pop_front() {
@@ -364,8 +369,11 @@ pub(crate) fn round_trip<R>(life: &Life, post: impl FnOnce() -> napi::Status, rx
             BLOCKED.fetch_sub(1, Ordering::Relaxed);
         }
     }
-    BLOCKED.fetch_add(1, Ordering::Relaxed);
-    let _parked = Parked;
+    // only pool workers count (a parse-pool or flusher thread is not ours)
+    let _parked = IS_WORKER.with(|c| c.get()).then(|| {
+        BLOCKED.fetch_add(1, Ordering::Relaxed);
+        Parked
+    });
     match life.alive(post) {
         None => return Err("the JS environment is gone".into()),
         Some(napi::Status::Ok) => {}

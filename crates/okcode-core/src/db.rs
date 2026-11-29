@@ -387,8 +387,20 @@ impl DbHost {
 /// blocking.rs) counts them as not running, as it does its own JS round trips.
 pub static PARKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Run `f` counted in [`PARKED`].
+thread_local! {
+    static COUNTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Mark this thread as one whose parked waits count (the host pool's workers); others never count.
+pub fn count_parked_here() {
+    COUNTED.with(|c| c.set(true));
+}
+
+/// Run `f` counted in [`PARKED`] (on threads marked by [`count_parked_here`]).
 pub fn parked<R>(f: impl FnOnce() -> R) -> R {
+    if !COUNTED.with(|c| c.get()) {
+        return f();
+    }
     struct G;
     impl Drop for G {
         fn drop(&mut self) {

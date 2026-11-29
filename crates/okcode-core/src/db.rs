@@ -322,7 +322,30 @@ impl DbHost {
         if scope == "fts" && method == "flush" {
             return self.fts_flush(&args);
         }
-        self.send(&request(scope, env, method, args))
+        let req = request(scope, env, method, args);
+        // The callers of these drive their own retries (ensure_fts / drive_build).
+        if self.on_owner() || (scope == "fts" && matches!(method, "ensure" | "reset" | "buildStep")) {
+            return self.send(&req);
+        }
+        self.send_retrying(&req)
+    }
+
+    /// Off the owner thread: okdb's EMBED_PENDING / FIELD_RESOLVER_PENDING mean "an answer (a query
+    /// embedding, a resolved field) is still on its way"; retry with backoff 1 → 20 ms up to 120 s, as
+    /// okdb-node's `_retryPending` does for its JS callers. Never on the JS thread: nothing could arrive
+    /// while it waited.
+    fn send_retrying(&self, req: &Value) -> Result<Value> {
+        let end = Instant::now() + PENDING_DEADLINE;
+        let mut wait = 1u64;
+        loop {
+            match self.send(req) {
+                Err(e) if matches!(e.code.as_deref(), Some("EMBED_PENDING") | Some("FIELD_RESOLVER_PENDING")) && Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(wait));
+                    wait = (wait * 2).min(20);
+                }
+                r => return r,
+            }
+        }
     }
 
     /// [`call`](Self::call), kept for the binding's sync methods.
@@ -360,6 +383,7 @@ impl DbHost {
 // ───────────────────────── fts waits (on the CALLING thread) ─────────────────────────
 
 const FTS_DEADLINE: Duration = Duration::from_millis(120_000);
+const PENDING_DEADLINE: Duration = Duration::from_millis(120_000);
 /// One fts.flush wait from a worker: short, so the owner (the JS thread when attached) is never held
 /// while the flush needs it (a content resolver's facade read runs there).
 const FLUSH_SLICE_MS: u64 = 50;

@@ -47,9 +47,10 @@ function facadeOver(inner, slow) {
     // a JS embedder (ask's query embedding is a JS round trip too); slow mode also awaits pool work
     db.embeddings.registerEmbedderFactory('fake', () => ({
         dims: 16,
-        // async but never delayed: okdb answers EMBED_PENDING to a query whose embedding is not back yet,
-        // and okcode's ask does not retry that (separate from the threading under test)
+        // cfg.embedDelay: a slow embedder (okdb answers EMBED_PENDING until the query's vector is back;
+        // a worker's DbHost::call retries)
         embed: async (t) => {
+            if (cfg.embedDelay) await sleep(cfg.embedDelay);
             const v = new Float32Array(16);
             for (const w of String(t).split(/\W+/)) if (w) v[w.length % 16] += 1;
             v[0] += 1;

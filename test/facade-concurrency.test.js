@@ -79,6 +79,10 @@ describe('concurrent calls over a JS facade', { concurrency: 4 }, () => {
         }
     }
 
+    it('ask with a slow embedder waits for the query vector (EMBED_PENDING is retried off the JS thread)', async () => {
+        check(await run({ n: 4, facade: 'wrapped', embedDelay: 40, phases: [['ask']] }, { UV_THREADPOOL_SIZE: '2' }), 'slow embedder');
+    });
+
     it('worker threads are bounded: OKCODE_MAX_THREADS is a soft cap, the rest queue and still finish', async () => {
         const res = await run({ n: 64, facade: 'slow', phases: [WRITES] }, { UV_THREADPOOL_SIZE: '1', OKCODE_MAX_THREADS: '8' });
         check(res, 'cap 8');

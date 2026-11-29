@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 
 fn ws(files: &[(&str, &[u8])]) -> PathBuf {
     static SEQ: AtomicU32 = AtomicU32::new(0);
-    let root = std::env::temp_dir().join(format!("okcode-shell-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("okcode-shell-{}-{ns}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
     fs::create_dir_all(&root).unwrap();
     for (p, c) in files {
         let a = root.join(p);

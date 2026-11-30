@@ -33,8 +33,7 @@
   open; okdb owns retries after a failure.
 - Content read for the full-text and trigram indexes is checked against the file's recorded hash. A file the facade
   cannot read, or whose bytes changed since it was recorded, was indexed as empty (or with its old text); it is now
-  indexed as unknown (a trigram index keeps it a candidate for every search; the word index keeps what it had) until
-  it is read again. A failing facade read is retried after a growing pause (50 ms to 5 s), not at once.
+  indexed as unknown and stays a candidate of every grep until it is indexed anew. A failing facade read is retried after a growing pause (50 ms to 5 s), not at once.
 
 **Known limits**
 

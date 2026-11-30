@@ -772,8 +772,8 @@ impl Okcode {
     }
 
     /// grep's trigram index: `{ kind, status, reason? }`. status: 'ready' (grep asks it) | 'building' (some process) |
-    /// 'pending' (an interrupted build) | 'error' | 'absent' | 'unsupported' (this okdb has no trigram index grep may build). Anything but 'ready': grep uses
-    /// its other paths.
+    /// 'pending' (an interrupted build) | 'error' | 'absent' | 'unsupported' (this okdb has no trigram index grep may
+    /// build). Anything but 'ready': grep uses its other paths.
     fn trigram_status(&self, env: &str, store: Option<&Arc<Store>>) -> Value {
         let mut out = json!({ "kind": "trigram" });
         if store.is_some_and(|s| !s.tri_supported()) {

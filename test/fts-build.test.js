@@ -47,7 +47,7 @@ function counting(root, ctl = {}) {
             if (ctl.holdBefore && p.length > 1 && !ctl.held) { ctl.held = p; await ctl.holdBefore; }
             if (ctl.gate && p.length > 1) await ctl.gate;
             if (ctl.slow && p.length > 1) await new Promise((r) => setTimeout(r, ctl.slow));
-            return inner.read(p);
+            return ctl.omit ? inner.read(p.filter((x) => !ctl.omit.test(x))) : inner.read(p);
         },
     };
     const sum = () => ({ total: [...per.values()].reduce((a, b) => a + b, 0), max: Math.max(0, ...per.values()), distinct: per.size });
@@ -368,6 +368,34 @@ describe('content index builds over an existing store', () => {
             assert.ok(g.timing.trigram.unvouched >= 1, 'left unvouched, not indexed as empty');
             await sameAsScan(b.ws, await scanOf(c.root));
         } finally { fs.chmodSync(path.join(c.root, never), 0o644); release(); await b.close(); }
+    });
+
+    it('a file the WORD index could not be given stays a candidate of it, in this process and later ones', { timeout: 240000 }, async () => {
+        const c = corpus(300);
+        const a = await open(c, {}, { fts: 'symbols' });
+        await a.ws.flush();
+        await a.close();
+        const o = { fts: 'full', options: { trigram: false } };
+        const ctl = { omit: /d12\/f12\.js$/ };
+        const b = await open(c, ctl, o); // builds `text` over the rows; the facade leaves one file out
+        const q = ['handler_12(', { ...G, caseSensitive: true }];
+        try {
+            ctl.omit = null;
+            assert.ok(b.ws.store.contentCandidates('.identifier;').has('d12/f12.js'));
+            assert.deepEqual((await b.ws.grep('request.identifier;', { ...G, caseSensitive: true })).counts.length, 300);
+        } finally { await b.close(); }
+        const d = await open(c, {}, { ...o, options: { trigram: false, trustFresh: true } });
+        try {
+            assert.ok(d.ws.store.contentCandidates('.identifier;').has('d12/f12.js'), 'known to a later process');
+            const s = await scanOf(c.root);
+            assert.equal(key(await d.ws.grep(...q)), key(await s.grep(...q)));
+            assert.equal(key(await d.ws.grep('.identifier;', G)), key(await s.grep('.identifier;', G)));
+            // written anew: the word index has it, the mark goes
+            fs.appendFileSync(path.join(c.root, 'd12/f12.js'), '\nconst marked_anew = 1;\n');
+            await d.ws.refresh({ force: true });
+            await d.ws.flush();
+            assert.ok(d.ws.store.contentCandidates('.marked_anew ').has('d12/f12.js'));
+        } finally { await d.close(); }
     });
 
     it('concurrent processes: one builds, opens during the build do no harm', { timeout: 240000 }, async (t) => {

@@ -21,6 +21,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct Builder {
     db: Arc<DbHost>,
     access: Arc<dyn okcode_analysis::access::Access>,
+    unread: Arc<crate::store::Unread>,
     env: String,
     log: LogFn,
     stop: AtomicBool,
@@ -30,8 +31,8 @@ pub struct Builder {
 }
 
 impl Builder {
-    pub fn new(db: Arc<DbHost>, env: String, access: Arc<dyn okcode_analysis::access::Access>, log: LogFn) -> Arc<Builder> {
-        Arc::new(Builder { db, env, access, log, stop: AtomicBool::new(false), thread: Mutex::new(None), usable_at: Mutex::new(None) })
+    pub fn new(db: Arc<DbHost>, env: String, access: Arc<dyn okcode_analysis::access::Access>, unread: Arc<crate::store::Unread>, log: LogFn) -> Arc<Builder> {
+        Arc::new(Builder { db, env, access, unread, log, stop: AtomicBool::new(false), thread: Mutex::new(None), usable_at: Mutex::new(None) })
     }
 
     /// fts.list's entry of `name` on FILES.
@@ -97,6 +98,7 @@ impl Builder {
                         }
                         Err(e) => Err(e),
                     };
+                    me.unread.persist(&me.db, &me.env);
                     match r {
                         // another process (or a reset) took the build over: it is theirs now
                         Err(e) if e.code.as_deref() == Some("FTS_BUILD_TAKEN_OVER") => {}
@@ -125,6 +127,7 @@ impl Builder {
                 let _ = h.join();
             }
         }
+        self.unread.persist(&self.db, &self.env);
     }
 
     /// Wait for the background build (the CLI's `sync`).

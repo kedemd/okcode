@@ -590,8 +590,76 @@ const PENDING: &str = "FIELD_RESOLVER_PENDING";
 /// index the same names (consecutive tests), and a read left in flight by one facade must never stall another.
 struct Slot {
     since: std::time::Instant,
-    /// None while the read is in flight
+    /// None while the read is in flight, or waiting to be read again (`retry`)
     got: Option<Got>,
+    /// the last read failed: not again before `.0`; the pause was `.1` (50 ms doubling to 5 s)
+    retry: Option<(std::time::Instant, std::time::Duration)>,
+}
+
+/// `h` is what okcode records: the sha1 of the bytes, upper-case hex (a store caller's own hashes cannot be checked).
+fn hash_matches(bytes: &[u8], h: &str) -> bool {
+    h.len() != 40 || !h.bytes().all(|b| b.is_ascii_hexdigit()) || crate::workspace::state::sha1_upper(bytes).eq_ignore_ascii_case(h)
+}
+
+/// The files a content index could not be given the recorded text of, rel -> that row's hash. A trigram index keeps such a
+/// file as `unvouched`; okdb's WORD index has no such state (it skips the file and keeps what it had), so every answer
+/// that trusts the word index adds these. Kept in META for other processes and later opens; an entry goes once the
+/// row's hash changed (the file was indexed anew, or failed anew under that hash).
+#[derive(Default)]
+pub struct Unread {
+    mem: Mutex<HashMap<String, String>>,
+    dirty: std::sync::atomic::AtomicBool,
+}
+
+const UNREAD_KEY: &str = "fts.unread";
+/// More than this: the word index is not trusted at all.
+const UNREAD_MAX: usize = 2000;
+
+impl Unread {
+    fn add(&self, rel: &str, hash: &str) {
+        let mut m = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        if m.insert(rel.to_string(), hash.to_string()).as_deref() != Some(hash) {
+            self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    /// None = too many to list.
+    fn all(&self, db: &DbHost, env: &str) -> Option<HashSet<String>> {
+        let mut out: HashSet<String> = self.mem.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect();
+        let row = db.call("env", Some(env), "get", vec![json!(META), json!(UNREAD_KEY)]).unwrap_or(Value::Null);
+        out.extend(row.get("files").and_then(Value::as_object).into_iter().flatten().map(|(k, _)| k.clone()));
+        (out.len() <= UNREAD_MAX && row.get("all") != Some(&Value::Bool(true))).then_some(out)
+    }
+    /// Write what is new to META (never on the db owner thread).
+    pub fn persist(&self, db: &DbHost, env: &str) {
+        if !self.dirty.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        for _ in 0..16 {
+            let e = db.call("env", Some(env), "getEntry", vec![json!(META), json!(UNREAD_KEY)]).unwrap_or(Value::Null);
+            if e.get("value").and_then(|v| v.get("all")) == Some(&Value::Bool(true)) {
+                return;
+            }
+            let mut files: Map<String, Value> = e.get("value").and_then(|v| v.get("files")).and_then(Value::as_object).cloned().unwrap_or_default();
+            files.extend(self.mem.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (k.clone(), json!(v))));
+            let keys: Vec<String> = files.keys().cloned().collect();
+            if let Ok(Value::Array(rows)) = db.call("env", Some(env), "getMany", vec![json!(FILES), json!(keys)]) {
+                for (k, row) in keys.iter().zip(&rows) {
+                    if row_str(row, "hash").map(|h| json!(h)) != files.get(k).cloned() {
+                        files.remove(k);
+                    }
+                }
+            }
+            let v = if files.len() > UNREAD_MAX { json!({ "all": true }) } else { json!({ "files": files }) };
+            let act = match e.get("version").and_then(Value::as_u64) {
+                Some(ver) => json!({ "action": "put", "args": [META, UNREAD_KEY, v, { "ifVersion": ver }] }),
+                None => json!({ "action": "create", "args": [META, UNREAD_KEY, v] }),
+            };
+            if db.call("env", Some(env), "commit", vec![json!([act])]).is_ok() {
+                return;
+            }
+        }
+        self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// What `owner_read` answers for one file.
@@ -599,17 +667,16 @@ struct Slot {
 pub(crate) enum Got {
     /// the bytes, and their sha1 is the row's hash
     Text(Vec<u8>),
-    /// not readable now, or not what the row says (changed since, unreadable, gone): never vouched as any text
-    Unreadable,
+    /// not readable now (None), or not what the row says (other bytes: changed since): never vouched as any text
+    Unreadable(Option<Vec<u8>>),
     /// read in flight: ask again
     Pending,
 }
 
 static READS: std::sync::Mutex<Option<HashMap<String, Slot>>> = std::sync::Mutex::new(None);
-/// Per facade, after a failed read: no new read before `.0`; the next delay `.1` (50 ms doubling to 5 s; a success resets it).
-static BACKOFF: std::sync::Mutex<Option<HashMap<usize, (std::time::Instant, std::time::Duration)>>> = std::sync::Mutex::new(None);
-/// A read in flight longer than this is given up (a hung facade): the next ask reads again.
-const READ_HUNG: std::time::Duration = std::time::Duration::from_secs(60);
+/// A read in flight longer than this is given up (a hung facade: the next ask reads again), and one delivered but not
+/// asked for that long is dropped.
+const READ_KEEP: std::time::Duration = std::time::Duration::from_secs(300);
 
 fn fac_id(acc: &Arc<dyn Access>) -> usize {
     Arc::as_ptr(acc) as *const () as usize
@@ -620,9 +687,6 @@ pub(crate) fn purge_reads(acc: &Arc<dyn Access>) {
     let pre = format!("{:x}\0", fac_id(acc));
     if let Some(m) = READS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         m.retain(|k, _| !k.starts_with(&pre));
-    }
-    if let Some(b) = BACKOFF.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        b.remove(&fac_id(acc));
     }
 }
 
@@ -635,30 +699,31 @@ pub(crate) fn owner_read(acc: &Arc<dyn Access>, items: Vec<(String, String)>) ->
     let sync_pending = SYNC_PENDING.load(std::sync::atomic::Ordering::SeqCst) > 0;
     let fac = fac_id(acc);
     let key = move |r: &str, h: &str| format!("{fac:x}\0{r}\0{h}");
-    let waiting = BACKOFF.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|b| b.get(&fac)).is_some_and(|(t, _)| Instant::now() < *t);
     let mut out = Vec::with_capacity(items.len());
     let mut start: Vec<(String, String)> = Vec::new();
     {
         let mut g = READS.lock().unwrap_or_else(|e| e.into_inner());
         let m = g.get_or_insert_with(HashMap::new);
-        m.retain(|_, s| s.got.is_some() || s.since.elapsed() < READ_HUNG);
+        m.retain(|_, s| s.since.elapsed() < READ_KEEP);
         // A batch is retried until EVERY item resolves: delivered reads are handed out (and dropped)
         // only once the whole batch is here, or a half-done batch would discard its finished reads on
         // each retry and never complete.
         let complete = items.iter().all(|(r, h)| m.get(&key(r, h)).is_some_and(|s| s.got.is_some()));
         for (r, h) in &items {
             let k = key(r, h);
-            match m.get(&k).map(|s| s.got.is_some()) {
-                Some(true) if complete => out.push(m.remove(&k).and_then(|s| s.got).unwrap_or(Got::Pending)),
-                Some(_) => out.push(Got::Pending),
-                None => {
-                    if !sync_pending && !waiting {
-                        m.insert(k, Slot { since: Instant::now(), got: None });
-                        start.push((r.clone(), h.clone()));
-                    }
-                    out.push(Got::Pending);
-                }
+            let (done, due) = m.get(&k).map_or((false, true), |s| (s.got.is_some(), s.retry.is_some_and(|(t, _)| Instant::now() >= t)));
+            if done && complete {
+                out.push(m.remove(&k).and_then(|s| s.got).unwrap_or(Got::Pending));
+                continue;
             }
+            if !done && due && !sync_pending {
+                let pause = m.get(&k).and_then(|s| s.retry).map(|(_, d)| d);
+                // in flight: due again only if it fails (`pause` is kept for the next one)
+                let far = pause.map(|d| (Instant::now() + READ_KEEP, d));
+                m.insert(k, Slot { since: Instant::now(), got: None, retry: far });
+                start.push((r.clone(), h.clone()));
+            }
+            out.push(Got::Pending);
         }
     }
     if !start.is_empty() {
@@ -666,25 +731,16 @@ pub(crate) fn owner_read(acc: &Arc<dyn Access>, items: Vec<(String, String)>) ->
         std::thread::spawn(move || {
             let rels: Vec<String> = start.iter().map(|(r, _)| r.clone()).collect();
             let got = a.read(&rels);
-            {
-                let mut b = BACKOFF.lock().unwrap_or_else(|e| e.into_inner());
-                let b = b.get_or_insert_with(HashMap::new);
-                match &got {
-                    Ok(_) => {
-                        b.remove(&fac);
-                    }
-                    Err(_) => {
-                        let d = b.get(&fac).map_or(Duration::from_millis(50), |(_, d)| (*d * 2).min(Duration::from_secs(5)));
-                        b.insert(fac, (Instant::now() + d, d));
-                    }
-                }
-            }
             let mut g = READS.lock().unwrap_or_else(|e| e.into_inner());
             let m = g.get_or_insert_with(HashMap::new);
-            // a failed read is not "no content": forgotten, read again (after the backoff); the item stays pending
+            // a failed read is not "no content": read again after the pause; the items stay pending
             let Ok(got) = got else {
                 for (r, h) in &start {
-                    m.remove(&key(r, h));
+                    if let Some(s) = m.get_mut(&key(r, h)).filter(|s| s.got.is_none()) {
+                        let d = s.retry.map_or(Duration::from_millis(50), |(_, d)| (d * 2).min(Duration::from_secs(5)));
+                        s.retry = Some((Instant::now() + d, d));
+                        s.since = Instant::now();
+                    }
                 }
                 return;
             };
@@ -694,9 +750,10 @@ pub(crate) fn owner_read(acc: &Arc<dyn Access>, items: Vec<(String, String)>) ->
                 let Some(slot) = m.get_mut(&key(r, h)) else { continue };
                 // what the row says, or nothing: a file the facade did not return (unreadable, gone) or whose bytes
                 // are not the row's (changed since the row was written) is never handed over as text
+                slot.since = Instant::now();
                 slot.got = Some(match have.remove(r) {
-                    Some(b) if crate::workspace::state::sha1_upper(&b) == *h => Got::Text(b),
-                    _ => Got::Unreadable,
+                    Some(b) if hash_matches(&b, h) => Got::Text(b),
+                    other => Got::Unreadable(other),
                 });
             }
         });
@@ -726,6 +783,7 @@ pub struct Store {
     tri_query: bool,
     /// builds of the content indexes (fts_build.rs)
     builder: Arc<Builder>,
+    unread: Arc<Unread>,
     /// containsQuery threw INVALID_FTS / NOT_FOUND once: logged, not asked again
     cq_failed: std::sync::atomic::AtomicBool,
     /// `db.role.processors !== false`: this process drains derived work (FTS, embeddings)
@@ -774,9 +832,7 @@ fn tri_config() -> Value {
 fn trigram_supported(db: &Arc<DbHost>, env_name: &str, log: &LogFn, caps: Option<FtsCaps>, builder: &Builder) -> bool {
     let ok = caps.is_some_and(|c| c.detail && c.parks);
     if let Some(e) = builder.entry(TRI_NAME) {
-        // (not one a newer okdb is building: its entry carries the claim; it is no answer here either way)
-        let claimed = e.get("build").is_some_and(|b| !b.is_null()) && matches!(e.get("status").and_then(Value::as_str), Some("resetting") | Some("creating"));
-        if (!ok && !claimed) || e.get("config").and_then(|c| c.get("kind")).and_then(Value::as_str) != Some("trigram") {
+        if !ok || e.get("config").and_then(|c| c.get("kind")).and_then(Value::as_str) != Some("trigram") {
             let _ = db.call("fts", None, "drop", vec![json!(FILES), json!(TRI_NAME), json!(env_name)]);
             log("[okcode] dropped a content index `tri` this okdb cannot use as a trigram index");
         }
@@ -824,9 +880,7 @@ fn ensure_fts_named(db: &Arc<DbHost>, env_name: &str, ty: &str, name: &str, conf
     })();
     let _ = en;
     let mut outcome: std::result::Result<(), String> = match step {
-        // another process (or a reset) owns the build now: okdb finishes it, `ready` below waits for it
         Ok(()) => Ok(()),
-        Err(e) if e.code.as_deref() == Some("FTS_BUILD_TAKEN_OVER") => Ok(()),
         Err(e) if matches!(e.code.as_deref(), Some("FIELD_RESOLVER_PENDING") | Some("FTS_BUILD_CONTINUE")) => {
             // The index is registered. okdb-node's `ensure` (the JS `await db.fts.ensure`) finishes the
             // build whatever the processor role, so every process drives it here, not only a draining one.
@@ -946,7 +1000,8 @@ impl Store {
             .ok()
             .and_then(|v| v.as_array().map(|a| !a.is_empty()))
             .unwrap_or(false);
-        let builder = Builder::new(db.clone(), env_name.clone(), access.clone(), log.clone());
+        let unread = Arc::new(Unread::default());
+        let builder = Builder::new(db.clone(), env_name.clone(), access.clone(), unread.clone(), log.clone());
         builder.clean_legacy(db.path());
         // ── resolved content ────────────────────────────────────
         // The workspace holds the text it has already read, keyed by rel and hash. A resolver batch
@@ -954,9 +1009,10 @@ impl Store {
         // for what neither has. They run on okdb's owner thread (attached: the JS thread): they must never
         // be the reason the JS thread is waited on (see `Stash`); a read still in flight answers PENDING and
         // okdb holds and retries the item.
-        // Err(true): not readable as the row says (never vouched); Err(false): pending.
-        let texts_of = Arc::new(move |items: &[Value]| -> Vec<std::result::Result<Option<String>, bool>> {
-            let mut out: Vec<std::result::Result<Option<String>, bool>> = (0..items.len()).map(|_| Ok(None)).collect();
+        // Err(Got): pending, or not readable as the row says (never vouched).
+        let un = unread.clone();
+        let texts_of = Arc::new(move |items: &[Value]| -> Vec<std::result::Result<Option<String>, Got>> {
+            let mut out: Vec<std::result::Result<Option<String>, Got>> = (0..items.len()).map(|_| Ok(None)).collect();
             let mut need: Vec<usize> = Vec::new();
             let source = ts.read().ok().and_then(|g| g.clone());
             for (i, it) in items.iter().enumerate() {
@@ -979,18 +1035,20 @@ impl Store {
                 for (&i, got) in need.iter().zip(owner_read(&acc, want)) {
                     out[i] = match got {
                         Got::Text(b) => Ok(Some(String::from_utf8_lossy(&b).into_owned())),
-                        Got::Unreadable => Err(true),
-                        Got::Pending => Err(false),
+                        other => Err(other),
                     };
+                    if let Err(Got::Unreadable(_)) = &out[i] {
+                        un.add(row_str(&items[i]["row"], "rel").unwrap_or(""), row_str(&items[i]["row"], "hash").unwrap_or(""));
+                    }
                 }
             }
             out
         });
         // A resolver error makes okdb index the file as UNVOUCHED in a trigram index (always a candidate) and leave a word
-        // index's postings of it as they are (the error is recorded): never "this file is empty".
-        let pending = |bad: bool| match bad {
-            false => json!({ "__error": true, "code": PENDING, "message": "content read in flight" }),
-            true => json!({ "__error": true, "code": "OKCODE_CONTENT_UNREADABLE", "message": "content not readable as recorded (unreadable, gone or changed since)" }),
+        // index's postings of it as they are (the error is recorded; see `Unread`): never "this file is empty".
+        let pending = |got: Got| match got {
+            Got::Pending => json!({ "__error": true, "code": PENDING, "message": "content read in flight" }),
+            _ => json!({ "__error": true, "code": "OKCODE_CONTENT_UNREADABLE", "message": "content not readable as recorded (unreadable, gone or changed since)" }),
         };
         let items_of = |a: &[Value]| a.first().and_then(Value::as_array).cloned().unwrap_or_default();
         let t1 = texts_of.clone();
@@ -999,15 +1057,20 @@ impl Store {
             Ok(Value::Array(t1(&items).into_iter().map(|t| match t {
                 Ok(Some(t)) => Value::String(t),
                 Ok(None) => Value::Null,
-                Err(bad) => pending(bad),
+                Err(got) => pending(got),
             }).collect()))
         }));
         let t2 = texts_of.clone();
         let prepared_fn = register_callback(Arc::new(move |a: &[Value]| {
             let items = items_of(a);
             let texts = t2(&items);
-            Ok(Value::Array(items.iter().zip(texts).map(|(it, t)| match t {
-                Err(bad) => pending(bad),
+            // (embeddings promise no superset: they take the bytes there are, as before)
+            let lax = |t| match t {
+                Err(Got::Unreadable(b)) => Ok(b.map(|b| String::from_utf8_lossy(&b).into_owned()).or(Some(String::new()))),
+                t => t,
+            };
+            Ok(Value::Array(items.iter().zip(texts).map(|(it, t)| match lax(t) {
+                Err(got) => pending(got),
                 Ok(t) => {
                     let row = &it["row"];
                     let rel = row_str(row, "rel").unwrap_or("");
@@ -1073,6 +1136,7 @@ impl Store {
             tri_supported,
             tri_query,
             builder,
+            unread,
             cq_failed: std::sync::atomic::AtomicBool::new(false),
             drains,
             creates,
@@ -1083,6 +1147,7 @@ impl Store {
             log,
             ids: RwLock::new(Ids::default()),
         };
+        store.unread.persist(&store.db, &store.env_name); // what a build above could not read
         for p in &opts.profiles {
             store.ensure_profile(p)?;
         }
@@ -2233,6 +2298,7 @@ impl Store {
                     let _ = self.db.call("fts", None, "flush", vec![json!(FILES), json!(self.env_name)]);
                 }
             }
+            self.unread.persist(&self.db, &self.env_name);
             Ok(SaveOutcome { written, failed })
         })();
         if let (Ok(_), true, true) = (&outcome, self.drains && self.content_fts, self.profiles.lock().map_or(true, |p| p.is_empty())) {
@@ -2273,7 +2339,7 @@ impl Store {
         if let Ok(mut g) = self.stash.lock() {
             for (rel, hash) in need {
                 // only the bytes the row was hashed from (the file may have changed since the scan)
-                if let Some(buf) = got.get(&rel).filter(|b| crate::workspace::state::sha1_upper(b) == hash) {
+                if let Some(buf) = got.get(&rel).filter(|b| hash_matches(b, &hash)) {
                     g.put(&rel, &hash, Arc::from(String::from_utf8_lossy(buf).as_ref()));
                 }
             }
@@ -2506,8 +2572,24 @@ impl Store {
         self.content_candidates(literal)
     }
 
-    /// `content_candidates` in okdb's key order, de-duplicated (the order a JS `Set` would iterate in).
+    /// What the word index may have missed (see `Unread`). None = too much to trust it.
+    pub fn word_unread(&self) -> Option<HashSet<String>> {
+        self.unread.all(&self.db, &self.env_name)
+    }
+
+    /// `content_candidates` in okdb's key order, de-duplicated (the order a JS `Set` would iterate in), then the files
+    /// the index may have missed.
     pub fn content_candidates_ordered(&self, literal: &str) -> Result<Option<Vec<String>>> {
+        let Some(mut unread) = self.word_unread() else { return Ok(None) };
+        let Some(mut out) = self.word_answer(literal)? else { return Ok(None) };
+        for k in &out {
+            unread.remove(k);
+        }
+        out.extend(unread);
+        Ok(Some(out))
+    }
+
+    fn word_answer(&self, literal: &str) -> Result<Option<Vec<String>>> {
         if !self.content_fts {
             return Ok(None);
         }

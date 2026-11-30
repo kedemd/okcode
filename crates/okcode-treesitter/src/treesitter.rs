@@ -9,6 +9,7 @@ use serde_json::{json, Map, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::{OnceLock, RwLock};
 use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator};
 
 // ── per-language data ──────────────────────────────────────────────────────
@@ -430,6 +431,23 @@ fn esc(s: &str) -> String {
 }
 
 impl StyleRe {
+    /// Compiled once per comment style (the styles are a handful of consts), shared by every file.
+    fn get(c: &Comment) -> &'static StyleRe {
+        type Key = (Option<&'static str>, Option<&'static str>, Option<&'static str>);
+        static CACHE: RwLock<Vec<(Key, &'static StyleRe)>> = RwLock::new(Vec::new());
+        let key: Key = (c.line, c.open, c.close);
+        if let Some(&(_, re)) = CACHE.read().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key) {
+            return re;
+        }
+        let mut w = CACHE.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, re)) = w.iter().find(|(k, _)| *k == key) {
+            return re;
+        }
+        let re: &'static StyleRe = Box::leak(Box::new(StyleRe::new(c)));
+        w.push((key, re));
+        re
+    }
+
     fn new(c: &Comment) -> Self {
         let re = |s: String| Some(Regex::new(&s).unwrap());
         StyleRe {
@@ -562,10 +580,18 @@ fn find_body_start(node: Node) -> Option<usize> {
 }
 
 struct SigRe {
-    ws: Regex,
     open: Regex,
     close: Regex,
     tail: Regex,
+}
+
+fn sig_re() -> &'static SigRe {
+    static R: OnceLock<SigRe> = OnceLock::new();
+    R.get_or_init(|| SigRe {
+        open: Regex::new(r"([(\[]) ").unwrap(),
+        close: Regex::new(r",? ([)\]])").unwrap(),
+        tail: Regex::new(r"\s*[{:]\s*$").unwrap(),
+    })
 }
 
 fn signature_of(src: &Src, content_start: usize, node: Node, re: &SigRe) -> String {
@@ -585,7 +611,6 @@ fn signature_of(src: &Src, content_start: usize, node: Node, re: &SigRe) -> Stri
             in_ws = false;
         }
     }
-    let _ = &re.ws;
     let a = re.open.replace_all(&collapsed, "$1").to_string();
     let b = re.close.replace_all(&a, "$1").to_string();
     let c = js_trim(&b).to_string();
@@ -738,7 +763,7 @@ struct Ref {
 fn build_symbols(cfg: &Cfg, src: &Src, root: Node, query: &Query) -> (Vec<Value>, Vec<Ref>) {
     let names = query.capture_names();
     let style = cfg.comment;
-    let sre = StyleRe::new(&style);
+    let sre = StyleRe::get(&style);
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, root, src.b);
 
@@ -779,7 +804,7 @@ fn build_symbols(cfg: &Cfg, src: &Src, root: Node, query: &Query) -> (Vec<Value>
                 kind: cn["definition.".len()..].to_string(),
                 name: name.map(|n| text_of(n, src.b).into_owned()),
                 node,
-                doc: if docs.is_empty() { None } else { Some(clean_doc_text(&doc_texts(&docs), &style, &sre)) },
+                doc: if docs.is_empty() { None } else { Some(clean_doc_text(&doc_texts(&docs), &style, sre)) },
                 parent: parent.map(|n| text_of(n, src.b).into_owned()),
             });
         } else if let Some((cn, node)) = rf {
@@ -807,7 +832,7 @@ fn build_symbols(cfg: &Cfg, src: &Src, root: Node, query: &Query) -> (Vec<Value>
         } else if !docs.is_empty() && name.is_none() {
             let start = docs.iter().map(|n| n.start_byte()).min().unwrap();
             let end = docs.iter().map(|n| n.end_byte()).max().unwrap();
-            standalone.push((start, end, clean_doc_text(&doc_texts(&docs), &style, &sre)));
+            standalone.push((start, end, clean_doc_text(&doc_texts(&docs), &style, sre)));
         }
     }
 
@@ -950,18 +975,13 @@ fn build_symbols(cfg: &Cfg, src: &Src, root: Node, query: &Query) -> (Vec<Value>
     let mut prev_end = 0usize;
     for i in idx {
         if !truthy(&defs[i].doc) {
-            let c = comment_above(src, defs[i].start, prev_end, &style, &sre);
+            let c = comment_above(src, defs[i].start, prev_end, &style, sre);
             defs[i].doc = if c.is_empty() { None } else { Some(c) };
         }
         prev_end = defs[i].end;
     }
 
-    let sig_re = SigRe {
-        ws: Regex::new(r"\s+").unwrap(),
-        open: Regex::new(r"([(\[]) ").unwrap(),
-        close: Regex::new(r",? ([)\]])").unwrap(),
-        tail: Regex::new(r"\s*[{:]\s*$").unwrap(),
-    };
+    let sig_re = sig_re();
     let symbols = defs
         .iter()
         .map(|d| {
@@ -976,7 +996,7 @@ fn build_symbols(cfg: &Cfg, src: &Src, root: Node, query: &Query) -> (Vec<Value>
             o.insert("end".into(), json!(src.u(d.end)));
             o.insert("lineStart".into(), json!(src.line_of(d.start)));
             o.insert("lineEnd".into(), json!(src.line_of(d.end)));
-            o.insert("signature".into(), json!(signature_of(src, d.content_start, d.node, &sig_re)));
+            o.insert("signature".into(), json!(signature_of(src, d.content_start, d.node, sig_re)));
             o.insert("doc".into(), json!(d.doc.clone().unwrap_or_default()));
             if is_exported(cfg.id, d.node, &d.name, d.parent.as_deref().filter(|s| !s.is_empty()), src.b) {
                 o.insert("exported".into(), json!(true));
@@ -1228,16 +1248,21 @@ pub fn languages_json() -> Value {
 
 fn is_secret(path: &str) -> bool {
     let p = path.replace('\\', "/");
-    thread_local! {
-        static RES: Vec<Regex> = [
+    static RES: OnceLock<Vec<Regex>> = OnceLock::new();
+    RES.get_or_init(|| {
+        [
             r"(?i)(^|/)\.env($|\.)",
             r"(?i)(^|/)\.(npmrc|netrc|pgpass|htpasswd)$",
             r"(?i)(^|/)(id_rsa|id_dsa|id_ecdsa|id_ed25519)(\.pub)?$",
             r"(?i)(^|/)(credentials|secrets?)(\.[\w-]+)?\.(json|ya?ml|ini|txt)$",
             r"(?i)\.(pem|key|p12|pfx|keystore|jks|license)$",
-        ].iter().map(|r| Regex::new(r).unwrap()).collect();
-    }
-    RES.with(|v| v.iter().any(|r| r.is_match(&p)))
+        ]
+        .iter()
+        .map(|r| Regex::new(r).unwrap())
+        .collect()
+    })
+    .iter()
+    .any(|r| r.is_match(&p))
 }
 
 /// parse.js#extract for a path whose language is handled by tree-sitter (any other path: Err).

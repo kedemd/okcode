@@ -9,7 +9,7 @@ changes the shape of `callers`, and the CLI is the native binary (some error tex
   `oc.workspace(id)` / `addWorkspace`.
 - **Close okcode before your okdb.** A host that passes its own okdb (`open({ db })`, `openStore`) awaits `ws.close()` /
   `oc.close()` before `db.close()`.
-- **Close and reset wait for calls in flight**, so they may wait up to 120 s behind an `ask` whose embedder is slow,
+- **Close and reset wait for calls in flight**, so they may wait up to 120 s behind an `ask` whose embedder is slow.
   A call-graph question that waits for another process's relink of the same store waits at most 10 s, and a close
   ends that wait, and its own relink, at the next chunk.
 - **Never await a close from a callback of the same workspace.** `ws.close()`, `oc.removeWorkspace(id)`,

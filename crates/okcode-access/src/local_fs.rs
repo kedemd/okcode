@@ -169,6 +169,9 @@ impl Access for LocalFs {
     fn kind(&self) -> &str {
         "localFs"
     }
+    fn local(&self) -> bool {
+        true
+    }
     fn dialect(&self) -> Dialect {
         Dialect::Posix
     }

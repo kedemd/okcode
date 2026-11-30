@@ -289,6 +289,12 @@ impl Okcode {
         self.lock().profiles.values().filter(|p| !p.needs_config && p.profile.is_some()).cloned().collect()
     }
 
+    /// The open stores building a missing content index (see `fts_build.rs`): a short-lived host (the CLI) waits for
+    /// them before it closes, or the index would be missing again at the next open.
+    pub fn urgent_builds(&self) -> Vec<Arc<Store>> {
+        self.lock().opened.values().filter_map(|o| o.opened.store.clone()).filter(|s| s.builder().urgent_active()).collect()
+    }
+
     fn open_snapshot(&self, id: &str) -> Option<OpenWs> {
         self.lock().opened.get(id).cloned()
     }
@@ -539,7 +545,7 @@ impl Okcode {
 
     fn open_one(&self, id: &str, access: Arc<dyn Access>, caps: Caps, options: &Value, fts: FtsMode) -> Result<Opened> {
         let profiles: Vec<Value> = self.usable_profiles().into_iter().filter_map(|p| p.profile).collect();
-        let store = Arc::new(Store::open(self.db.clone(), access.clone(), StoreOptions { id: id.to_string(), profiles, fts, log: self.log.clone() })?);
+        let store = Arc::new(Store::open(self.db.clone(), access.clone(), StoreOptions { id: id.to_string(), profiles, fts, log: self.log.clone(), defer_content: true })?);
         let ws = Workspace::open(id, access.clone(), caps, Some(store.clone()), merge_obj(&self.defaults, options))?;
         let opened = Opened { ws, store: Some(store) };
         self.lock().opened.insert(id.to_string(), OpenWs { opened: opened.clone(), access, caps, options: options.clone(), index: "full".into() });
@@ -786,7 +792,7 @@ impl Okcode {
             }
         };
         let st = entry.get("status").and_then(Value::as_str).unwrap_or("");
-        let building = entry.get("building") == Some(&json!(true)) || store.is_some_and(|s| s.builder().active());
+        let building = entry.get("building") == Some(&json!(true)) || store.is_some_and(|s| s.builder().active() || s.content_building());
         out["status"] = json!(match st {
             _ if building => "building",
             "" => "absent",
@@ -885,16 +891,20 @@ impl Okcode {
         };
         out["files"] = count(FILES);
         out["symbols"] = count(SYMBOLS);
-        let files_fts = self.fts_state(FILES, &env);
+        let mut files_fts = self.fts_state(FILES, &env);
+        // deferred until the initial scan is written, or being built by this process: not there yet, coming
+        if o.as_ref().and_then(|o| o.opened.store.as_ref()).is_some_and(|s| s.content_building()) && files_fts["status"] != "ready" {
+            files_fts = json!({ "status": "building", "lag": Value::Null, "error": Value::Null });
+        }
         let mode = match o.as_ref().and_then(|o| o.opened.store.as_ref()) {
             Some(s) => s.fts_mode.as_str(),
-            None => {
-                if files_fts["status"] == "absent" {
-                    "symbols"
-                } else {
-                    "full"
-                }
-            }
+            None => match self.db.call("env", Some(&env), "get", vec![json!(crate::store::META), json!("fts")]).ok().and_then(|v| v.get("mode").and_then(Value::as_str).map(String::from)).as_deref() {
+                Some("full") => "full",
+                Some("symbols") => "symbols",
+                // a store from before the mark
+                _ if files_fts["status"] == "absent" => "symbols",
+                _ => "full",
+            },
         };
         let tri = self.trigram_status(&env, o.as_ref().and_then(|o| o.opened.store.as_ref()));
         out["fts"] = json!({ "mode": mode, "symbols": self.fts_state(SYMBOLS, &env), "files": files_fts, "trigram": tri });

@@ -1390,10 +1390,13 @@ impl Workspace {
         }
         let truncated = off + results.len() < ranked.len();
         let next = if truncated { json!(off + results.len()) } else { Value::Null };
-        Ok(lk_arr(
-            results.into_iter().map(Value::Object).collect(),
-            vec![("total", json!(ranked.len())), ("offset", json!(off)), ("truncated", json!(truncated)), ("next", next)],
-        ))
+        let mut props = vec![("total", json!(ranked.len())), ("offset", json!(off)), ("truncated", json!(truncated)), ("next", next)];
+        // the content index is wanted but not built yet: the file-text eye was skipped (as ask() says)
+        if self.store.as_ref().is_some_and(|st| st.content_fts() && !st.content_ready()) {
+            props.push(("contentEyeSkipped", json!(true)));
+            props.push(("contentIndex", json!("building")));
+        }
+        Ok(lk_arr(results.into_iter().map(Value::Object).collect(), props))
     }
 
     pub fn files(&self, o: FilesOpts) -> Result<Value> {

@@ -602,6 +602,8 @@ pub fn drive_build_until(db: &DbHost, ty: &str, name: &str, env: &str, first: Op
     let at = || vec![json!(ty), json!(name), json!(env)];
     // OKCODE_FTS_STALL_MS: a shorter limit, for tests
     let stall = std::env::var("OKCODE_FTS_STALL_MS").ok().and_then(|v| v.parse().ok()).map_or(FTS_DEADLINE, Duration::from_millis);
+    // OKCODE_FTS_STEP_MS: a pause after each build step, for tests (writes and kills land during a build)
+    let step_pause = std::env::var("OKCODE_FTS_STEP_MS").ok().and_then(|v| v.parse().ok()).map(Duration::from_millis);
     let mut worked = Instant::now();
     let (mut stepping, mut scanned) = (first.is_none(), Value::Null);
     let mut clear = first.unwrap_or(Value::Bool(true));
@@ -646,6 +648,10 @@ pub fn drive_build_until(db: &DbHost, ty: &str, name: &str, env: &str, first: Op
         }
         if nap > 0 {
             parked_sleep(Duration::from_millis(nap));
+        }
+        if let Some(p) = step_pause {
+            parked_sleep(p);
+            worked = Instant::now();
         }
     }
 }

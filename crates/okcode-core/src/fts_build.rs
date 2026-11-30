@@ -3,6 +3,11 @@
 //! reads, keeps one build per index across processes and publishes READY only over a complete one (fts-trigram.md §16);
 //! this thread only steps it (`db::drive_build_until`), and gives up on `stop()` or 120 s without progress (okdb then
 //! rebuilds it itself, later). Nothing is asked of an index that is not READY.
+//!
+//! A FRESH store over the native local filesystem registers neither content index during its initial scan: both are
+//! built here once the scan is done (one bulk build is far cheaper than updating them file by file), and a content
+//! index found ABSENT at an open (that build interrupted) is rebuilt the same way. Those builds are `urgent`: they start
+//! at once, and a short-lived process (the CLI) waits for them before it closes.
 use crate::db::DbHost;
 use crate::store::{LogFn, FILES, META, TRI_NAME};
 use serde_json::{json, Value};
@@ -24,6 +29,8 @@ pub struct Builder {
     env: String,
     log: LogFn,
     stop: AtomicBool,
+    /// the running (or last) build is of a missing content index (see the module doc)
+    urgent: AtomicBool,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// when `usable` last answered true
     usable_at: Mutex<Option<Instant>>,
@@ -31,7 +38,7 @@ pub struct Builder {
 
 impl Builder {
     pub fn new(db: Arc<DbHost>, env: String, access: Arc<dyn okcode_analysis::access::Access>, log: LogFn) -> Arc<Builder> {
-        Arc::new(Builder { db, env, access, log, stop: AtomicBool::new(false), thread: Mutex::new(None), usable_at: Mutex::new(None) })
+        Arc::new(Builder { db, env, access, log, stop: AtomicBool::new(false), urgent: AtomicBool::new(false), thread: Mutex::new(None), usable_at: Mutex::new(None) })
     }
 
     /// fts.list's entry of `name` on FILES.
@@ -63,21 +70,35 @@ impl Builder {
         lock(&self.thread).as_ref().is_some_and(|h| !h.is_finished())
     }
 
+    /// An urgent build (of a missing content index) of ours is running.
+    pub fn urgent_active(&self) -> bool {
+        self.urgent.load(Ordering::SeqCst) && self.active()
+    }
+
     /// Build what is wanted and not READY, in the background: absent → `ensure`, broken → `reset`; one some process
-    /// is building (`building`) is left to it.
-    pub fn start(self: &Arc<Self>, wanted: Vec<(&'static str, Value)>) {
+    /// is building (`building`) is left to it. `urgent`: a missing content index, started at once (see the module doc).
+    pub fn start(self: &Arc<Self>, wanted: Vec<(&'static str, Value)>, urgent: bool) {
         let busy = |e: &Option<Value>| e.as_ref().is_some_and(|e| e.get("building") == Some(&Value::Bool(true)));
         let wanted: Vec<_> = wanted.into_iter().filter(|(n, _)| !self.ready(n) && !busy(&self.entry(n))).collect();
         let mut t = lock(&self.thread);
+        // a finished build's handle does not block the next one
+        if t.as_ref().is_some_and(|h| h.is_finished()) {
+            if let Some(h) = t.take() {
+                let _ = h.join();
+            }
+        }
         if wanted.is_empty() || t.is_some() || self.stop.load(Ordering::SeqCst) {
             return;
         }
+        self.urgent.store(urgent, Ordering::SeqCst);
         let me = self.clone();
         *t = std::thread::Builder::new()
             .name("okcode-fts-build".into())
             .spawn(move || {
                 let stop = || me.stop.load(Ordering::SeqCst);
-                std::thread::sleep(START_DELAY);
+                if !urgent {
+                    std::thread::sleep(START_DELAY);
+                }
                 for (name, config) in wanted {
                     if stop() {
                         return;
@@ -111,6 +132,13 @@ impl Builder {
             .ok();
     }
 
+    /// Ask a build to stop at its next step, without waiting for it (close(), before it waits for the calls in flight:
+    /// a sync waiting for the build then returns).
+    pub fn halt(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        crate::store::purge_reads(&self.access);
+    }
+
     /// Stop a build and wait until it let go of the db (not on the JS thread of an attached instance: the build may be
     /// waiting for it).
     pub fn stop(&self) {
@@ -127,10 +155,14 @@ impl Builder {
         }
     }
 
-    /// Wait for the background build (the CLI's `sync`).
+    /// Wait for the background build (an explicit sync or flush; the CLI). Never on the JS thread of an attached
+    /// instance: the build may be waiting for it.
     pub fn wait(&self) {
+        if self.db.on_js_thread() {
+            return;
+        }
         while self.active() {
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 

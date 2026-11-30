@@ -541,6 +541,9 @@ impl Access for Watched {
     fn kind(&self) -> &str {
         self.inner.kind()
     }
+    fn local(&self) -> bool {
+        self.inner.local()
+    }
     fn dialect(&self) -> Dialect {
         self.inner.dialect()
     }

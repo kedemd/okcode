@@ -32,6 +32,13 @@ changes the shape of `callers`, and the CLI is the native binary (some error tex
   the same store waits up to 10 s, then rejects with `OKCODE_BUSY` (naming that process). Retry it.
 - **grep's trigram index** needs an okdb whose builds park (`capabilities().buildParks`; 3.3.1 does not: grep works as
   before). With one it is built once in the background after the first open; see the CHANGELOG for its time cost.
+- **A new workspace's file-text indexes come after its first scan.** On a fresh store over `localFs` (okdb with
+  `buildParks`) the word index and `tri` are built in one go once the initial scan is written, in the background:
+  `addWorkspace` returns without them. Meanwhile grep scans (same answers), `find`/`ask` set `contentEyeSkipped` with
+  `contentIndex: 'building'`, and `status()` says `building`. `ws.sync()` and `ws.flush()` wait for the build; so does
+  the CLI (`okcode sync`, and any command that started one, after printing its answer). A missing word index over
+  existing rows (an interrupted build, `fts: 'symbols'` → `'full'`) is rebuilt the same way instead of at the open.
+  Remote facades (shell, JS) keep building them as the files are written.
 - **`includeAmbiguous`** (callers) lists name-only callers as their own group (`nameOnly`) instead of mixing them into
   `callers`; PHP callers bound by a unique name are in `uniqueName`, functions passed as values in `valueReferences`.
 

@@ -86,7 +86,7 @@ impl Workspace {
             "refresh" => self.refresh(o::<RefreshOpts>(args, 0)?),
             "scanWarnings" => Ok(self.scan_warnings()),
             "sync" => self.sync(o::<SyncOpts>(args, 0)?),
-            "flush" => self.flush(),
+            "flush" => self.flush_explicit(),
             "structure" => self.structure(o::<StructureOpts>(args, 0)?),
             "packages" => self.packages(o::<PackagesOpts>(args, 0)?),
             "package" => self.package(&s(args, 0)),

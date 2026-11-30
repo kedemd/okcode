@@ -106,6 +106,15 @@ pub struct Session {
 
 impl Session {
     pub fn close(&self) {
+        // A missing content index being built (a fresh store's, after its first scan): finished before this process
+        // ends (the answer is already out), or the next run would find it missing again.
+        let building = self.oc.urgent_builds();
+        if !building.is_empty() {
+            eprintln!("# content index: building");
+            for st in building {
+                st.wait_content();
+            }
+        }
         let _ = self.oc.close();
         let _ = self.db.close();
     }

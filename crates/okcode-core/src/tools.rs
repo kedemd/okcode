@@ -1015,7 +1015,15 @@ impl<'a> Cx<'a> {
             self.id(),
             rows.join("\n"),
             if truthy(get(h.props, "truncated")) { format!("\n  [top {} match(es) — raise limit to search deeper]", h.items.len()) } else { String::new() },
-            if truthy(get(h.props, "contentEyeSkipped")) { format!("\n  [{} is indexed fts: symbols — no file-text eye; names/doc/meaning only]", self.id()) } else { String::new() },
+            if truthy(get(h.props, "contentEyeSkipped")) {
+                if get(h.props, "contentIndex").as_str() == Some("building") {
+                    format!("\n  [{}'s file-text index is still being built — no file-text eye yet; names/doc/meaning only]", self.id())
+                } else {
+                    format!("\n  [{} is indexed fts: symbols — no file-text eye; names/doc/meaning only]", self.id())
+                }
+            } else {
+                String::new()
+            },
             if truthy(building) {
                 let n = |k: &str| building.get(k).and_then(Value::as_u64).unwrap_or(0);
                 format!(

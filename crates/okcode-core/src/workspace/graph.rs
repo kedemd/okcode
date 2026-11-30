@@ -716,9 +716,12 @@ impl Workspace {
         let mut props = Map::new();
         props.insert("topK".into(), json!(true));
         props.insert("truncated".into(), json!(total > limit));
-        // fts: 'symbols' drops the content index: say so, not silently.
+        // fts: 'symbols' drops the content index, and it is not there until it is built: say so, not silently.
         if !store.content_fts() {
             props.insert("contentEyeSkipped".into(), json!(true));
+        } else if !store.content_ready() {
+            props.insert("contentEyeSkipped".into(), json!(true));
+            props.insert("contentIndex".into(), json!("building"));
         }
         // Vectors are embedded in the background: a workspace asked before they caught up gets a
         // mostly (or wholly) lexical answer, and must be able to tell.

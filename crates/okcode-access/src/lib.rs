@@ -158,6 +158,11 @@ fn unsupported<T>(what: &str) -> Result<T, String> {
 
 pub trait Access: Send + Sync {
     fn kind(&self) -> &str;
+    /// okcode's own native local-filesystem facade (reads are local and cheap; not a JS or shell facade, whatever
+    /// `kind` such a one reports).
+    fn local(&self) -> bool {
+        false
+    }
     fn dialect(&self) -> Dialect;
     fn root(&self) -> Option<&str>;
     /// Lexical path check in this facade's dialect; returns the cleaned path.

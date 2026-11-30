@@ -121,7 +121,9 @@ describe('content index builds over an existing store', () => {
         await a.close();
         const b = await open(c, {}, { fts: 'full' });
         try {
-            assert.equal(b.list().find((x) => x.name === 'text').status, 'ready', 'waited for, as before');
+            // built in the background (no longer at the open); an explicit flush waits for it
+            await b.ws.flush();
+            assert.equal(b.list().find((x) => x.name === 'text').status, 'ready', 'waited for by flush()');
             if (!['unsupported', undefined].includes((await b.state()).status)) await until(() => b.ws.store.contentTri, 'tri ready');
             // text and tri each read the corpus once (an okdb that does not park re-reads: not counted there)
             const s = b.sum();
@@ -377,9 +379,10 @@ describe('content index builds over an existing store', () => {
         await a.close();
         const o = { fts: 'full', options: { trigram: false } };
         const ctl = { omit: /d12\/f12\.js$/ };
-        const b = await open(c, ctl, o); // builds `text` over the rows; the facade leaves one file out
+        const b = await open(c, ctl, o); // builds `text` over the rows (in the background); the facade leaves one file out
         const q = ['handler_12(', { ...G, caseSensitive: true }];
         try {
+            await b.ws.flush(); // waits for the build
             ctl.omit = null;
             assert.ok(b.ws.store.contentCandidates('.identifier;').has('d12/f12.js'));
             assert.deepEqual((await b.ws.grep('request.identifier;', { ...G, caseSensitive: true })).counts.length, 300);

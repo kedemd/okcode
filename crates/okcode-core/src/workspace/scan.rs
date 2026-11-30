@@ -1290,18 +1290,34 @@ impl Workspace {
         drop(guard);
         let result = result?;
         // An open or a sync is an explicit sync point: its results are persisted before it returns.
-        if self.store.is_some() {
+        if let Some(st) = &self.store {
             self.flush()?;
+            // a fresh store's content indexes, deferred until this scan was written, are built now (in the background)
+            st.scan_done();
         }
         Ok(result)
     }
 
+    /// sync(): the walk, written, and the content indexes caught up (a build of them waited for: read-your-writes).
     pub fn sync(&self, o: SyncOpts) -> Result<Value> {
-        self.refresh(RefreshOpts { sync: true, rehash: o.force, ..Default::default() })
+        let r = self.refresh(RefreshOpts { sync: true, rehash: o.force, ..Default::default() })?;
+        if let Some(st) = &self.store {
+            st.wait_content();
+        }
+        Ok(r)
     }
 
     pub fn flush(&self) -> Result<Value> {
         self.do_flush()
+    }
+
+    /// The API's flush(): written, and the content indexes caught up (as `sync`).
+    pub fn flush_explicit(&self) -> Result<Value> {
+        let r = self.do_flush()?;
+        if let Some(st) = &self.store {
+            st.wait_content();
+        }
+        Ok(r)
     }
 
     /// scanWarnings() → `[{ file, reason }]`
@@ -1362,6 +1378,10 @@ impl Workspace {
         // Before the gate waits for the calls in flight: a question settling the call graph (or the background
         // relink step holding a gate guard) stops at its next chunk instead of running to the end.
         self.halt_relink();
+        // and a content-index build stops at its next step (a sync waiting for it returns)
+        if let Some(st) = &self.store {
+            st.builder().halt();
+        }
         self.gate.close(|| self.close_now()).unwrap_or(Ok(Value::Null))
     }
 

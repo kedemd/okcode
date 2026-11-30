@@ -19,6 +19,15 @@ created outside okcode are seen without a sync, and the first call-graph query a
   held for up to 0.2 s (django) and 0.9 s (vscode, 400 MB) by single okdb steps of the build. The store grew by
   15 MB (django), 106 MB (vscode) and 144 MB (400 MB of text).
 - A build needs a process that stays: a short CLI command never starts one; `okcode sync` waits for it.
+- A fresh store over the native `localFs` builds its content indexes (word and `tri`) after the initial scan, in one
+  bulk build, instead of updating them file by file during it; a missing word index over existing rows is built the
+  same way in the background instead of at the open. `sync()` / `flush()` wait for the build (read-your-writes); the
+  CLI waits for one it started before it exits. Meanwhile grep scans, `find` / `ask` mark `contentEyeSkipped` with
+  `contentIndex: 'building'`, and `status()` says `building`. Remote facades keep the live path. django, fresh
+  `okcode sync` (load 10–15 on 8 cores): 28.8 → 21.6 s CPU, 52.7 → 27.5 s wall; fdatasyncs 1858 → 856; bytes written
+  1.57 → 0.60 GB.
+- The store records its fts mode, so a `status` that does not open the store reports it right while a content index is
+  missing.
 - `status()`: `workspaces[].fts.trigram` = `{ kind, status, reason? }` (`ready` | `building` | `pending` | `error` |
   `absent` | `unsupported`). grep's `via: 'trigram'` now means the trigram index took part in the answer.
 - Downgrade: an okcode without trigram support opens the store as before. Its okdb does not know `tri` as a trigram

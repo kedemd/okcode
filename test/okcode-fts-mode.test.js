@@ -77,6 +77,7 @@ describe('fts: symbols', () => {
         try {
             // full -> symbols: an existing content index is dropped.
             let ws = await oc.addWorkspace('switcher', { access: localFs(root), fts: 'full' });
+            await ws.flush(); // a fresh store builds its content indexes after the initial scan; flush waits for them
             let s = await oc.status('switcher');
             assert.equal(s.workspaces[0].fts.mode, 'full');
             assert.equal(s.workspaces[0].fts.files.status, 'ready');
@@ -90,6 +91,7 @@ describe('fts: symbols', () => {
 
             // symbols -> full: it is built back.
             ws = await oc.addWorkspace('switcher', { access: localFs(root), fts: 'full' });
+            await ws.flush(); // built in the background over the existing rows; flush waits for it
             s = await oc.status('switcher');
             assert.equal(s.workspaces[0].fts.mode, 'full');
             assert.equal(s.workspaces[0].fts.files.status, 'ready');

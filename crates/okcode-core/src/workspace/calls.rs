@@ -692,13 +692,14 @@ fn import_rows(rel: &str, edges: &[Edge]) -> Vec<Value> {
 // ── what a file's imports could name ─────────────────────────────────────
 //
 // An import is resolved against the files there are; when one appears or goes, the importers whose
-// specifiers could name it must be found without reading every file. Each file stores, per distinct key,
-// a `want` row (`name` = `\w:KEY`):
-//   `p:PATH`  a relative specifier, joined to the importer's directory (JS/TS, PHP literal includes)
-//   `b:STEM`  the last name of any other specifier (packages, tsconfig paths, Python modules and the names
-//             a `from` import may take as submodules, anchored PHP includes): a superset, by stem
-// A file is found by the keys `keys_of_file` derives from its path (with and without extension, its
-// directory for an index file, the emitted name of a TypeScript source).
+// resolution could pick it must be found without reading every file. The edge resolver records every path
+// a file's resolution probes, found or not (`EdgeResolver::resolve_probed`): those are the only files whose
+// coming or going can change that file's edges (configs apart, see `config_of`). Each is stored as a `want`
+// row (`name` = `\\w:KEY`), KEY = `key_of_path`: the path without a source extension and without a last
+// `index` / `__init__` / `mod` (so the several spellings one specifier probes are one row), or `d:DIR` for a
+// Go package directory. A file is found by the same key of its own path.
+
+// A Java / C# import probes the type, package or namespace it names (`ty:`), an okjs tag its component (`tag:`).
 
 const JS_EXT: &[&str] = &[".d.ts", ".d.mts", ".d.cts", ".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", ".jsx"];
 
@@ -720,95 +721,41 @@ fn norm_rel(dir: &str, spec: &str) -> String {
     }
     out.join("/")
 }
-fn stem(name: &str) -> &str {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    for e in JS_EXT.iter().chain(&[".py", ".php", ".phtml", ".json"]) {
-        if let Some(s) = base.strip_suffix(e) {
-            return s;
+
+fn key_of_path(p: &str) -> String {
+    if let Some(d) = p.strip_prefix("dir:") {
+        return format!("d:{d}");
+    }
+    if p.starts_with("ty:") || p.starts_with("tag:") {
+        return p.to_string();
+    }
+    let mut s = p;
+    for e in JS_EXT.iter().chain(&[".py", ".php", ".phtml", ".rs"]) {
+        if let Some(x) = s.strip_suffix(e) {
+            s = x;
+            break;
         }
     }
-    base
+    for last in ["index", "__init__", "mod"] {
+        if s == last {
+            s = "";
+        } else if let Some(x) = s.strip_suffix(&format!("/{last}")) {
+            s = x;
+        }
+    }
+    format!("p:{s}")
 }
 
-fn want_rows(rel: &str, lang: &str, imports: &[okcode_analysis::edges::edges::Import]) -> Vec<Value> {
-    let dir = rel.rsplit_once('/').map_or("", |x| x.0);
-    let mut keys: std::collections::BTreeSet<String> = Default::default();
-    for i in imports {
-        let Some(from) = i.from.as_deref() else { continue };
-        let kind = i.kind.as_deref().unwrap_or("");
-        match lang {
-            "javascript" | "typescript" if !matches!(kind, "component" | "component-tag") => {
-                if from.starts_with('.') || from.starts_with('/') {
-                    keys.insert(format!("p:{}", norm_rel(dir, from)));
-                } else {
-                    keys.insert(format!("b:{}", stem(from.trim_end_matches('/'))));
-                }
-            }
-            "python" => {
-                let m = from.trim_start_matches('.');
-                match m.rsplit('.').next().filter(|x| !x.is_empty()) {
-                    Some(last) => keys.insert(format!("b:{last}")),
-                    // `from . import x`: the package itself
-                    None => keys.insert(format!("b:{}", dir.rsplit('/').next().unwrap_or(""))),
-                };
-                for n in i.names.iter().flatten().filter_map(|n| n.imported.as_deref()) {
-                    keys.insert(format!("b:{n}"));
-                }
-            }
-            // a directory above holding the same path makes the include ambiguous
-            "php" if kind == "require" => {
-                let mut d = dir.to_string();
-                loop {
-                    keys.insert(format!("p:{}", norm_rel(&d, from)));
-                    if d.is_empty() {
-                        break;
-                    }
-                    d = d.rsplit_once('/').map_or(String::new(), |x| x.0.to_string());
-                }
-            }
-            "c" | "cpp" if kind == "include" => {
-                keys.insert(format!("p:{}", norm_rel(dir, from)));
-                keys.insert(format!("p:{}", norm_rel("", from)));
-                keys.insert(format!("b:{}", stem(from)));
-            }
-            "c" | "cpp" if kind == "sysinclude" => {
-                keys.insert(format!("b:{}", stem(from.trim_start_matches('<').trim_end_matches('>'))));
-            }
-            "go" => {
-                keys.insert(format!("b:{}", from.rsplit('/').next().unwrap_or(from)));
-            }
-            "php" if kind == "requiredir" => {
-                keys.insert(format!("b:{}", stem(from)));
-            }
-            _ => {}
-        }
-    }
+fn want_rows(rel: &str, probes: &[String]) -> Vec<Value> {
+    let keys: std::collections::BTreeSet<String> = probes.iter().map(|p| key_of_path(p)).collect();
     keys.into_iter().map(|k| json!({ "kind": "want", "file": rel, "line": 0, "name": format!("\\w:{k}") })).collect()
 }
 
-/// The keys under which importers that could name `rel` are found.
+/// The keys under which the files whose resolution probed `rel` are found.
 fn keys_of_file(rel: &str) -> Vec<String> {
-    let mut out = vec![format!("p:{rel}")];
-    let (dir, base) = rel.rsplit_once('/').unwrap_or(("", rel));
-    let s = stem(base);
-    if s != base {
-        let bare = format!("{}{s}", if dir.is_empty() { String::new() } else { format!("{dir}/") });
-        out.push(format!("p:{bare}"));
-        // TypeScript ESM names the emitted file
-        if JS_EXT.iter().any(|e| base.ends_with(e)) {
-            for e in [".js", ".mjs", ".cjs", ".jsx"] {
-                out.push(format!("p:{bare}{e}"));
-            }
-        }
-    }
-    out.push(format!("b:{s}"));
-    // a Go package is its directory
-    if base.ends_with(".go") {
-        out.push(format!("b:{}", dir.rsplit('/').next().unwrap_or("")));
-    }
-    if matches!(s, "index" | "__init__" | "mod") {
-        out.push(format!("p:{dir}"));
-        out.push(format!("b:{}", dir.rsplit('/').next().unwrap_or("")));
+    let mut out = vec![key_of_path(rel)];
+    if rel.ends_with(".go") {
+        out.push(format!("d:{}", rel.rsplit_once('/').map_or(".", |x| x.0)));
     }
     out
 }
@@ -841,40 +788,10 @@ fn config_digest(rel: &str, text: &str) -> String {
     }
 }
 
-/// Python source roots made by package markers (`__init__.py` chains), in the order the edge resolver
-/// tries them (files in index order).
-fn init_roots<'a>(rels: impl Iterator<Item = &'a str>) -> Vec<String> {
-    let parent = |p: &str| p.rsplit_once('/').map_or(String::new(), |x| x.0.to_string());
-    let mut dirs: indexmap::IndexSet<String> = indexmap::IndexSet::new();
-    for r in rels.filter(|r| r.rsplit('/').next() == Some("__init__.py")) {
-        dirs.insert(parent(r));
-    }
-    let mut out: indexmap::IndexSet<String> = indexmap::IndexSet::new();
-    for d in &dirs {
-        let mut at = d.clone();
-        while !at.is_empty() && dirs.contains(&parent(&at)) {
-            at = parent(&at);
-        }
-        out.insert(parent(&at));
-    }
-    out.into_iter().collect()
-}
-
-/// tsconfig `paths` entries without a `*`, as (the alias, the path its target names), per tsconfig.
-fn exact_aliases(rel: &str, text: &str) -> Vec<(String, String)> {
-    let Some(v) = tsconfig(text) else { return Vec::new() };
-    let dir = rel.rsplit_once('/').map_or("", |x| x.0);
-    let base = v["compilerOptions"]["baseUrl"].as_str().map_or(dir.to_string(), |b| norm_rel(dir, b));
-    let mut out = Vec::new();
-    for (alias, targets) in v["compilerOptions"]["paths"].as_object().into_iter().flatten() {
-        if alias.contains('*') {
-            continue;
-        }
-        for t in targets.as_array().into_iter().flatten().filter_map(Value::as_str) {
-            out.push((alias.clone(), norm_rel(&base, t)));
-        }
-    }
-    out
+/// A Rust file's `mod x;` lines, as they are kept in its `names` row.
+fn rust_mods(f: &FileRecord) -> std::collections::BTreeSet<String> {
+    let row = super::graph::file_row(f);
+    row.imports.iter().filter(|i| i.kind.as_deref() == Some("modpath")).flat_map(|i| i.names.iter().flatten()).filter_map(|n| n.local.as_ref()).map(|n| format!("mod {n}")).collect()
 }
 
 /// The sync's own row: what the link table can be trusted for.
@@ -1016,7 +933,7 @@ impl Workspace {
 
 /// What a file's rows were resolved FROM: its bytes and the analyser that read them (an analyser
 /// upgrade re-parses without changing the hash, and must re-resolve), plus this resolver's version.
-const RESOLVER_VERSION: &str = "r13";
+const RESOLVER_VERSION: &str = "r14";
 
 /// A doc → code row (docs_links.rs), kept in the same table as the call rows.
 pub(crate) fn is_mention(r: &Value) -> bool {
@@ -1222,15 +1139,27 @@ fn sync_chunk() -> usize {
 
 /// Held while the link table is written. None: no lock file can be made there (then only this process's own
 /// lock holds).
-fn sync_lock(store: &crate::store::Store) -> Result<Option<std::fs::File>> {
+fn sync_lock(store: &crate::store::Store, what: &str, closing: &dyn Fn() -> bool) -> Result<Option<std::fs::File>> {
+    use std::io::{Read, Seek, Write};
     let path = store.db_path().join(format!("{}.links.lock", store.env_name));
-    let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path) else { return Ok(None) };
+    let Ok(mut f) = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path) else { return Ok(None) };
+    let max = std::env::var("OKCODE_TEST_LOCK_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000u128);
     let t = std::time::Instant::now();
     loop {
         match f.try_lock() {
-            Ok(()) => return Ok(Some(f)),
-            Err(std::fs::TryLockError::WouldBlock) if t.elapsed().as_secs() < 600 => std::thread::sleep(std::time::Duration::from_millis(20)),
-            Err(std::fs::TryLockError::WouldBlock) => return Err(Error::msg("another process has been resolving this workspace's calls for 10 minutes")),
+            Ok(()) => {
+                // who holds it and for what, for the one that waits (best effort)
+                let _ = f.set_len(0).and_then(|_| f.rewind()).and_then(|_| f.write_all(format!("process {}: {what}", std::process::id()).as_bytes()));
+                return Ok(Some(f));
+            }
+            Err(std::fs::TryLockError::WouldBlock) if closing() => return Err(Error::code("OKCODE_CLOSED", "the workspace was closed while it waited for another process to finish its call graph")),
+            Err(std::fs::TryLockError::WouldBlock) if t.elapsed().as_millis() < max => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let mut who = String::new();
+                let _ = f.rewind().and_then(|_| f.read_to_string(&mut who));
+                let who = if who.is_empty() { "another process".to_string() } else { who };
+                return Err(Error::code("OKCODE_BUSY", format!("the call graph of this workspace is being brought up to date by another process ({who}); waited {:.0} s for it, try again", max as f64 / 1000.0)));
+            }
             Err(_) => return Ok(None),
         }
     }
@@ -1246,6 +1175,12 @@ fn sig_of(f: &FileRecord) -> String {
         h.update([2]);
         h.update(i.get("names").map(Value::to_string).unwrap_or_default().as_bytes());
         h.update([3]);
+    }
+    if f.lang == "rust" {
+        for m in rust_mods(f) {
+            h.update(m.as_bytes());
+            h.update([4]);
+        }
     }
     for s in f.symbols.iter() {
         h.update(sym_path(s).as_bytes());
@@ -1360,7 +1295,8 @@ impl Workspace {
                 return Ok(json!({ "resolved": 0, "pending": 0 }));
             }
         }
-        let _all = sync_lock(&store)?;
+        let what = if store.callfiles()?.is_empty() { "first build of the call graph" } else { "updating the call graph" };
+        let _all = sync_lock(&store, what, &|| self.closing())?;
         let mut done = store.callfiles()?;
         let st = State::of(&done);
         // what every PHP file being resolved declares (filled below, before any is resolved)
@@ -1489,29 +1425,32 @@ impl Workspace {
                     }
                 }
             };
-            let js_came = came.iter().any(|r| matches!(okcode_analysis::lang_of(r), "javascript" | "typescript"));
-            let mut aliases: Vec<(String, String)> = Vec::new();
             let mut reached: indexmap::IndexSet<String> = indexmap::IndexSet::new();
-            if js_came && !ts_files.is_empty() {
-                text(&ts_files, &mut texts);
-                for t in &ts_files {
-                    aliases.extend(texts.get(t).map(|x| exact_aliases(t, x)).unwrap_or_default());
+            let mut keys: std::collections::BTreeSet<String> = came.iter().flat_map(|r| keys_of_file(r)).collect();
+            {
+                let ix = self.read_ix();
+                // types, packages, namespaces and components a file offers now (what it offered before is
+                // found through the rows targeting it)
+                for f in moved.iter().filter_map(|r| ix.files.get(r)) {
+                    keys.extend(okcode_analysis::edges::edges::symbol_probes(&super::graph::file_row(f)).iter().map(|p| key_of_path(p)));
                 }
             }
-            for rel in &came {
-                let mut keys = keys_of_file(rel);
-                // an exact tsconfig alias naming this file: importers wrote the alias
-                let bare = |p: &str| JS_EXT.iter().find_map(|e| p.strip_suffix(e)).unwrap_or(p).to_string();
-                for (alias, target) in &aliases {
-                    let b = bare(rel);
-                    if *rel == target || b == bare(target) || b == format!("{target}/index") {
-                        keys.push(format!("b:{}", stem(alias)));
-                    }
+            // a Rust file whose `mod` lines changed: what hangs under it moved in or out of its crate
+            for rel in moved.iter().filter(|r| r.ends_with(".rs")) {
+                let old: Option<std::collections::BTreeSet<String>> = store
+                    .calls_where("name", &format!("\\n:{rel}"), None)?
+                    .0
+                    .iter()
+                    .find(|r| is_kind(r, "names"))
+                    .map(|r| r["d"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).filter(|n| n.starts_with("mod ")).map(String::from).collect());
+                let new = self.read_ix().files.get(rel).map(rust_mods).unwrap_or_default();
+                if old.map_or(true, |o| o != new) {
+                    keys.extend(keys_of_file(rel));
                 }
-                for k in keys {
-                    let (rows, _) = store.calls_where("name", &format!("\\w:{k}"), None)?;
-                    reached.extend(files_of(&rows, Some("want")));
-                }
+            }
+            for k in keys {
+                let (rows, _) = store.calls_where("name", &format!("\\w:{k}"), None)?;
+                reached.extend(files_of(&rows, Some("want")));
             }
             extra.extend(reached.iter().cloned());
             // A file re-resolved because its imports may name another file now, or one that changed: if it
@@ -1568,13 +1507,23 @@ impl Workspace {
                     scopes.push((langs, None));
                 }
             }
-            // A package marker that came or went: only when it moves the source roots.
-            if came.iter().any(|r| r.rsplit('/').next() == Some("__init__.py")) {
+            // What resolution reads of the set of files: Python source roots, C include directories.
+            if !came.is_empty() {
                 let ix = self.read_ix();
-                let now = init_roots(ix.files.keys().map(String::as_str));
-                let was = init_roots(ix.files.keys().map(String::as_str).filter(|r| !came.iter().any(|c| c == r)).chain(removed.iter().map(String::as_str)));
-                if now != was {
+                let new: HashSet<&str> = came.iter().map(|r| r.as_str()).collect();
+                let now: Vec<&str> = ix.files.keys().map(String::as_str).collect();
+                let mut was: Vec<&str> = now.iter().copied().filter(|r| !new.contains(r)).chain(removed.iter().map(String::as_str)).collect();
+                // (index order is path order but for what this process added: compare in path order)
+                let mut now = now;
+                now.sort_unstable();
+                was.sort_unstable();
+                was.dedup();
+                let (a, b) = (okcode_analysis::edges::edges::set_roots(&was), okcode_analysis::edges::edges::set_roots(&now));
+                if a.0 != b.0 {
                     scopes.push((&["python"], None));
+                }
+                if a.1 != b.1 {
+                    scopes.push((&["c", "cpp"], None));
                 }
             }
             if !scopes.is_empty() {
@@ -1706,7 +1655,10 @@ impl Workspace {
         // The resolver's context keeps Rust files' imports (their `mod` lines map modules): load just those.
         let rust: Vec<String> = self.read_ix().files.values().filter(|f| f.lang == "rust").map(|f| f.rel.clone()).collect();
         self.ensure_file_deps(&rust)?;
-        let lite: Vec<FileRow> = self.read_ix().files.values().map(super::graph::file_row_lite).collect();
+        // In path order: where the order of files decides (Python roots, a type defined twice), a file this
+        // process just added must count as it will in the next one.
+        let mut lite: Vec<FileRow> = self.read_ix().files.values().map(super::graph::file_row_lite).collect();
+        lite.sort_by(|a, b| a.rel.cmp(&b.rel));
         let resolver = EdgeResolver::new(&lite, &EdgeAccess(self.access.clone()));
         ph.push(("resolver", lap()));
         // "Does anything here define this name?" — the store's symbol-name index, each name asked once.
@@ -1727,6 +1679,8 @@ impl Workspace {
         };
         // Resolved edges, kept across chunks (hub files are imported by nearly every chunk), bounded.
         let mut edge_cache: HashMap<String, Vec<Edge>> = HashMap::new();
+        // what each of those resolutions probed (its `want` rows)
+        let mut probe_cache: HashMap<String, Vec<String>> = HashMap::new();
         // What each file certainly exports as a function (read once per file that a value comes from).
         let mut exports: HashMap<String, HashMap<String, String>> = HashMap::new();
         let first_build = done.is_empty();
@@ -1766,6 +1720,7 @@ impl Workspace {
                 // (each chunk file resolved once, here; the pass below reads it from the cache)
                 if edge_cache.len() > 8192 {
                     edge_cache.clear();
+                    probe_cache.clear();
                 }
                 let mut hop: Vec<String> = Vec::new();
                 {
@@ -1777,9 +1732,10 @@ impl Workspace {
                             continue;
                         }
                         if let Some(f) = ix.files.get(r) {
-                            let e = resolver.resolve(&super::graph::file_row(f), &lite);
+                            let (e, probes) = resolver.resolve_probed(&super::graph::file_row(f), &lite);
                             hop.extend(e.iter().map(|x| x.to.clone()).filter(|t| !t.is_empty()));
                             edge_cache.insert(r.clone(), e);
+                            probe_cache.insert(r.clone(), probes);
                         }
                     }
                 }
@@ -1805,8 +1761,9 @@ impl Workspace {
                     if let Some(e) = edge_cache.get(rel) {
                         edges.insert(rel.to_string(), e.clone());
                     } else if let Some(f) = ix.files.get(rel) {
-                        let e = resolver.resolve(&super::graph::file_row(f), &lite);
+                        let (e, probes) = resolver.resolve_probed(&super::graph::file_row(f), &lite);
                         edge_cache.insert(rel.to_string(), e.clone());
+                        probe_cache.insert(rel.to_string(), probes);
                         edges.insert(rel.to_string(), e);
                     }
                 };
@@ -1864,12 +1821,13 @@ impl Workspace {
                         };
                         let mut rows = ctx.rows_of(f, refs);
                         rows.extend(import_rows(rel, edges.get(rel).map(Vec::as_slice).unwrap_or(&[])));
-                        rows.extend(want_rows(rel, &f.lang, &super::graph::file_row(f).imports));
+                        rows.extend(want_rows(rel, probe_cache.get(rel).map(Vec::as_slice).unwrap_or(&[])));
                         if let Some(t) = cfg_texts.get(rel.as_str()) {
                             rows.push(json!({ "kind": "cfg", "file": rel, "line": 0, "name": format!("\\c:{rel}"), "d": config_digest(rel, t) }));
                         }
                         if NAMED.contains(&f.lang.as_str()) {
-                            let mut n: Vec<&str> = f.symbols.iter().filter_map(|s| s.name()).collect();
+                            let mods = rust_mods(f);
+                            let mut n: Vec<&str> = f.symbols.iter().filter_map(|s| s.name()).chain(mods.iter().map(String::as_str)).collect();
                             n.sort();
                             n.dedup();
                             rows.push(json!({ "kind": "names", "file": rel, "line": 0, "name": format!("\\n:{rel}"), "d": n }));

@@ -196,6 +196,13 @@ describe('relinking imports, cost', () => {
 
 // The reviewer's cases: each is a workspace, a change, and the questions whose answers must equal a fresh build's.
 const CASES = {
+    go_root_package: [{ 'go.mod': 'module ex.com/m\n', 'cmd/main.go': 'package main\nimport "ex.com/m"\nfunc main() { m.Root() }\n' }, { 'root.go': 'package m\nfunc Root() {}\n' }, [['importers', 'root.go'], ['callers', 'Root']]],
+    py_parent_package: [{ 'p/q/a.py': 'from .. import x\n\ndef a():\n    x()\n', 'p/q/__init__.py': '' }, { 'p/__init__.py': 'def x():\n    pass\n' }, [['importers', 'p/__init__.py'], ['callers', 'x']]],
+    tsconfig_star_inside: [{ 'tsconfig.json': '{ "compilerOptions": { "baseUrl": ".", "paths": { "@org/*": ["libs/*/src/index.ts"], "~/*": ["pkgs/*/src"] } } }\n', 'app.ts': "import { m } from '@org/one';\nimport { n } from '~/two';\nexport function app() { m(); n(); }\n" }, { 'libs/one/src/index.ts': 'export function m() {}\n', 'pkgs/two/src/index.ts': 'export function n() {}\n' }, [['callers', 'm'], ['callers', 'n'], ['importers', 'libs/one/src/index.ts'], ['importers', 'pkgs/two/src/index.ts']]],
+    rust_mod_appears: [{ 'src/lib.rs': 'mod util;\nuse crate::util::f;\npub fn g() { f(); }\n', 'src/z.rs': 'use crate::util::f;\npub fn z() { f(); }\n' }, { 'src/util.rs': 'pub fn f() {}\n' }, [['importers', 'src/util.rs'], ['callers', 'f']]],
+    rust_mod_line_added: [{ 'src/lib.rs': 'mod util;\n', 'src/util.rs': 'pub fn f() {}\n', 'src/z.rs': 'use crate::util::f;\npub fn z() { f(); }\n', 'src/z/deep.rs': 'use crate::util::f;\npub fn deep() { f(); }\n' }, { 'src/lib.rs': 'mod util;\nmod z;\n', 'src/z.rs': 'mod deep;\nuse crate::util::f;\npub fn z() { f(); }\n' }, [['importers', 'src/util.rs'], ['callers', 'f']]],
+    java_type_appears: [{ 'a/Use.java': 'package a;\nimport b.Thing;\nimport c.*;\nclass Use {\n  void u() { Thing.go(); }\n}\n' }, { 'b/Thing.java': 'package b;\npublic class Thing {\n  static void go() {}\n}\n', 'c/Other.java': 'package c;\npublic class Other {}\n' }, [['importers', 'b/Thing.java'], ['importers', 'c/Other.java'], ['callers', 'Thing.go']]],
+    c_include_dir_appears: [{ 'main.c': '#include <lib/x.h>\nint main() { return 0; }\n' }, { 'inc/include/y.h': 'int y(void);\n', 'inc/include/lib/x.h': 'int x(void);\n' }, [['importers', 'inc/include/lib/x.h']]],
     reexport_switch: [{ 'a.ts': 'export function foo() {}\n', 'b.ts': 'export function foo() {}\n', 'index.ts': "export { foo } from './a';\n", 'app.ts': "import { foo } from './index';\nexport function app() { foo(); }\n" }, { 'index.ts': "export { foo } from './b';\n" }, [['callers', 'a.ts#foo'], ['callers', 'b.ts#foo']]],
     reexport_hop_gain: [{ 'm.ts': 'export function bar() {}\n', 'index.ts': "export * from './m';\n", 'app.ts': "import { foo } from './index';\nexport function app() { foo(); }\n" }, { 'm.ts': 'export function bar() {}\nexport function foo() {}\n' }, [['callers', 'm.ts#foo']]],
     reexport_target_appears: [{ 'index.ts': "export * from './m';\n", 'app.ts': "import { foo } from './index';\nexport function app() { foo(); }\n" }, { 'm.ts': 'export function foo() {}\n' }, [['callers', 'm.ts#foo'], ['importers', 'm.ts']]],
@@ -480,5 +487,111 @@ describe('the background relink: when it runs, and how it stops', () => {
             await db.close();
             // the next process answers as a fresh build does
             assert.deepEqual(await withEnv({ OKCODE_TEST_CHUNK_DELAY_MS: undefined }, () => child(root, dir)), await fresh(base, root, 'stop'));
+        }));
+});
+
+
+// Per language: the files a resolver could pick for a few importers, added and deleted at random; after each round
+// the kept-up-to-date table must equal a fresh build's.
+describe('relinking, fuzz per language', () => {
+    const ts = (n) => `export function ${n}() {}\nexport default function d${n}() {}\n`;
+    const LANGS = {
+        typescript: {
+            base: {
+                'tsconfig.json': '{ "compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["src/*", "alt/*"], "@org/*": ["libs/*/src/index.ts"], "~/*": ["pkgs/*/src"], "@one": ["one/impl.ts"] } } }\n',
+                'src/app.ts': "import { f } from './lib';\nimport { g } from '@/lib/g';\nimport { h } from '@org/x';\nimport { k } from '~/x';\nimport { o } from '@one';\nimport { j } from './j.js';\nimport { b } from 'root';\nexport function app() { f(); g(); h(); k(); o(); j(); b(); on(f); }\n",
+                'src/use.js': "const { f } = require('./lib');\nfunction use() { f(); }\nmodule.exports = { use };\n",
+                'src/bar.ts': "export * from './lib';\nexport { g } from './lib/g';\n",
+                'src/viabar.ts': "import { f, g } from './bar';\nexport function viabar() { f(); g(); }\n",
+            },
+            pool: { 'src/lib.ts': ts('f'), 'src/lib.js': 'export function f() {}\n', 'src/lib/index.ts': ts('f'), 'src/lib/index.js': 'export function f() {}\n', 'src/lib.d.ts': 'export declare function f(): void;\n', 'src/lib/g.ts': ts('g'), 'alt/lib/g.ts': ts('g'), 'alt/lib/g/index.ts': ts('g'), 'libs/x/src/index.ts': ts('h'), 'pkgs/x/src/index.ts': ts('k'), 'pkgs/x/src.ts': ts('k'), 'one/impl.ts': ts('o'), 'src/j.ts': ts('j'), 'src/j.js': 'export function j() {}\n', 'src/j.tsx': ts('j'), 'root.ts': ts('b'), 'root/index.ts': ts('b'), 'src/tsconfig.json': '{ "compilerOptions": { "baseUrl": "..", "paths": { "@/*": ["alt/*"] } } }\n' },
+        },
+        python: {
+            base: { 'p/q/a.py': 'from .. import x\nfrom ..m import f\nfrom . import s\nfrom .s import t\nimport p.m as pm\nfrom w import z\nimport w.sub as ws\n\ndef a():\n    x()\n    f()\n    s.t()\n    t()\n    pm.f()\n    z()\n    ws.u()\n    apply(f)\n' },
+            pool: { 'p/__init__.py': 'def x():\n    pass\n', 'p/q/__init__.py': 'def t():\n    pass\n', 'p/m.py': 'def f():\n    pass\n', 'p/m/__init__.py': 'def f():\n    pass\n', 'p/q/s.py': 'def t():\n    pass\n', 'p/q/s/__init__.py': 'def t():\n    pass\n', 'p/x.py': 'def y():\n    pass\n', 'w.py': 'def z():\n    pass\n', 'w/__init__.py': 'def z():\n    pass\n', 'w/sub.py': 'def u():\n    pass\n', 'lib/w/__init__.py': 'def z():\n    pass\n', 'lib/w/sub.py': 'def u():\n    pass\n', 'lib/setup.py': '', 'setup.py': '', 'src/w.py': 'def z():\n    pass\n' },
+        },
+        php: {
+            base: {
+                'composer.json': '{"autoload":{"psr-4":{"App\\\\":"src/","App\\\\Alt\\\\":"alt/"}}}\n',
+                'a/m.php': "<?php\nuse App\\K;\nuse App\\Alt\\L;\nrequire 'inc/x.php';\nrequire __DIR__ . '/../lib/y.php';\nrequire_once 'z';\nfunction m() {\n  xf();\n  yf();\n  K::go();\n  L::go();\n}\n",
+            },
+            pool: { 'a/inc/x.php': '<?php\nfunction xf() {}\n', 'inc/x.php': '<?php\nfunction xg() {}\n', 'lib/y.php': '<?php\nfunction yf() {}\n', 'a/z.php': '<?php\n', 'z.php': '<?php\n', 'src/K.php': '<?php\nnamespace App;\nclass K {\n  static function go() {}\n}\n', 'alt/L.php': '<?php\nnamespace App\\Alt;\nclass L {\n  static function go() {}\n}\n', 'src/Alt/L.php': '<?php\nnamespace App\\Alt;\nclass L {\n  static function go() {}\n}\n', 'dup.php': '<?php\nfunction xf() {}\n' },
+        },
+        go: {
+            base: { 'go.mod': 'module ex.com/m\n', 'cmd/main.go': 'package main\nimport "ex.com/m"\nimport "ex.com/m/p"\nimport q "ex.com/m/p/q"\nfunc main() { m.Root(); p.A(); p.B(); q.C() }\n' },
+            pool: { 'root.go': 'package m\nfunc Root() {}\n', 'root2.go': 'package m\nfunc Other() {}\n', 'p/a.go': 'package p\nfunc A() {}\n', 'p/b.go': 'package p\nfunc B() {}\n', 'p/b_test.go': 'package p\nfunc T() {}\n', 'p/q/c.go': 'package q\nfunc C() {}\n' },
+        },
+        rust: {
+            base: { 'src/lib.rs': 'mod util;\nmod a;\nuse crate::util::f;\npub fn g() { f(); }\n', 'src/z.rs': 'use crate::util::f;\npub fn z() { f(); }\n', 'src/a/b.rs': 'use super::h;\nuse crate::util::f;\npub fn bb() { h(); f(); }\n', 'src/a/b/c.rs': 'use crate::util::f;\nuse super::bb;\npub fn cc() { f(); bb(); }\n' },
+            pool: { 'src/util.rs': 'pub fn f() {}\n', 'src/util/mod.rs': 'pub fn f() {}\n', 'src/a.rs': 'mod b;\npub fn h() {}\n', 'src/a/mod.rs': 'mod b;\npub fn h() {}\n', 'src/a/b.rs': 'mod c;\nuse super::h;\npub fn bb() { h(); }\n', 'src/main.rs': 'mod z;\nmod util;\nfn main() {}\n', 'src/lib.rs': 'mod util;\nmod z;\nuse crate::util::f;\npub fn g() { f(); }\n', 'x/src/lib.rs': 'mod y;\n', 'x/src/y.rs': 'use crate::w::k;\npub fn y() { k(); }\n', 'x/src/w.rs': 'pub fn k() {}\n' },
+        },
+        java: {
+            base: { 'a/Use.java': 'package a;\nimport b.Thing;\nimport c.*;\nimport static b.Thing.go;\nclass Use extends Thing {\n  void u() { Thing.go(); go(); Other.run(); }\n}\n' },
+            pool: { 'b/Thing.java': 'package b;\npublic class Thing {\n  static void go() {}\n}\n', 'b2/Thing.java': 'package b;\npublic class Thing {\n  static void go() {}\n}\n', 'c/Other.java': 'package c;\npublic class Other {\n  static void run() {}\n}\n', 'c/More.java': 'package c;\npublic class More {}\n', 'b/Extra.java': 'package b;\npublic class Extra {}\n' },
+        },
+        csharp: {
+            base: { 'Use.cs': 'using A.B;\nusing X = C.D.Thing;\nclass Use : Base {\n  void U() { X.Go(); Other.Run(); }\n}\n' },
+            pool: { 'ab.cs': 'namespace A.B {\n  public class Other { public static void Run() {} }\n}\n', 'ab2.cs': 'namespace A.B {\n  public class Base {}\n}\n', 'cd.cs': 'namespace C.D {\n  public class Thing { public static void Go() {} }\n}\n', 'cd2.cs': 'namespace C.D {\n  public class Thing { public static void Go() {} }\n}\n' },
+        },
+        c: {
+            base: { 'src/main.c': '#include "foo.h"\n#include "sub/bar.h"\n#include <lib/x.h>\nint main() { foo(); return 0; }\n', 'src/app.cpp': '#include "foo.hpp"\n#include <y.h>\nint go() { return 0; }\n' },
+            pool: { 'src/foo.h': 'int foo(void);\n', 'foo.h': 'int foo(void);\n', 'src/sub/bar.h': 'int bar(void);\n', 'sub/bar.h': 'int bar(void);\n', 'include/lib/x.h': 'int x(void);\n', 'include/y.h': 'int y(void);\n', 'a/include/y.h': 'int y(void);\n', 'a/include/lib/x.h': 'int x(void);\n', 'src/foo.hpp': 'int f();\n', 'foo.hpp': 'int f();\n' },
+        },
+    };
+    const ROUNDS = Number(process.env.OKCODE_FUZZ_ROUNDS || 14);
+    for (const [lang, { base: start, pool }] of Object.entries(LANGS)) {
+        it(lang, async () => {
+            let s = Number(process.env.OKCODE_FUZZ_SEED || 11);
+            const r = (n) => Math.floor(((s = (s * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff) * n) % n;
+            const base = area(`fuzz-${lang}`);
+            const root = path.join(base, 'root');
+            put(root, start);
+            const db = path.join(base, 'db');
+            await child(root, db);
+            const rels = Object.keys(pool);
+            const log = [];
+            for (let i = 0; i < ROUNDS; i++) {
+                const did = [];
+                for (let k = 1 + r(2); k > 0; k--) {
+                    const rel = rels[r(rels.length)];
+                    const there = fs.existsSync(path.join(root, rel)) && fs.readFileSync(path.join(root, rel), 'utf8') === pool[rel];
+                    apply(root, [rel, there ? (start[rel] ?? null) : pool[rel]]);
+                    did.push(`${there ? '-' : '+'}${rel}`);
+                }
+                log.push(did.join(' '));
+                assert.deepEqual(await child(root, db), await fresh(base, root, i), `${lang} round ${i}: ${log.join(' | ')}`);
+            }
+        });
+    }
+});
+
+describe('waiting for another process', () => {
+    it('gives up after a bounded wait with a retryable error naming the holder; the next try answers', () =>
+        withEnv({ OKCODE_TEST_LOCK_WAIT_MS: '400', OKCODE_TEST_NO_BACKGROUND: '1' }, async () => {
+            const base = area('lockwait');
+            const root = path.join(base, 'root');
+            put(root, { 'o.ts': 'export function other() {}\n', 'c.ts': "import { other } from './o';\nexport function c() { other(); }\n" });
+            const dir = path.join(base, 'db');
+            const w = await openWs(root, dir);
+            const lock = path.join(dir, 'okcode_w.links.lock');
+            const hold = spawn('flock', ['-o', '-x', lock, 'sh', '-c', `printf 'process 77: first build of the call graph' > '${lock}'; echo held; exec sleep 60`], { stdio: ['ignore', 'pipe', 'ignore'] });
+            await new Promise((res) => hold.stdout.once('data', res));
+            const t = Date.now();
+            await assert.rejects(w.ws.callers('other'), (e) => e.code === 'OKCODE_BUSY' && /process 77: first build/.test(e.message) && /try again/.test(e.message));
+            assert.ok(Date.now() - t >= 400);
+            // questions that read no link rows do not wait
+            assert.ok((await w.ws.find('other')).length > 0);
+            const gone = new Promise((res) => hold.once('exit', res));
+            hold.kill('SIGKILL');
+            await gone;
+            assert.equal((await w.ws.callers('other')).total, 1);
+            // nothing to do: no lock is taken at all
+            const hold2 = spawn('flock', ['-o', '-x', lock, 'sh', '-c', 'echo held; exec sleep 60'], { stdio: ['ignore', 'pipe', 'ignore'] });
+            await new Promise((res) => hold2.stdout.once('data', res));
+            assert.equal((await w.ws.callers('other')).total, 1);
+            const gone2 = new Promise((res) => hold2.once('exit', res));
+            hold2.kill('SIGKILL');
+            await gone2;
+            await w.close();
         }));
 });

@@ -26,13 +26,13 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 // ── pure helpers ────────────────────────────────────────────────────────
 
 /// okcode's own transient files never become part of the graph.
-fn own_transient() -> &'static Regex {
+pub(super) fn own_transient() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| Regex::new(r"(^|/)\.okcode-tmp-|\.okcode-lock$").unwrap())
 }
 
 /// DOT_PRUNE_RE: the facades' fixed non-source dot-directory list, anywhere above a file.
-fn dot_prune() -> &'static Regex {
+pub(super) fn dot_prune() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
         let alt: Vec<String> = PRUNE_DOT_DIRS.iter().map(|d| d.replace('.', "\\.")).collect();
@@ -144,18 +144,18 @@ struct FlushShared {
 }
 
 #[derive(Default)]
-struct ScanFlags {
+pub(super) struct ScanFlags {
     /// the open-time walk has been started (JS `opened`)
-    opened: bool,
+    pub(super) opened: bool,
     /// a walk is running (JS `scanning`)
-    scanning: bool,
+    pub(super) scanning: bool,
 }
 
 /// Scan state: the in-flight scan, `opened`, the flusher thread.
 #[derive(Default)]
 pub struct ScanState {
-    flags: Mutex<ScanFlags>,
-    cv: Condvar,
+    pub(super) flags: Mutex<ScanFlags>,
+    pub(super) cv: Condvar,
     flush: Arc<FlushShared>,
     flusher: Mutex<Option<mpsc::Sender<Batch>>>,
     /// cache of analyzerVersionFor per path shape
@@ -535,9 +535,19 @@ impl Workspace {
                 Ok(VerifyOut { unverified: true, ..partial })
             }
         };
-        let lite = match self.stat_map(&want, false) {
-            Ok(l) => l,
-            Err(e) => return fail(e, VerifyOut::default()),
+        // This call's own check just stat-ed every recorded file: what is recorded is what is there.
+        let recorded: Option<HashMap<String, StatRow>> = self.just_checked().then(|| {
+            let ix = self.read_ix();
+            // (a record of no known mtime, or none at all, is asked about after all)
+            want.iter().map(|p| ix.files.get(p).and_then(|f| Some((p.clone(), StatRow::Found { size: f.size, mtime: f.mtime?, hash: None })))).collect::<Option<_>>()
+        }).flatten();
+        let lite = if let Some(r) = recorded {
+            r
+        } else {
+            match self.stat_map(&want, false) {
+                Ok(l) => l,
+                Err(e) => return fail(e, VerifyOut::default()),
+            }
         };
         let mut gone: Vec<String> = Vec::new();
         let mut changed: Vec<String> = Vec::new();
@@ -652,6 +662,9 @@ impl Workspace {
 
     /// movedOf as a list; None = the facade could not be reached.
     pub fn moved_of_list(&self, want: &[String]) -> Option<Vec<String>> {
+        if self.just_checked() {
+            return Some(vec![]);
+        }
         let lite = self.stat_map(want, false).ok()?;
         let ix = self.read_ix();
         Some(
@@ -729,14 +742,18 @@ impl Workspace {
         if let Some(skip) = &self.opts.skip {
             lo.skip = skip.clone();
         }
-        let listed = self.access.list(&lo).map_err(Error::msg)?;
+        let listed = match self.fresh_list(&lo.skip) {
+            Some(rows) => rows,
+            None => self.access.list(&lo).map_err(Error::msg)?.rows,
+        };
         let gi_text = match self.access.read(&[".gitignore".to_string()]) {
             Ok(got) => got.into_iter().find(|(p, _)| p == ".gitignore").map(|(_, b)| String::from_utf8_lossy(&b).into_owned()),
             Err(_) => None,
         };
         let gitignored = Gitignore::compile(gi_text.as_deref().unwrap_or(""));
+        self.fresh_listed(gi_text.as_deref());
         let mut out = Vec::new();
-        for r in listed.rows {
+        for r in listed {
             if dot_prune().is_match(&r.path) || own_transient().is_match(&r.path) || gitignored.matches(&r.path) {
                 continue;
             }
@@ -755,14 +772,37 @@ impl Workspace {
     pub fn full_scan(&self, rewrite: bool, rehash: bool) -> Result<Value> {
         self.write_ix().scan_warnings.clear();
         let warn = |rel: &str, why: &str| self.warn_into_index(rel, why);
-        let rows = self.list_tree_with(&warn)?;
+        super::fresh::recording(true);
+        let rows = self.list_tree_with(&warn);
+        super::fresh::recording(false);
+        let rows = rows?;
         let mut seen: HashSet<String> = HashSet::new();
+        let reparsed = self.take_rows(&rows, rewrite, rehash, &mut seen)?;
+        let mut ix = self.write_ix();
+        let removed = ix.drop_where(|rel| !seen.contains(rel));
+        ix.last_scan_at = now_ms();
+        let mut out = json!({
+            "scanned": rows.len(),
+            "reparsed": reparsed,
+            "removed": removed,
+            "pendingWrites": ix.pending.len(),
+        });
+        if !ix.scan_warnings.is_empty() {
+            out["skipped"] = json!(ix.scan_warnings.len());
+        }
+        Ok(out)
+    }
+
+    /// The rows of a listing taken into the index: what moved or is new is read and ingested. `seen` gets
+    /// the paths that are there. Answers how many were (re)ingested.
+    pub(super) fn take_rows(&self, rows: &[Row], rewrite: bool, rehash: bool, seen: &mut HashSet<String>) -> Result<usize> {
+        let warn = |rel: &str, why: &str| self.warn_into_index(rel, why);
         let mut need_hash: Vec<Row> = Vec::new();
         let mut to_read: Vec<Row> = Vec::new();
         let mut untouched: Vec<(Row, Option<String>, bool, Option<String>)> = Vec::new(); // row, prior.hash, prior.indexed, prior.analyzerVersion
         {
             let ix = self.read_ix();
-            for row in &rows {
+            for row in rows {
                 seen.insert(row.path.clone());
                 let prior = ix.files.get(&row.path);
                 if let Some(p) = prior {
@@ -870,19 +910,7 @@ impl Workspace {
                 self.flush()?;
             }
         }
-        let mut ix = self.write_ix();
-        let removed = ix.drop_where(|rel| !seen.contains(rel));
-        ix.last_scan_at = now_ms();
-        let mut out = json!({
-            "scanned": rows.len(),
-            "reparsed": opaque.len() + to_read.len(),
-            "removed": removed,
-            "pendingWrites": ix.pending.len(),
-        });
-        if !ix.scan_warnings.is_empty() {
-            out["skipped"] = json!(ix.scan_warnings.len());
-        }
-        Ok(out)
+        Ok(opaque.len() + to_read.len())
     }
 
     /// ensureOpen = refresh() (the first-use walk; later calls answer `cached`), with every record's
@@ -1245,6 +1273,7 @@ impl Workspace {
     fn refresh_claimed(&self, o: RefreshOpts) -> Result<Value> {
         let mut guard = ScanGuard { ws: self, ok: false };
         let result = self.full_scan(o.rewrite, o.rehash);
+        self.fresh_scanned(result.is_ok());
         guard.ok = result.is_ok();
         drop(guard);
         let result = result?;

@@ -61,6 +61,16 @@ impl Workspace {
             if std::env::var("OKCODE_TRACE_SYMBOLS").is_ok() { eprintln!("TRACE gate {method}"); }
             self.ensure_symbols()?;
         }
+        let _checked = self.freshen(method, args);
+        let out = self.call_checked(method, args);
+        // A file (or a name in one) that is not there: perhaps it is by now.
+        if matches!(method, "read" | "readFile" | "readAt" | "outline" | "symbols") && super::fresh::missed(&out) && self.freshen_miss() {
+            return self.call_checked(method, args);
+        }
+        out
+    }
+
+    fn call_checked(&self, method: &str, args: &[Value]) -> Result<Value> {
         match method {
             "refresh" => self.refresh(o::<RefreshOpts>(args, 0)?),
             "scanWarnings" => Ok(self.scan_warnings()),

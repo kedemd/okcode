@@ -45,6 +45,7 @@ fn scripts(d: ShellDialect) -> &'static HashMap<&'static str, String> {
             HashMap::from([
                 ("list", compose(&[root, helpers, sh!("bash", "list.sh")])),
                 ("stat", compose(&[root, helpers, sh!("bash", "stat.sh")])),
+                ("tree", compose(&[root, helpers, sh!("bash", "tree.sh")])),
                 ("read", compose(&[root, helpers, sh!("bash", "read.sh")])),
                 ("readEach", compose(&[root, sh!("bash", "read-each.sh")])),
                 ("remove", compose(&[root, sh!("bash", "remove.sh")])),
@@ -98,13 +99,37 @@ fn parse_sha_line(s: &str) -> Option<(&str, &str)> {
 
 type Rows = HashMap<usize, StatRow>;
 
-fn parse_stat_records(raw: &str, clean: &[String], hash: bool) -> Rows {
+/// Err unless the answer is whole (stat.sh: E covers every path and T comes last): a file that a cut
+/// answer does not mention would read as missing.
+fn parse_stat_records(raw: &str, clean: &[String], hash: bool) -> Result<Rows, String> {
+    parse_stat_all(raw, clean, hash, 0).map(|(rows, _)| rows)
+}
+
+/// The same with the D records of `ndirs` directories asked along.
+fn parse_stat_all(raw: &str, clean: &[String], hash: bool, ndirs: usize) -> Result<(Rows, HashMap<String, String>), String> {
     let t = nul_fields(raw);
     let mut meta: HashMap<&str, &str> = HashMap::new();
     let mut hashes: HashMap<&str, &str> = HashMap::new();
+    let mut dirs: HashMap<String, String> = HashMap::new();
+    let whole = matches!(&t[..], [.., k, v, end] if k == "T" && v == "ok" && end.is_empty());
+    let t = if whole { &t[..t.len() - 3] } else { &t[..] };
+    let (mut seen, mut all) = (0usize, false);
     let mut i = 0;
     while i < t.len() {
-        if (t[i] == "S" || t[i] == "H") && i + 2 < t.len() + 0 {
+        if t[i] == "E" && i + 1 < t.len() {
+            match t[i + 1].as_str() {
+                "*" => all = true,
+                n => seen += n.parse::<usize>().map_err(|_| "stat: malformed answer")?,
+            }
+            i += 2;
+            continue;
+        }
+        if t[i] == "D" && i + 2 < t.len() {
+            dirs.insert(t[i + 1].clone(), t[i + 2].clone());
+            i += 3;
+            continue;
+        }
+        if (t[i] == "S" || t[i] == "H") && i + 2 < t.len() {
             let m = if t[i] == "S" { &mut meta } else { &mut hashes };
             m.insert(&t[i + 1], &t[i + 2]);
             i += 3;
@@ -114,6 +139,9 @@ fn parse_stat_records(raw: &str, clean: &[String], hash: bool) -> Rows {
             hashes.insert(p, h);
         }
         i += 1;
+    }
+    if !whole || !(all || seen == clean.len() + ndirs + 1) {
+        return Err("stat: incomplete answer from the target".into());
     }
     let mut rows = Rows::new();
     for (i, rel) in clean.iter().enumerate() {
@@ -134,7 +162,7 @@ fn parse_stat_records(raw: &str, clean: &[String], hash: bool) -> Rows {
         };
         rows.insert(i, row);
     }
-    rows
+    Ok((rows, dirs))
 }
 
 fn parse_stat_lines(raw: &str, _clean: &[String], hash: bool) -> Rows {
@@ -388,13 +416,84 @@ impl Access for Shell {
             return Ok(vec![]);
         }
         let mut fields = vec![if hash { "1" } else { "0" }.to_string()];
-        fields.extend(clean.iter().cloned());
+        match self.inner.dialect {
+            ShellDialect::Bash => {
+                fields.extend(clean.iter().map(|p| format!("./{p}")));
+                fields.push("./.".into()); // the end: stat.sh proves it got this far
+            }
+            ShellDialect::PowerShell => fields.extend(clean.iter().cloned()),
+        }
         let raw = self.call("stat", &fields, None)?;
         let mut rows = match self.inner.dialect {
-            ShellDialect::Bash => parse_stat_records(&raw, &clean, hash),
+            ShellDialect::Bash => parse_stat_records(&raw, &clean, hash)?,
             ShellDialect::PowerShell => parse_stat_lines(&raw, &clean, hash),
         };
         Ok(paths.iter().enumerate().map(|(i, p)| (p.clone(), rows.remove(&i).unwrap_or(StatRow::Missing))).collect())
+    }
+
+    fn stat_tree(&self, paths: &[String], dirs: &[String]) -> Result<Option<(Vec<StatRow>, Vec<Option<String>>)>, String> {
+        if self.inner.dialect != ShellDialect::Bash {
+            return Ok(None);
+        }
+        let clean = self.check_all(paths)?;
+        let named = dirs.iter().map(|d| if d.is_empty() { Ok("./".to_string()) } else { self.check_path(d).map(|d| format!("./{d}/")) }).collect::<Result<Vec<_>, _>>()?;
+        let mut fields = vec!["0".to_string()];
+        fields.extend(clean.iter().map(|p| format!("./{p}")));
+        fields.extend(named.iter().cloned());
+        fields.push("./.".into());
+        let raw = self.call("stat", &fields, None)?;
+        let (mut rows, keys) = parse_stat_all(&raw, &clean, false, named.len())?;
+        let files = (0..paths.len()).map(|i| rows.remove(&i).unwrap_or(StatRow::Missing)).collect();
+        Ok(Some((files, named.iter().map(|n| keys.get(n).cloned()).collect())))
+    }
+
+    fn list_dirs(&self, dirs: &[String], recursive: bool, skip: &[String]) -> Result<Option<DirList>, String> {
+        if self.inner.dialect != ShellDialect::Bash {
+            return Ok(None);
+        }
+        let mut fields = vec![if recursive { "r" } else { "1" }.to_string(), skip.len().to_string()];
+        fields.extend(skip.iter().cloned());
+        for d in dirs {
+            fields.push(if d.is_empty() { ".".into() } else { format!("./{}", self.check_path(d)?) });
+        }
+        fields.push("/".into());
+        let t = nul_fields(&self.call("tree", &fields, None)?);
+        let bad = || "list: incomplete answer from the target".to_string();
+        let t = match &t[..] {
+            [rest @ .., k, v, end] if k == "T" && v == "ok" && end.is_empty() => rest,
+            _ => return Err(bad()),
+        };
+        let rel = |p: &str| if p == "." { String::new() } else { p.strip_prefix("./").unwrap_or(p).to_string() };
+        let (mut out, mut seen, mut i) = (DirList::default(), 0usize, 0usize);
+        while i < t.len() {
+            let f = |k: usize| t.get(i + k).map(String::as_str).ok_or_else(bad);
+            match t[i].as_str() {
+                "N" => {
+                    out.now = f(1)?.parse().ok();
+                    i += 2;
+                }
+                "E" => {
+                    seen += f(1)?.parse::<usize>().map_err(|_| bad())?;
+                    i += 2;
+                }
+                "D" => {
+                    let key = f(2)?.to_string();
+                    let mut it = key.split(' ').map(|x| x.parse::<f64>().ok());
+                    let changed = it.next().flatten().zip(it.next().flatten()).map(|(m, c)| m.max(c));
+                    out.dirs.push(DirRow { path: rel(f(1)?), key, changed });
+                    i += 3;
+                }
+                "F" => {
+                    out.files.push(FileRow { path: rel(f(1)?), size: f(2)?.parse().map_err(|_| bad())?, mtime: f(3)?.parse().map_err(|_| bad())? });
+                    i += 4;
+                }
+                _ => return Err(bad()),
+            }
+        }
+        if seen != dirs.len() {
+            return Err(bad());
+        }
+        Ok(Some(out))
     }
 
     fn read(&self, paths: &[String]) -> Result<Vec<(String, Vec<u8>)>, String> {

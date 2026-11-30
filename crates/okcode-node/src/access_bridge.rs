@@ -14,7 +14,7 @@ use napi::threadsafe_function::{ErrorStrategy, ThreadSafeCallContext, Threadsafe
 use napi::{Env, JsFunction};
 use napi_derive::napi;
 use okcode_core::analysis::access::{
-    self as acc, CommitOpts, CommitResult, Dialect, ExecOut, FileRow, ListOpts, ListOut, LockGuard, LockOutcome, Outcome, StatRow,
+    self as acc, CommitOpts, CommitResult, Dialect, DirList, DirRow, ExecOut, FileRow, ListOpts, ListOut, LockGuard, LockOutcome, Outcome, StatRow,
 };
 use okcode_core::workspace::Caps;
 use okcode_core::Access;
@@ -57,7 +57,7 @@ pub fn access_js(env: Env, desc: Value, call: JsFunction) -> napi::Result<Access
     tsfn.unref(&env)?;
     let caps_v = &desc["caps"];
     let cap = |k: &str| caps_v[k].as_bool().unwrap_or(false);
-    let caps = Caps { commit: cap("commit"), lock: cap("lock"), remove: cap("remove"), exec: cap("exec"), files_containing: cap("filesContaining") };
+    let caps = Caps { commit: cap("commit"), lock: cap("lock"), remove: cap("remove"), exec: cap("exec"), files_containing: cap("filesContaining"), tree: cap("statTree") && cap("listDirs") };
     let dialect = if desc["dialect"].as_str() == Some("windows") { Dialect::Windows } else { Dialect::Posix };
     let main = *MAIN.get_or_init(|| std::thread::current().id());
     let js = JsAccess {
@@ -203,6 +203,39 @@ impl Access for JsAccess {
                     .collect()
             })
             .unwrap_or_default())
+    }
+    fn stat_tree(&self, paths: &[String], dirs: &[String]) -> Result<Option<(Vec<StatRow>, Vec<Option<String>>)>, String> {
+        if !self.caps.tree {
+            return Ok(None);
+        }
+        let (v, _) = self.call("statTree", json!({"paths": paths, "dirs": dirs}), vec![])?;
+        let (Some(f), Some(d)) = (v["files"].as_array(), v["dirs"].as_array()) else { return Ok(None) };
+        let files = f
+            .iter()
+            .map(|r| match (r, r["size"].as_f64(), r["mtime"].as_f64()) {
+                (Value::Null, _, _) => Ok(StatRow::Missing),
+                (_, Some(size), Some(mtime)) => Ok(StatRow::Found { size: size as u64, mtime, hash: None }),
+                _ => Err("statTree: malformed row".to_string()),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some((files, d.iter().map(|k| k.as_str().map(String::from)).collect())))
+    }
+    fn list_dirs(&self, dirs: &[String], recursive: bool, skip: &[String]) -> Result<Option<DirList>, String> {
+        if !self.caps.tree {
+            return Ok(None);
+        }
+        let (v, _) = self.call("listDirs", json!({"dirs": dirs, "recursive": recursive, "skip": skip}), vec![])?;
+        let (Some(f), Some(d)) = (v["files"].as_array(), v["dirs"].as_array()) else { return Ok(None) };
+        let bad = || "listDirs: malformed row".to_string();
+        let files = f
+            .iter()
+            .map(|r| Ok(FileRow { path: r["path"].as_str().ok_or_else(bad)?.into(), size: r["size"].as_f64().ok_or_else(bad)? as u64, mtime: r["mtime"].as_f64().ok_or_else(bad)? }))
+            .collect::<Result<Vec<_>, String>>()?;
+        let dirs = d
+            .iter()
+            .map(|r| Ok(DirRow { path: r["path"].as_str().ok_or_else(bad)?.into(), key: r["key"].as_str().ok_or_else(bad)?.into(), changed: r["changed"].as_f64() }))
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Some(DirList { files, dirs, now: v["now"].as_f64() }))
     }
     fn read(&self, paths: &[String]) -> Result<Vec<(String, Vec<u8>)>, String> {
         let (v, bufs) = self.call("read", json!({"paths": paths}), vec![])?;

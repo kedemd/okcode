@@ -276,6 +276,33 @@ impl FacadeCall {
                         .collect(),
                 )
             }
+            "statTree" => match a.stat_tree(&strs(&args["paths"]), &strs(&args["dirs"]))? {
+                None => Value::Null,
+                Some((files, dirs)) => {
+                    let rows: Vec<Value> = files
+                        .into_iter()
+                        .map(|r| match r {
+                            StatRow::Missing => Value::Null,
+                            StatRow::Found { size, mtime, .. } => json!({"size": size, "mtime": mtime}),
+                        })
+                        .collect();
+                    json!({"files": rows, "dirs": dirs})
+                }
+            },
+            "listDirs" => {
+                let skip = match args.get("skip") {
+                    None | Some(Value::Null) => DEFAULT_SKIP.iter().map(|s| s.to_string()).collect(),
+                    Some(v) => strs(v),
+                };
+                match a.list_dirs(&strs(&args["dirs"]), args["recursive"].as_bool() == Some(true), &skip)? {
+                    None => Value::Null,
+                    Some(l) => json!({
+                        "files": l.files.iter().map(|r| json!({"path": r.path, "size": r.size, "mtime": r.mtime})).collect::<Vec<_>>(),
+                        "dirs": l.dirs.iter().map(|d| json!({"path": d.path, "key": d.key, "changed": d.changed})).collect::<Vec<_>>(),
+                        "now": l.now,
+                    }),
+                }
+            }
             "read" => return a.read(&strs(&args["paths"])).map(Out::Read),
             "commit" => {
                 let path = args["path"].as_str().unwrap_or("");

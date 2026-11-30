@@ -66,6 +66,14 @@ pub fn check_path(p: &str, dialect: Dialect) -> Result<String, String> {
 /// mtime as a number: whole seconds plus the 9-digit nanosecond fraction,
 /// formatted as a decimal string then parsed (the path bash's `%T@` takes).
 pub fn mtime_of(sec: i64, nsec: i64) -> f64 {
+    // The same nearest binary64 in integer arithmetic, for every plausible date (tests below).
+    if (1..1 << 43).contains(&sec) && (0..1_000_000_000).contains(&nsec) {
+        let shift = 53 - (64 - sec.leading_zeros() as i64);
+        if shift <= 33 {
+            let k = (sec << shift) + ((nsec << shift) + 500_000_000) / 1_000_000_000;
+            return k as f64 / (1u64 << shift) as f64;
+        }
+    }
     format!("{}.{:09}", sec, nsec).parse().unwrap_or(sec as f64)
 }
 
@@ -210,4 +218,22 @@ pub fn lock_outcome(r: Result<Result<(), String>, String>, release: impl FnOnce(
         Ok(()) => LockOutcome::Held(LockGuard::new(release)),
         Err(reason) => LockOutcome::Failed(reason),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn mtime_of_is_the_parsed_decimal() {
+        let mut x = 88172645463325252u64;
+        for i in 0..500_000u64 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let sec = if i % 2 == 0 { 1_400_000_000 + (x % 1_000_000_000) as i64 } else { (x >> (x % 60)) as i64 >> 4 };
+            let ns = if i % 5 == 0 { 999_999_999 } else { (x >> 7) as i64 % 1_000_000_000 };
+            let want: f64 = format!("{sec}.{ns:09}").parse().unwrap();
+            assert_eq!(super::mtime_of(sec, ns), want, "{sec}.{ns}");
+        }
+        assert_eq!(super::mtime_of(-2, 500_000_000), -2.5);
+    }
 }

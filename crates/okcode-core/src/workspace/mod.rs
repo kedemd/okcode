@@ -32,6 +32,7 @@ mod impact_symbol;
 pub mod library;
 pub mod lookup;
 pub mod scan;
+pub mod fresh;
 pub mod state;
 pub mod needles;
 pub mod php_calls;
@@ -67,6 +68,11 @@ pub struct Options {
     /// Trust that the index is fresh (a file watcher keeps it so): grep skips the per-call freshness
     /// stat of the universe and of its candidates. Default false.
     pub trust_fresh: bool,
+    /// See new, renamed and deleted files without a sync (docs/DESIGN.md §6). Default true; needs a
+    /// facade with statTree + listDirs.
+    pub track_new_files: bool,
+    /// A lookup (find, ask, callers, …; not grep/glob) runs the check unless one began this recently.
+    pub freshness_window_ms: u64,
     /// grep narrows with okdb's trigram index over file content when the store has one. Default true;
     /// false = the word index / target / scan chain only (comparison).
     pub trigram: bool,
@@ -95,6 +101,8 @@ impl Default for Options {
             index: "full".into(),
             text_max: None,
             trust_fresh: false,
+            track_new_files: true,
+            freshness_window_ms: 2000,
             trigram: true,
             trigram_and: true,
             trigram_and_min: 64,
@@ -114,11 +122,13 @@ pub struct Caps {
     pub remove: bool,
     pub exec: bool,
     pub files_containing: bool,
+    /// statTree + listDirs
+    pub tree: bool,
 }
 
 impl Caps {
     /// What lib/access/local-fs.js provides.
-    pub const LOCAL_FS: Caps = Caps { commit: true, lock: true, remove: true, exec: true, files_containing: false };
+    pub const LOCAL_FS: Caps = Caps { commit: true, lock: true, remove: true, exec: true, files_containing: false, tree: true };
 }
 
 pub struct Workspace {
@@ -137,6 +147,7 @@ pub struct Workspace {
     pub ix: RwLock<state::Index>,
     // per-area state, each owned by its file
     pub scan: scan::ScanState,
+    pub fresh: fresh::FreshState,
     pub lookup: lookup::LookupState,
     pub grep: grep::GrepState,
     pub library: library::LibraryState,
@@ -179,6 +190,8 @@ impl Workspace {
             crate::release_free_memory();
         }
         let warm_at_start = !ix.files.is_empty();
+        let fresh = fresh::FreshState::default();
+        let access: Arc<dyn Access> = Arc::new(fresh::Watched { inner: access, epoch: fresh.epoch.clone() });
         let ws = Arc::new(Workspace {
             id: id.to_string(),
             access,
@@ -191,6 +204,7 @@ impl Workspace {
             warm_at_start,
             ix: RwLock::new(ix),
             scan: Default::default(),
+            fresh,
             lookup: Default::default(),
             grep: Default::default(),
             library: Default::default(),

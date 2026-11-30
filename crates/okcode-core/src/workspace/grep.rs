@@ -178,7 +178,8 @@ impl Workspace {
     /// The rels that moved since they were recorded (one stat of `rels`), or nothing when the
     /// workspace is trusted fresh (`trust_fresh`). None = the facade could not be reached.
     fn moved_set(&self, rels: &[String]) -> Option<HashSet<String>> {
-        if self.opts.trust_fresh {
+        // The check this very call made just now already brought the index up to date.
+        if self.opts.trust_fresh || self.just_checked() {
             return Some(HashSet::new());
         }
         self.moved_of_list(rels).map(|v| v.into_iter().collect())

@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+Read [docs/UPGRADING.md](docs/UPGRADING.md) first: `close()` is now final, okcode runs its calls on its own threads, files
+created outside okcode are seen without a sync, and the first call-graph query after the upgrade relinks everything.
+
 **Changes**
 
 - grep narrows with okdb's trigram index over file content (`tri`) when okdb supports it (an older okdb: the previous
@@ -21,6 +24,43 @@
 - Downgrade: an okcode without trigram support opens the store as before. Its okdb does not know `tri` as a trigram
   index; what it changes makes `tri` stale, and the newer okcode rebuilds it on return. With this okcode on an older
   okdb `tri` is dropped (that okdb would keep it up as a second word index), and rebuilt on return.
+- New, renamed and deleted files are seen without a sync. Before a lookup (find, ask, callers, impact, …; not edits)
+  okcode runs one coalesced check of the workspace's directories, unless one began within `freshnessWindowMs` (default
+  2000); grep and glob check every time, and a grep then uses that check instead of its own stats (one round trip). A
+  grep with `paths` or an anchored glob checks only its scope. Needs a facade with the new optional `statTree` /
+  `listDirs` (localFs and the bash shell facade have them; a facade without them works as before). Opt out with
+  `trackNewFiles: false`. Limits (clock granularity, network filesystems): docs/DESIGN.md.
+- `close()` is final, for a workspace and for okcode (`ws.close()`, `oc.close()`): calls in flight finish first, later
+  calls reject with `OKCODE_CLOSED`, and once it resolves nothing of it runs any more (no pending store write, no
+  flusher). A workspace object kept after `oc.reset(id, { scope: 'all' })`, `oc.removeWorkspace(id)` or a re-add of the
+  same id is closed.
+  A second close waits for the first.
+- okcode's calls that may wait on JavaScript (workspace calls, store calls, opens, shell/fn facades, tool renders) run
+  on okcode's own threads instead of libuv's pool, so a JS facade whose own work needs the pool (fs, a spawn) can no
+  longer hang them. At most `OKCODE_MAX_THREADS` (default 256; a soft cap: calls blocked on each other get one more,
+  with a warning) are live; idle ones above a small warm floor exit after `OKCODE_THREAD_IDLE_MS` (default 5000).
+  `nativeThreads()` reports them.
+- `okcode impact <symbol|file#symbol> [--depth N]`, `ws.impact(symbol, { depth, limit })` and `code_impact { symbol }`:
+  the callers of one definition by level, the test files among them, its overrides and the docs naming it. A shared
+  name lists its candidates (the CLI exits 1); call sites bound only by name are listed apart, and those of its callers
+  counted (`nameOnly.deeper`); PHP callers bound by a unique name (`uniqueName`) and the places it is passed as a value
+  (`valueReferences`) are listed apart too, never counted. `complete` / `reasons` / `scope` say what may be missing
+  (name-only sites, depth, limit, base members it overrides, unparsed files, value references), and the text always
+  ends with it. The change form is unchanged.
+- PHP calls across files: PHP has no imports, so a call to another file's function is bound as `unique-name` when the
+  workspace has exactly one definition of the name (`unique-name-guarded` when that one is conditional). `callers`,
+  `impact`, `callees`, `subtypes` and `supertypes` keep these in their own group (`uniqueName`), never counted with the
+  resolved ones. Methods are looked up through the class, its traits and parents (`$this->`, `self::`, `static::`
+  (late-bound), `parent::`, `C::`); `includeAmbiguous` now lists and follows name-only callers from the first hop, as
+  their own group (`nameOnly`).
+- PHP includes are anchored at the including file; PHP receivers bound by `$x = new C()` in the same block; functions
+  passed as values (Python, JS/TS, PHP) are answered by `callers` as `valueReferences`, never counted or followed.
+- Callers / impact lists in the model-facing tools are capped (100 lines a list, 24,000 characters an answer), the rest
+  counted.
+- One CLI. npm's `okcode` now starts the native binary in the package instead of a second implementation in JS, so it
+  has `callers`, `callees`, `subtypes`, `supertypes`, `impact`, `docs` and `refs --substring`, which only the binary had,
+  and `okcode --help` lists them. Output and exit codes are otherwise those of the JS CLI; error texts that came from
+  Node (a missing file, a JSON syntax error in a config) are worded by the binary. `OKCODE_CLI_BINARY` chooses the binary.
 
 **Fixes**
 
@@ -30,26 +70,26 @@
   files: 200,214 reads; now 1,501). Each text is now read once, before the build.
 - A build cut short (killed process, downgrade, failed facade) is redone by the next open by itself, with a growing
   delay after repeated failures (at most 15 minutes).
-
-**Known limits**
-
-- Files added or renamed outside okcode are found by grep after the next refresh (as before); edits of known files
-  are noticed by grep itself unless `trustFresh`.
-- okdb clears a half-built index whenever another process opens the store; the builder starts okdb's scan over (no
-  file is read again). Processes that keep opening the store delay the index.
-
-- One CLI. npm's `okcode` now starts the native binary in the package instead of a second implementation in JS, so it
-  has `callers`, `callees`, `subtypes`, `supertypes`, `impact`, `docs` and `refs --substring`, which only the binary had,
-  and `okcode --help` lists them. Output and exit codes are otherwise those of the JS CLI; error texts that came from
-  Node (a missing file, a JSON syntax error in a config) are worded by the binary. `OKCODE_CLI_BINARY` chooses the binary.
-- `okcode impact <symbol|file#symbol> [--depth N]`, `ws.impact(symbol, { depth, limit })` and `code_impact { symbol }`: the
-  callers of one definition by level, the test files among them, its overrides and the docs naming it. A shared name
-  lists its candidates (the CLI exits 1); call sites bound only by name are listed apart, and those of its callers counted (`nameOnly.deeper`). `complete` / `reasons` / `scope` say what may
-  be missing (name-only sites, depth, limit, base members it overrides, unparsed files, value references), and the text
-  always ends with it. The change form is unchanged.
+- Concurrent first opens of a new store succeed, and a first open no longer waits okdb's 250 ms for each env that does
+  not exist yet.
+- Hangs with a JS facade (one wrapping localFs, or a slow async one): 4 concurrent workspace calls (1 with
+  `UV_THREADPOOL_SIZE=1`) could hang forever; concurrent writes and queries with content full-text or an embedder
+  could hang the JS thread; `db.close()` right after `ws.close()` could block on a save still in flight; `ask` with an
+  async embedder slower than one turn failed with `EMBED_PENDING`. All fixed (okcode retries `EMBED_PENDING` /
+  `FIELD_RESOLVER_PENDING` for up to 120 s).
+- A call-graph relink killed half way no longer leaves files that claim to be current: what a sync is about to resolve
+  is written down first and resolved again by the next one. One process relinks at a time.
 - The binary no longer panics when its reader goes away, the disk is full or an argument is not UTF-8, and an empty
   `OKDB_NATIVE_BINARY` counts as unset.
 - A source checkout without its native parts says how to build (`npm run build:native`) or install them.
+
+**Known limits**
+
+- Awaiting a workspace's `close()` (or `oc.removeWorkspace(id)`, `oc.reset(id)`, `oc.close()`) from inside that
+  workspace's own access-facade method rejects with `OKCODE_CLOSE_IN_CALLBACK`; from an embedder callback it hangs.
+- `close()` / `reset()` wait for calls in flight, so they may wait up to 120 s behind an `ask` whose embedder is slow.
+- okdb clears a half-built index whenever another process opens the store; the builder starts okdb's scan over (no
+  file is read again). Processes that keep opening the store delay the index.
 
 ## [1.1.0] - 2026-11-27
 

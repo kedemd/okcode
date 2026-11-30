@@ -1,3 +1,32 @@
+# Upgrading to the next release (unreleased)
+
+The API, CLI commands and store layout stay; these behave differently.
+
+- **`close()` is final.** `ws.close()` and `oc.close()` let calls in flight finish, then refuse every later call with
+  `OKCODE_CLOSED` (it used to be a flush, after which the object went on working). A workspace object you kept after
+  `oc.reset(id, { scope: 'all' })`, `oc.removeWorkspace(id)` or re-adding the same id is closed: take the new one from
+  `oc.workspace(id)` / `addWorkspace`.
+- **Close okcode before your okdb.** A host that passes its own okdb (`open({ db })`, `openStore`) awaits `ws.close()` /
+  `oc.close()` before `db.close()`.
+- **Close and reset wait for calls in flight**, so they may wait up to 120 s behind an `ask` whose embedder is slow.
+- **Never await a close from a callback of the same workspace.** `ws.close()`, `oc.removeWorkspace(id)`,
+  `oc.reset(id)` or `oc.close()` awaited inside that workspace's own access-facade method rejects with
+  `OKCODE_CLOSE_IN_CALLBACK`; inside an embedder callback it hangs. Close after the callback returned.
+- **Threads.** Calls that may wait on JavaScript run on okcode's own threads, not libuv's pool: at most
+  `OKCODE_MAX_THREADS` (default 256, a soft cap) live, idle ones exit after `OKCODE_THREAD_IDLE_MS` (default 5000);
+  `nativeThreads()` reports them. A call waiting on your JS facade or embedder no longer holds a libuv pool thread.
+- **New files are seen without a sync.** Lookups check the workspace's directories first (at most one check per
+  `freshnessWindowMs`, default 2000; grep and glob every time). A facade without `statTree` / `listDirs` works as
+  before. `trackNewFiles: false` turns it off (for example on a network filesystem whose server clock lags by minutes;
+  see docs/DESIGN.md).
+- **The first call-graph query after the upgrade relinks everything** (callers, callees, impact, subtypes, …): the
+  link table now records whether its last sync finished, and a store written by an older okcode has no such record.
+  On vscode under load that took about 143 s; later queries relink only what changed.
+- **grep's trigram index** is built once in the background after the first open; see the CHANGELOG for its disk and
+  time cost.
+- **`includeAmbiguous`** (callers) lists name-only callers as their own group (`nameOnly`) instead of mixing them into
+  `callers`; PHP callers bound by a unique name are in `uniqueName`, functions passed as values in `valueReferences`.
+
 # Upgrading from okcode 0.2 to 1.0
 
 okcode 1.0 keeps 0.2's API, CLI and store layout; what changes is what it runs on.

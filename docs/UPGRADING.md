@@ -1,6 +1,7 @@
 # Upgrading to the next release (unreleased)
 
-The API, CLI commands and store layout stay; these behave differently.
+Method and CLI command names stay, and an existing store opens as is. Breaking: `close()` is final, `includeAmbiguous`
+changes the shape of `callers`, and the CLI is the native binary (some error texts differ).
 
 - **`close()` is final.** `ws.close()` and `oc.close()` let calls in flight finish, then refuse every later call with
   `OKCODE_CLOSED` (it used to be a flush, after which the object went on working). A workspace object you kept after
@@ -8,7 +9,8 @@ The API, CLI commands and store layout stay; these behave differently.
   `oc.workspace(id)` / `addWorkspace`.
 - **Close okcode before your okdb.** A host that passes its own okdb (`open({ db })`, `openStore`) awaits `ws.close()` /
   `oc.close()` before `db.close()`.
-- **Close and reset wait for calls in flight**, so they may wait up to 120 s behind an `ask` whose embedder is slow.
+- **Close and reset wait for calls in flight**, so they may wait up to 120 s behind an `ask` whose embedder is slow,
+  and up to 600 s behind a call-graph query that waits for another process's relink of the same store.
 - **Never await a close from a callback of the same workspace.** `ws.close()`, `oc.removeWorkspace(id)`,
   `oc.reset(id)` or `oc.close()` awaited inside that workspace's own access-facade method rejects with
   `OKCODE_CLOSE_IN_CALLBACK`; inside an embedder callback it hangs. Close after the callback returned.
@@ -19,6 +21,8 @@ The API, CLI commands and store layout stay; these behave differently.
   `freshnessWindowMs`, default 2000; grep and glob every time). A facade without `statTree` / `listDirs` works as
   before. `trackNewFiles: false` turns it off (for example on a network filesystem whose server clock lags by minutes;
   see docs/DESIGN.md).
+- **The first open after the upgrade re-reads and re-parses every file** (the analysers changed). An older okcode and this
+  one sharing a store re-parse again on each switch; answers stay correct.
 - **The first call-graph query after the upgrade relinks everything** (callers, callees, impact, subtypes, …): the
   link table now records whether its last sync finished, and a store written by an older okcode has no such record.
   On vscode under load that took about 143 s; later queries relink only what changed.

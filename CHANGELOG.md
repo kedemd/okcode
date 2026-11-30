@@ -87,7 +87,8 @@ created outside okcode are seen without a sync, and the first call-graph query a
 
 - Awaiting a workspace's `close()` (or `oc.removeWorkspace(id)`, `oc.reset(id)`, `oc.close()`) from inside that
   workspace's own access-facade method rejects with `OKCODE_CLOSE_IN_CALLBACK`; from an embedder callback it hangs.
-- `close()` / `reset()` wait for calls in flight, so they may wait up to 120 s behind an `ask` whose embedder is slow.
+- `close()` / `reset()` wait for calls in flight, so they may wait up to 120 s behind an `ask` whose embedder is slow,
+  and up to 600 s behind a call-graph query that waits for another process's relink of the same store.
 - okdb clears a half-built index whenever another process opens the store; the builder starts okdb's scan over (no
   file is read again). Processes that keep opening the store delay the index.
 

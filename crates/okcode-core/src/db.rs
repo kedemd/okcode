@@ -169,6 +169,12 @@ fn readable(req: &Value) -> bool {
     req.get(0).and_then(Value::as_str) == Some("env") && req.get(2).and_then(Value::as_str).is_some_and(|m| READS.contains(&m))
 }
 
+/// A sub-DB another process created since this one opened the env: only the owner can open it (it then serves reads
+/// from any thread again).
+fn owner_must_open<T>(r: &std::result::Result<T, BridgeError>) -> bool {
+    matches!(r, Err(e) if e.code == "READ_HANDLE_SUBDB_NOT_OPEN")
+}
+
 /// `[scope, env, method, args]`
 fn request(scope: &str, env: Option<&str>, method: &str, args: Vec<Value>) -> Value {
     json!([scope, env, method, args])
@@ -291,7 +297,10 @@ impl DbHost {
         }
         // ABI 1.2: a committed-data env read runs right here, on any thread (no owner hop, no JS-thread wait)
         if readable(req) && self.handle.bridge().has_read() {
-            return self.handle.read(req).map_err(berr);
+            let r = self.handle.read(req);
+            if !owner_must_open(&r) {
+                return r.map_err(berr);
+            }
         }
         if self.on_owner() {
             self.handle.raw(req).map_err(berr)
@@ -311,7 +320,11 @@ impl DbHost {
         if !(readable(&req) && self.handle.bridge().has_read()) {
             return Ok(None);
         }
-        self.handle.read_bytes(&req).map(Some).map_err(berr)
+        let r = self.handle.read_bytes(&req);
+        if owner_must_open(&r) {
+            return Ok(None);
+        }
+        r.map(Some).map_err(berr)
     }
 
     /// One request in okdb's JS shapes (`scope` ∈ db, env, fts, embeddings, engines, pipelines, licenses, …).
@@ -337,6 +350,11 @@ impl DbHost {
         self.call(scope, env, method, args)
     }
 
+    /// Get-or-create env `name`. true = it was there. (Reads that must not create use `openEnv` itself.)
+    pub fn open_or_create_env(&self, name: &str) -> Result<bool> {
+        open_or_create_env(&|scope, env, method, args| self.call(scope, env, method, args), name)
+    }
+
     /// Many requests as ONE write group (one outer txn per env, a nested one per item: a failing item fails alone).
     /// Off the owner thread of an attached instance the bridge has no batch submit: the items go one by one.
     pub fn call_batch(&self, _sync: bool, calls: Vec<BatchCall>) -> Result<Vec<Result<Value>>> {
@@ -350,7 +368,7 @@ impl DbHost {
         let reqs: Vec<Value> = calls.into_iter().map(|c| request(&c.scope, c.env.as_deref(), &c.method, c.args)).collect();
         // all reads: each on this thread (ABI 1.2), no owner involved
         if self.handle.bridge().has_read() && reqs.iter().all(readable) {
-            return Ok(reqs.iter().map(|r| self.handle.read(r).map_err(berr)).collect());
+            return Ok(reqs.iter().map(|r| self.send(r)).collect());
         }
         let out = if self.on_owner() {
             self.handle.batch(&reqs)
@@ -361,6 +379,71 @@ impl DbHost {
             return Ok(reqs.iter().map(|r| self.send(r)).collect());
         };
         Ok(out.map_err(berr)?.into_iter().map(|r| r.map_err(berr)).collect())
+    }
+}
+
+/// okdb's `openEnv` waits 250 ms for the registry row of a name that has none, which is every first open. The row is
+/// asked for first, as a committed read: a definite "no" creates at once (`createEnvironment` is idempotent: it opens what
+/// a peer made meanwhile); any other answer goes through `openEnv`. A create that fails (a peer is mid-way, or
+/// its env took the last one the license allows) is retried as `openEnv`, whose wait is then what is wanted.
+fn open_or_create_env(call: &dyn Fn(&str, Option<&str>, &str, Vec<Value>) -> Result<Value>, name: &str) -> Result<bool> {
+    let create = || call("db", None, "createEnvironment", vec![json!(name), json!({})]);
+    let open = || call("db", None, "openEnv", vec![json!(name)]);
+    if matches!(call("env", Some("~system"), "has", vec![json!("~envs"), json!(name)]), Ok(Value::Bool(false))) {
+        return match create() {
+            Ok(_) => Ok(false),
+            Err(e) => open().map(|_| true).map_err(|o| if o.code.as_deref() == Some("ENV_NOT_FOUND") { e } else { o }),
+        };
+    }
+    match open() {
+        Ok(_) => Ok(true),
+        Err(e) if e.code.as_deref() == Some("ENV_NOT_FOUND") => create().map(|_| false),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod open_env_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// Runs against scripted answers (in call order); returns the outcome and the methods called.
+    fn run(script: Vec<Result<Value>>) -> (Result<bool>, Vec<String>) {
+        let (script, seen) = (RefCell::new(script.into_iter()), RefCell::new(vec![]));
+        let r = open_or_create_env(
+            &|_, _, m, a| {
+                seen.borrow_mut().push(m.to_string());
+                assert_eq!(a[if m == "has" { 1 } else { 0 }], json!("e"));
+                script.borrow_mut().next().expect("an unexpected call")
+            },
+            "e",
+        );
+        (r, seen.into_inner())
+    }
+    fn err(c: &str) -> Result<Value> {
+        Err(Error::code(c, c))
+    }
+
+    #[test]
+    fn calls_by_registry_answer() {
+        // absent: created without openEnv (its wait)
+        let (r, c) = run(vec![Ok(json!(false)), Ok(Value::Null)]);
+        assert_eq!((r.unwrap(), c), (false, vec!["has".to_string(), "createEnvironment".into()]));
+        // registered: opened, never created
+        let (r, c) = run(vec![Ok(json!(true)), Ok(Value::Null)]);
+        assert_eq!((r.unwrap(), c), (true, vec!["has".to_string(), "openEnv".into()]));
+        // the registry cannot tell: as before
+        let (r, c) = run(vec![err("READ_HANDLE_SUBDB_NOT_OPEN"), err("ENV_NOT_FOUND"), Ok(Value::Null)]);
+        assert_eq!((r.unwrap(), c), (false, vec!["has".to_string(), "openEnv".into(), "createEnvironment".into()]));
+        // lost the race: a peer's env is opened
+        let (r, c) = run(vec![Ok(json!(false)), err("LICENSE_LIMIT"), Ok(Value::Null)]);
+        assert_eq!((r.unwrap(), c), (true, vec!["has".to_string(), "createEnvironment".into(), "openEnv".into()]));
+        // a create that truly fails keeps its own error
+        let (r, _) = run(vec![Ok(json!(false)), err("LICENSE_LIMIT"), err("ENV_NOT_FOUND")]);
+        assert_eq!(r.unwrap_err().code.as_deref(), Some("LICENSE_LIMIT"));
+        // a registered env that fails to open is never created over
+        let (r, c) = run(vec![Ok(json!(true)), err("ENV_ENCRYPTION_MISMATCH")]);
+        assert_eq!((r.unwrap_err().code.as_deref(), c.len()), (Some("ENV_ENCRYPTION_MISMATCH"), 2));
     }
 }
 

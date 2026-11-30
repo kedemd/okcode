@@ -31,7 +31,7 @@ fs.rmSync(T, { recursive: true, force: true });
 fs.rmSync(TMP, { recursive: true, force: true });
 fs.mkdirSync(T, { recursive: true });
 fs.mkdirSync(TMP, { recursive: true });
-sh('sh', ['-c', `git archive HEAD bin lib test crates/okcode-access/scripts package.json package-lock.json | tar -x -C '${T}'`]);
+sh('sh', ['-c', `git archive HEAD bin lib test crates/okcode-access/scripts package.json package-lock.json README.md | tar -x -C '${T}'`]);
 fs.cpSync(path.join(D.pkg, 'native'), path.join(T, 'native'), { recursive: true });
 // the repo's node_modules hard-linked (cheap; devDependencies such as @kedem/okjs), okdb ^3 installed over it from the registry
 sh('cp', ['-al', path.join(REPO, 'node_modules'), path.join(T, 'node_modules')]);

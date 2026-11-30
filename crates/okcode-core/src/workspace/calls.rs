@@ -726,7 +726,7 @@ fn key_of_path(p: &str) -> String {
     if let Some(d) = p.strip_prefix("dir:") {
         return format!("d:{d}");
     }
-    if p.starts_with("ty:") || p.starts_with("tag:") {
+    if p.starts_with("ty:") || p.starts_with("tag:") || p.starts_with("seg:") {
         return p.to_string();
     }
     let mut s = p;
@@ -1121,6 +1121,15 @@ pub(crate) fn walk_callers(store: &crate::store::Store, seeds: &[(String, String
 const SYNC_ROW: &str = "//sync";
 const PENDING_MAX: usize = 5000;
 
+// The `go.mod` files the rows were resolved with: they are not indexed (no row of their own), but the
+// resolver reads their module lines. `{ path: [file hash, module] }`, in a row no file can have either.
+const MODS_ROW: &str = "//mods";
+type Mods = std::collections::BTreeMap<String, (String, String)>;
+
+fn mods_of(done: &HashMap<String, (String, String)>) -> Mods {
+    done.get(MODS_ROW).and_then(|d| serde_json::from_str(&d.0).ok()).unwrap_or_default()
+}
+
 fn sync_state(store: &crate::store::Store, state: &str) -> Result<()> {
     store.calls_replace(&[(SYNC_ROW.to_string(), Vec::new(), (state.to_string(), String::new()))], &[], true)
 }
@@ -1192,13 +1201,26 @@ fn sig_of(f: &FileRecord) -> String {
 }
 
 impl Workspace {
+    /// The `go.mod` files there are, and the hash of each as last scanned.
+    fn go_mods(&self) -> std::collections::BTreeMap<String, String> {
+        let ix = self.read_ix();
+        ix.files
+            .values()
+            .filter(|f| f.rel == "go.mod" || f.rel.ends_with("/go.mod"))
+            .map(|f| (f.rel.clone(), f.hash.clone().unwrap_or_else(|| format!("{}:{:?}", f.size, f.mtime))))
+            .collect()
+    }
+
     /// The files to resolve and those gone, by what the link table says it holds (`later` ones apart).
     fn sync_needed(&self, done: &HashMap<String, (String, String)>, st: &State) -> (bool, Vec<String>, Vec<String>) {
         let ix = self.read_ix();
         let stale = |f: &FileRecord| st.all || st.now.contains(&f.rel) || done.get(&f.rel).map_or(true, |d| d.0 != version_of(f));
         let dirty: Vec<String> = ix.files.values().filter(|f| f.indexed && stale(f)).map(|f| f.rel.clone()).collect();
-        let removed: Vec<String> = done.keys().filter(|r| *r != SYNC_ROW && !ix.files.get(*r).is_some_and(|f| f.indexed)).cloned().collect();
-        (!dirty.is_empty() || !removed.is_empty() || (!st.ok && st.later.is_empty() && !done.is_empty()), dirty, removed)
+        let removed: Vec<String> = done.keys().filter(|r| *r != SYNC_ROW && *r != MODS_ROW && !ix.files.get(*r).is_some_and(|f| f.indexed)).cloned().collect();
+        drop(ix);
+        let mods = mods_of(done);
+        let mods_moved = !mods.iter().map(|(r, m)| (r, &m.0)).eq(self.go_mods().iter());
+        (!dirty.is_empty() || !removed.is_empty() || (mods_moved && !done.is_empty()) || (!st.ok && st.later.is_empty() && !done.is_empty()), dirty, removed)
     }
 
     /// Bring the link table fully up to date, work left pending by a background step or by another
@@ -1334,6 +1356,18 @@ impl Workspace {
         }
         let mut step = 0usize;
         done.remove(SYNC_ROW);
+        // the module lines as they are now (read only when a go.mod changed)
+        let mods_was = mods_of(&done);
+        done.remove(MODS_ROW);
+        let mods_seen = self.go_mods();
+        let mods_moved = !mods_was.iter().map(|(r, m)| (r, &m.0)).eq(mods_seen.iter());
+        let mods_now: Mods = if mods_moved {
+            use okcode_analysis::edges::packages::Access as _;
+            let got = EdgeAccess(self.access.clone()).read(&mods_seen.keys().cloned().collect::<Vec<_>>());
+            mods_seen.iter().map(|(r, h)| (r.clone(), (h.clone(), got.get(r).and_then(|b| okcode_analysis::edges::edges::go_module_name(&String::from_utf8_lossy(b))).unwrap_or_default()))).collect()
+        } else {
+            mods_was.clone()
+        };
         // Until this says otherwise the table is not to be trusted at all, even by what follows here.
         if dirty.len() >= PENDING_MAX || done.is_empty() {
             sync_state(&store, "p:*")?;
@@ -1446,6 +1480,31 @@ impl Workspace {
                 let new = self.read_ix().files.get(rel).map(rust_mods).unwrap_or_default();
                 if old.map_or(true, |o| o != new) {
                     keys.extend(keys_of_file(rel));
+                }
+            }
+            // the names new Python files put directly under a root (a superset of the roots: every directory
+            // that holds a project file or is a package root)
+            if came.iter().any(|r| r.ends_with(".py")) {
+                let ix = self.read_ix();
+                let rels: Vec<&str> = ix.files.keys().map(String::as_str).collect();
+                let mut roots: HashSet<String> = okcode_analysis::edges::edges::set_roots(&rels).0.into_iter().collect();
+                roots.insert(String::new());
+                roots.extend(rels.iter().filter(|r| matches!(r.rsplit('/').next(), Some("pyproject.toml" | "setup.py"))).map(|r| r.rsplit_once('/').map_or(String::new(), |x| x.0.to_string())));
+                for r in &came {
+                    keys.extend(okcode_analysis::edges::edges::py_first_names(r, &|d| roots.contains(d)).into_iter().map(|n| format!("seg:{n}")));
+                }
+            }
+            // A module line that came, went, changed or moved: the Go files importing under that module.
+            if mods_now != mods_was {
+                let pairs = |m: &Mods| m.iter().map(|(r, x)| (r.clone(), x.1.clone())).collect::<std::collections::BTreeSet<_>>();
+                let (a, b) = (pairs(&mods_was), pairs(&mods_now));
+                let names: HashSet<String> = a.symmetric_difference(&b).map(|x| x.1.clone()).filter(|n| !n.is_empty()).collect();
+                if !names.is_empty() {
+                    let go: Vec<String> = self.read_ix().files.values().filter(|f| f.lang == "go" && f.indexed).map(|f| f.rel.clone()).collect();
+                    self.ensure_file_deps(&go)?;
+                    let ix = self.read_ix();
+                    let under = |from: &str| names.iter().any(|n| from == n || from.strip_prefix(n.as_str()).is_some_and(|x| x.starts_with('/')));
+                    reached.extend(go.into_iter().filter(|r| ix.files.get(r).is_some_and(|f| f.imports.list().iter().any(|i| i.get("from").and_then(Value::as_str).is_some_and(under)))));
                 }
             }
             for k in keys {
@@ -1640,6 +1699,11 @@ impl Workspace {
             kill_point(&mut step);
         } else if !done.is_empty() {
             sync_state(&store, "p:*")?;
+        }
+        // (what the new module lines reach is listed above: from here they are the ones resolved with)
+        if mods_moved {
+            store.calls_replace(&[(MODS_ROW.to_string(), Vec::new(), (json!(mods_now).to_string(), String::new()))], &[], true)?;
+            kill_point(&mut step);
         }
         ph.push(("plan", lap()));
         // The workspace's resolution context, once; edges are then resolved per chunk (never all held).

@@ -427,7 +427,7 @@ fn resolve_ts_paths(spec: &str, file_dir: &str, ts: &HashMap<String, Tsconfig>, 
 
 const CONFIG_BASENAMES: [&str; 6] = ["tsconfig.json", "go.mod", "Cargo.toml", "pyproject.toml", "setup.py", "composer.json"];
 
-fn go_module_name(text: &str) -> Option<String> {
+pub fn go_module_name(text: &str) -> Option<String> {
     re!(r"(?m)^\s*module\s+(\S+)").captures(text).map(|m| m[1].to_string())
 }
 pub fn has_project_table(text: &str) -> bool {
@@ -470,10 +470,32 @@ fn push_unique(v: &mut Vec<String>, s: String) {
     }
 }
 
+/// The names a Python file puts directly under a root, for each root above it.
+pub fn py_first_names(rel: &str, is_root: &dyn Fn(&str) -> bool) -> Vec<String> {
+    if !rel.ends_with(".py") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (start, dir) in std::iter::once((0, "")).chain(rel.match_indices('/').map(|(i, _)| (i + 1, &rel[..i]))) {
+        if is_root(dir) {
+            let name = rel[start..].split('/').next().unwrap_or("");
+            out.push(name.strip_suffix(".py").unwrap_or(name).to_string());
+        }
+    }
+    out
+}
+fn py_first(files: &[FileRow], roots: &[String]) -> HashSet<String> {
+    let roots: HashSet<&str> = roots.iter().map(String::as_str).collect();
+    files.iter().flat_map(|f| py_first_names(&f.rel, &|d| roots.contains(d))).collect()
+}
+
 struct Configs {
     tsconfigs: HashMap<String, Tsconfig>,
     go_modules: Vec<GoModule>,
     py_roots: Vec<String>,
+    /// the names directly under a Python root (modules, package directories): an absolute import whose first
+    /// name is none of them resolves nowhere
+    py_first: HashSet<String>,
     php_roots: Vec<PhpRoot>,
     java: JavaIndex,
     csharp: CsharpIndex,
@@ -1060,10 +1082,18 @@ fn resolve_file(
             Some("python") => {
                 if imp.kind.as_deref() == Some("modimport") {
                     let parts = split_dots(from);
-                    if let Some(found) = cfg.py_roots.iter().find_map(|r| resolve_py_module(r, &parts, index)) {
+                    if parts.first().is_some_and(|p| !cfg.py_first.contains(p)) {
+                        probe(&format!("seg:{}", parts[0]));
+                    } else if let Some(found) = cfg.py_roots.iter().find_map(|r| resolve_py_module(r, &parts, index)) {
                         push(Some(found), None);
                     }
                 } else {
+                    // an absolute import whose first name is under no root: one thing can change that
+                    let first = from.split('.').next().unwrap_or("");
+                    if !first.is_empty() && !cfg.py_first.contains(first) {
+                        probe(&format!("seg:{first}"));
+                        continue;
+                    }
                     for (to, name) in resolve_py_from_import(&f.rel, from, &imp.names, &cfg.py_roots, index) {
                         push(Some(to), name);
                     }
@@ -1198,6 +1228,7 @@ impl EdgeResolver {
         let cfg = Configs {
             tsconfigs,
             go_modules,
+            py_first: py_first(files, &py_roots),
             py_roots,
             php_roots,
             java: build_java_index(files),
@@ -1308,6 +1339,7 @@ impl<A: Access> EdgeIndex<A> {
         let cfg = Configs {
             tsconfigs,
             go_modules,
+            py_first: py_first(files, &py_roots),
             py_roots,
             php_roots,
             java: build_java_index(files),

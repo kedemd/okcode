@@ -195,7 +195,16 @@ describe('relinking imports, cost', () => {
 });
 
 // The reviewer's cases: each is a workspace, a change, and the questions whose answers must equal a fresh build's.
+const GO = { 'cmd/main.go': 'package main\nimport "ex.com/m/p"\nfunc main() { p.A() }\n', 'p/a.go': 'package p\nfunc A() {}\n', 'v/p/a.go': 'package p\nfunc A() {}\n' };
+const GOQ = [['importers', 'p/a.go'], ['importers', 'v/p/a.go'], ['callers', 'A']];
 const CASES = {
+    gomod_appears: [GO, { 'go.mod': 'module ex.com/m\n' }, GOQ],
+    gomod_goes: [{ ...GO, 'go.mod': 'module ex.com/m\n' }, { 'go.mod': null }, GOQ],
+    gomod_edited: [{ ...GO, 'go.mod': 'module ex.com/other\n' }, { 'go.mod': 'module ex.com/m\n' }, GOQ],
+    gomod_renamed_away: [{ ...GO, 'go.mod': 'module ex.com/m\n' }, { 'go.mod': 'module ex.com/other\n' }, GOQ],
+    gomod_moved: [{ ...GO, 'go.mod': 'module ex.com/m\n' }, { 'go.mod': null, 'v/go.mod': 'module ex.com/m\n' }, GOQ],
+    gomod_nested: [{ ...GO, 'go.mod': 'module ex.com/m\n' }, { 'v/p/go.mod': 'module ex.com/m/p\n' }, GOQ],
+    py_first_segment_appears: [{ 'use.py': 'from newpkg.mod import f\nimport lone\n\ndef u():\n    f()\n    lone.g()\n', 'proj/setup.py': '' }, { 'proj/newpkg/mod.py': 'def f():\n    pass\n', 'proj/lone.py': 'def g():\n    pass\n' }, [['callers', 'f'], ['callers', 'g'], ['importers', 'proj/newpkg/mod.py']]],
     go_root_package: [{ 'go.mod': 'module ex.com/m\n', 'cmd/main.go': 'package main\nimport "ex.com/m"\nfunc main() { m.Root() }\n' }, { 'root.go': 'package m\nfunc Root() {}\n' }, [['importers', 'root.go'], ['callers', 'Root']]],
     py_parent_package: [{ 'p/q/a.py': 'from .. import x\n\ndef a():\n    x()\n', 'p/q/__init__.py': '' }, { 'p/__init__.py': 'def x():\n    pass\n' }, [['importers', 'p/__init__.py'], ['callers', 'x']]],
     tsconfig_star_inside: [{ 'tsconfig.json': '{ "compilerOptions": { "baseUrl": ".", "paths": { "@org/*": ["libs/*/src/index.ts"], "~/*": ["pkgs/*/src"] } } }\n', 'app.ts': "import { m } from '@org/one';\nimport { n } from '~/two';\nexport function app() { m(); n(); }\n" }, { 'libs/one/src/index.ts': 'export function m() {}\n', 'pkgs/two/src/index.ts': 'export function n() {}\n' }, [['callers', 'm'], ['callers', 'n'], ['importers', 'libs/one/src/index.ts'], ['importers', 'pkgs/two/src/index.ts']]],
@@ -508,7 +517,7 @@ describe('relinking, fuzz per language', () => {
         },
         python: {
             base: { 'p/q/a.py': 'from .. import x\nfrom ..m import f\nfrom . import s\nfrom .s import t\nimport p.m as pm\nfrom w import z\nimport w.sub as ws\n\ndef a():\n    x()\n    f()\n    s.t()\n    t()\n    pm.f()\n    z()\n    ws.u()\n    apply(f)\n' },
-            pool: { 'p/__init__.py': 'def x():\n    pass\n', 'p/q/__init__.py': 'def t():\n    pass\n', 'p/m.py': 'def f():\n    pass\n', 'p/m/__init__.py': 'def f():\n    pass\n', 'p/q/s.py': 'def t():\n    pass\n', 'p/q/s/__init__.py': 'def t():\n    pass\n', 'p/x.py': 'def y():\n    pass\n', 'w.py': 'def z():\n    pass\n', 'w/__init__.py': 'def z():\n    pass\n', 'w/sub.py': 'def u():\n    pass\n', 'lib/w/__init__.py': 'def z():\n    pass\n', 'lib/w/sub.py': 'def u():\n    pass\n', 'lib/setup.py': '', 'setup.py': '', 'src/w.py': 'def z():\n    pass\n' },
+            pool: { 'p/__init__.py': 'def x():\n    pass\n', 'p/q/__init__.py': 'def t():\n    pass\n', 'p/m.py': 'def f():\n    pass\n', 'p/m/__init__.py': 'def f():\n    pass\n', 'p/q/s.py': 'def t():\n    pass\n', 'p/q/s/__init__.py': 'def t():\n    pass\n', 'p/x.py': 'def y():\n    pass\n', 'w.py': 'def z():\n    pass\n', 'w/__init__.py': 'def z():\n    pass\n', 'w/sub.py': 'def u():\n    pass\n', 'lib/w/__init__.py': 'def z():\n    pass\n', 'lib/w/sub.py': 'def u():\n    pass\n', 'lib/setup.py': '', 'setup.py': '', 'far/pyproject.toml': '[project]\n', 'far/w.py': 'def z():\n    pass\n', 'src/w.py': 'def z():\n    pass\n' },
         },
         php: {
             base: {
@@ -519,7 +528,7 @@ describe('relinking, fuzz per language', () => {
         },
         go: {
             base: { 'go.mod': 'module ex.com/m\n', 'cmd/main.go': 'package main\nimport "ex.com/m"\nimport "ex.com/m/p"\nimport q "ex.com/m/p/q"\nfunc main() { m.Root(); p.A(); p.B(); q.C() }\n' },
-            pool: { 'root.go': 'package m\nfunc Root() {}\n', 'root2.go': 'package m\nfunc Other() {}\n', 'p/a.go': 'package p\nfunc A() {}\n', 'p/b.go': 'package p\nfunc B() {}\n', 'p/b_test.go': 'package p\nfunc T() {}\n', 'p/q/c.go': 'package q\nfunc C() {}\n' },
+            pool: { 'go.mod': 'module ex.com/zz\n', 'cmd/go.mod': 'module ex.com/m\n', 'p/go.mod': 'module ex.com/m/p\n', 'cmd/p/a.go': 'package p\nfunc A() {}\n', 'root.go': 'package m\nfunc Root() {}\n', 'root2.go': 'package m\nfunc Other() {}\n', 'p/a.go': 'package p\nfunc A() {}\n', 'p/b.go': 'package p\nfunc B() {}\n', 'p/b_test.go': 'package p\nfunc T() {}\n', 'p/q/c.go': 'package q\nfunc C() {}\n' },
         },
         rust: {
             base: { 'src/lib.rs': 'mod util;\nmod a;\nuse crate::util::f;\npub fn g() { f(); }\n', 'src/z.rs': 'use crate::util::f;\npub fn z() { f(); }\n', 'src/a/b.rs': 'use super::h;\nuse crate::util::f;\npub fn bb() { h(); f(); }\n', 'src/a/b/c.rs': 'use crate::util::f;\nuse super::bb;\npub fn cc() { f(); bb(); }\n' },

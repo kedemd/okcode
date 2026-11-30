@@ -586,7 +586,7 @@ impl Drop for SyncGuard {
 /// (`FIELD_RESOLVER_PENDING`) instead of recording an FTS error and dropping the document.
 const PENDING: &str = "FIELD_RESOLVER_PENDING";
 
-/// A text a resolver asked the facade for, by (facade, rel, hash). Keyed by the facade too: two stores in one process
+/// A text a resolver asked the facade for. Keyed by the facade too: two stores in one process
 /// index the same names (consecutive tests), and a read left in flight by one facade must never stall another.
 struct Slot {
     since: std::time::Instant,
@@ -601,65 +601,53 @@ fn hash_matches(bytes: &[u8], h: &str) -> bool {
     h.len() != 40 || !h.bytes().all(|b| b.is_ascii_hexdigit()) || crate::workspace::state::sha1_upper(bytes).eq_ignore_ascii_case(h)
 }
 
-/// The files a content index could not be given the recorded text of, rel -> that row's hash. A trigram index keeps such a
-/// file as `unvouched`; okdb's WORD index has no such state (it skips the file and keeps what it had), so every answer
-/// that trusts the word index adds these. Kept in META for other processes and later opens; an entry goes once the
-/// row's hash changed (the file was indexed anew, or failed anew under that hash).
-#[derive(Default)]
-pub struct Unread {
-    mem: Mutex<HashMap<String, String>>,
-    dirty: std::sync::atomic::AtomicBool,
-}
-
+/// META's record of the files a content index could not be given the recorded text of: rel -> that row's hash. A
+/// trigram index keeps such a file as `unvouched`; okdb's WORD index has no such state (it skips the file and keeps what
+/// it had), so every answer that trusts the word index adds these. okdb only ever receives the error after the record is
+/// committed (`owner_read`), so an index that got past the change has its record in META, whichever process drained it
+/// and however it died. An entry goes once the row's hash changed (the index lags then, until it is indexed anew or fails
+/// anew, with its own record).
 const UNREAD_KEY: &str = "fts.unread";
 /// More than this: the word index is not trusted at all.
 const UNREAD_MAX: usize = 2000;
 
-impl Unread {
-    fn add(&self, rel: &str, hash: &str) {
-        let mut m = self.mem.lock().unwrap_or_else(|e| e.into_inner());
-        if m.insert(rel.to_string(), hash.to_string()).as_deref() != Some(hash) {
-            self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
+/// None = too many to list, or META not readable: do not trust the word index.
+fn unread(db: &DbHost, env: &str) -> Option<HashSet<String>> {
+    let row = db.call("env", Some(env), "get", vec![json!(META), json!(UNREAD_KEY)]).ok()?;
+    if row.get("all") == Some(&Value::Bool(true)) {
+        return None;
     }
-    /// None = too many to list.
-    fn all(&self, db: &DbHost, env: &str) -> Option<HashSet<String>> {
-        let mut out: HashSet<String> = self.mem.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect();
-        let row = db.call("env", Some(env), "get", vec![json!(META), json!(UNREAD_KEY)]).unwrap_or(Value::Null);
-        out.extend(row.get("files").and_then(Value::as_object).into_iter().flatten().map(|(k, _)| k.clone()));
-        (out.len() <= UNREAD_MAX && row.get("all") != Some(&Value::Bool(true))).then_some(out)
-    }
-    /// Write what is new to META (never on the db owner thread).
-    pub fn persist(&self, db: &DbHost, env: &str) {
-        if !self.dirty.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            return;
+    Some(row.get("files").and_then(Value::as_object).into_iter().flatten().map(|(k, _)| k.clone()).collect())
+}
+
+/// Commit the record of `items` (rel, hash); true = it is in META. Never on the db owner thread, never holding a lock.
+fn record_unread(db: &DbHost, env: &str, items: &[(String, String)]) -> bool {
+    for _ in 0..16 {
+        let Ok(e) = db.call("env", Some(env), "getEntry", vec![json!(META), json!(UNREAD_KEY)]) else { return false };
+        let v = e.get("value").cloned().unwrap_or(Value::Null);
+        let mut files: Map<String, Value> = v.get("files").and_then(Value::as_object).cloned().unwrap_or_default();
+        if v.get("all") == Some(&Value::Bool(true)) || items.iter().all(|(r, h)| files.get(r) == Some(&json!(h))) {
+            return true;
         }
-        for _ in 0..16 {
-            let e = db.call("env", Some(env), "getEntry", vec![json!(META), json!(UNREAD_KEY)]).unwrap_or(Value::Null);
-            if e.get("value").and_then(|v| v.get("all")) == Some(&Value::Bool(true)) {
-                return;
-            }
-            let mut files: Map<String, Value> = e.get("value").and_then(|v| v.get("files")).and_then(Value::as_object).cloned().unwrap_or_default();
-            files.extend(self.mem.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (k.clone(), json!(v))));
-            let keys: Vec<String> = files.keys().cloned().collect();
-            if let Ok(Value::Array(rows)) = db.call("env", Some(env), "getMany", vec![json!(FILES), json!(keys)]) {
-                for (k, row) in keys.iter().zip(&rows) {
-                    if row_str(row, "hash").map(|h| json!(h)) != files.get(k).cloned() {
-                        files.remove(k);
-                    }
+        let keys: Vec<String> = files.keys().cloned().collect();
+        if let Ok(Value::Array(rows)) = db.call("env", Some(env), "getMany", vec![json!(FILES), json!(keys)]) {
+            for (k, row) in keys.iter().zip(&rows) {
+                if row_str(row, "hash").map(|h| json!(h)).as_ref() != files.get(k) {
+                    files.remove(k);
                 }
             }
-            let v = if files.len() > UNREAD_MAX { json!({ "all": true }) } else { json!({ "files": files }) };
-            let act = match e.get("version").and_then(Value::as_u64) {
-                Some(ver) => json!({ "action": "put", "args": [META, UNREAD_KEY, v, { "ifVersion": ver }] }),
-                None => json!({ "action": "create", "args": [META, UNREAD_KEY, v] }),
-            };
-            if db.call("env", Some(env), "commit", vec![json!([act])]).is_ok() {
-                return;
-            }
         }
-        self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+        files.extend(items.iter().map(|(r, h)| (r.clone(), json!(h))));
+        let v = if files.len() > UNREAD_MAX { json!({ "all": true }) } else { json!({ "files": files }) };
+        let act = match e.get("version").and_then(Value::as_u64) {
+            Some(ver) => json!({ "action": "put", "args": [META, UNREAD_KEY, v, { "ifVersion": ver }] }),
+            None => json!({ "action": "create", "args": [META, UNREAD_KEY, v] }),
+        };
+        if db.call("env", Some(env), "commit", vec![json!([act])]).is_ok() {
+            return true;
+        }
     }
+    false
 }
 
 /// What `owner_read` answers for one file.
@@ -673,10 +661,14 @@ pub(crate) enum Got {
     Pending,
 }
 
+/// By (facade, store, rel, hash): the store too, as an answer is an error only once ITS META has the record.
 static READS: std::sync::Mutex<Option<HashMap<String, Slot>>> = std::sync::Mutex::new(None);
 /// A read in flight longer than this is given up (a hung facade: the next ask reads again), and one delivered but not
 /// asked for that long is dropped.
 const READ_KEEP: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Commit the record of unreadable items; true = durable.
+pub(crate) type Record = Arc<dyn Fn(&[(String, String)]) -> bool + Send + Sync>;
 
 fn fac_id(acc: &Arc<dyn Access>) -> usize {
     Arc::as_ptr(acc) as *const () as usize
@@ -694,11 +686,14 @@ pub(crate) fn purge_reads(acc: &Arc<dyn Access>) {
 /// which may be blocked on this very thread by a sync call, so this NEVER waits: it takes what an earlier
 /// call's background read delivered, starts reads for the rest, and reports those as pending. The
 /// caller marks such items `FIELD_RESOLVER_PENDING`, which okdb retries; nothing is dropped.
-pub(crate) fn owner_read(acc: &Arc<dyn Access>, items: Vec<(String, String)>) -> Vec<Got> {
+/// `Unreadable` is answered only once `record` (on the reader thread, which holds no lock then: the owner keeps
+/// answering PENDING and is free to run the commit) said it is durable; until then the item stays pending.
+pub(crate) fn owner_read(acc: &Arc<dyn Access>, store: &str, record: &Record, items: Vec<(String, String)>) -> Vec<Got> {
     use std::time::{Duration, Instant};
     let sync_pending = SYNC_PENDING.load(std::sync::atomic::Ordering::SeqCst) > 0;
     let fac = fac_id(acc);
-    let key = move |r: &str, h: &str| format!("{fac:x}\0{r}\0{h}");
+    let pre = format!("{fac:x}\0{store}\0");
+    let key = move |r: &str, h: &str| format!("{pre}{r}\0{h}");
     let mut out = Vec::with_capacity(items.len());
     let mut start: Vec<(String, String)> = Vec::new();
     {
@@ -727,34 +722,51 @@ pub(crate) fn owner_read(acc: &Arc<dyn Access>, items: Vec<(String, String)>) ->
         }
     }
     if !start.is_empty() {
-        let a = acc.clone();
+        let (a, record) = (acc.clone(), record.clone());
         std::thread::spawn(move || {
             let rels: Vec<String> = start.iter().map(|(r, _)| r.clone()).collect();
-            let got = a.read(&rels);
-            let mut g = READS.lock().unwrap_or_else(|e| e.into_inner());
-            let m = g.get_or_insert_with(HashMap::new);
-            // a failed read is not "no content": read again after the pause; the items stay pending
-            let Ok(got) = got else {
-                for (r, h) in &start {
-                    if let Some(s) = m.get_mut(&key(r, h)).filter(|s| s.got.is_none()) {
-                        let d = s.retry.map_or(Duration::from_millis(50), |(_, d)| (d * 2).min(Duration::from_secs(5)));
-                        s.retry = Some((Instant::now() + d, d));
-                        s.since = Instant::now();
+            let got = a.read(&rels).ok();
+            // a failed read is not "no content", and neither is an unreadable file nobody recorded: not published
+            let mut publish: Vec<(String, Got)> = Vec::new();
+            let mut bad: Vec<((String, String), Got)> = Vec::new();
+            let mut failed: Vec<String> = Vec::new();
+            match got {
+                None => failed.extend(start.iter().map(|(r, h)| key(r, h))),
+                Some(got) => {
+                    let mut have: HashMap<String, Vec<u8>> = got.into_iter().collect();
+                    for (r, h) in &start {
+                        // what the row says, or nothing: a file the facade did not return (unreadable, gone) or whose
+                        // bytes are not the row's (changed since the row was written) is never handed over as text
+                        match have.remove(r) {
+                            Some(b) if hash_matches(&b, h) => publish.push((key(r, h), Got::Text(b))),
+                            other => bad.push(((r.clone(), h.clone()), Got::Unreadable(other))),
+                        }
                     }
                 }
-                return;
-            };
-            let mut have: HashMap<String, Vec<u8>> = got.into_iter().collect();
-            for (r, h) in &start {
-                // purged meanwhile (stop, reset, close, hung): dropped
-                let Some(slot) = m.get_mut(&key(r, h)) else { continue };
-                // what the row says, or nothing: a file the facade did not return (unreadable, gone) or whose bytes
-                // are not the row's (changed since the row was written) is never handed over as text
-                slot.since = Instant::now();
-                slot.got = Some(match have.remove(r) {
-                    Some(b) if hash_matches(&b, h) => Got::Text(b),
-                    other => Got::Unreadable(other),
-                });
+            }
+            if !bad.is_empty() {
+                // purged meanwhile (stop, close): nobody will be answered, so nothing is written either
+                bad.retain(|((r, h), _)| READS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&key(r, h))));
+                let items: Vec<(String, String)> = bad.iter().map(|(i, _)| i.clone()).collect();
+                if items.is_empty() || record(&items) {
+                    publish.extend(bad.into_iter().map(|((r, h), g)| (key(&r, &h), g)));
+                } else {
+                    failed.extend(items.iter().map(|(r, h)| key(r, h)));
+                }
+            }
+            let mut g = READS.lock().unwrap_or_else(|e| e.into_inner());
+            let m = g.get_or_insert_with(HashMap::new);
+            for (k, got) in publish {
+                // (purged meanwhile: dropped)
+                if let Some(s) = m.get_mut(&k) {
+                    (s.since, s.got) = (Instant::now(), Some(got));
+                }
+            }
+            for k in failed {
+                if let Some(s) = m.get_mut(&k).filter(|s| s.got.is_none()) {
+                    let d = s.retry.map_or(Duration::from_millis(50), |(_, d)| (d * 2).min(Duration::from_secs(5)));
+                    (s.since, s.retry) = (Instant::now(), Some((Instant::now() + d, d)));
+                }
             }
         });
     }
@@ -783,7 +795,6 @@ pub struct Store {
     tri_query: bool,
     /// builds of the content indexes (fts_build.rs)
     builder: Arc<Builder>,
-    unread: Arc<Unread>,
     /// containsQuery threw INVALID_FTS / NOT_FOUND once: logged, not asked again
     cq_failed: std::sync::atomic::AtomicBool,
     /// `db.role.processors !== false`: this process drains derived work (FTS, embeddings)
@@ -1000,8 +1011,7 @@ impl Store {
             .ok()
             .and_then(|v| v.as_array().map(|a| !a.is_empty()))
             .unwrap_or(false);
-        let unread = Arc::new(Unread::default());
-        let builder = Builder::new(db.clone(), env_name.clone(), access.clone(), unread.clone(), log.clone());
+        let builder = Builder::new(db.clone(), env_name.clone(), access.clone(), log.clone());
         builder.clean_legacy(db.path());
         // ── resolved content ────────────────────────────────────
         // The workspace holds the text it has already read, keyed by rel and hash. A resolver batch
@@ -1010,7 +1020,11 @@ impl Store {
         // be the reason the JS thread is waited on (see `Stash`); a read still in flight answers PENDING and
         // okdb holds and retries the item.
         // Err(Got): pending, or not readable as the row says (never vouched).
-        let un = unread.clone();
+        let reads_of = format!("{}\0{env_name}", db.path().display());
+        let record: Record = {
+            let (db, env) = (Arc::downgrade(&db), env_name.clone());
+            Arc::new(move |items| db.upgrade().is_some_and(|db| record_unread(&db, &env, items)))
+        };
         let texts_of = Arc::new(move |items: &[Value]| -> Vec<std::result::Result<Option<String>, Got>> {
             let mut out: Vec<std::result::Result<Option<String>, Got>> = (0..items.len()).map(|_| Ok(None)).collect();
             let mut need: Vec<usize> = Vec::new();
@@ -1032,20 +1046,17 @@ impl Store {
             if !need.is_empty() {
                 let want: Vec<(String, String)> =
                     need.iter().map(|&i| (row_str(&items[i]["row"], "rel").unwrap_or("").to_string(), row_str(&items[i]["row"], "hash").unwrap_or("").to_string())).collect();
-                for (&i, got) in need.iter().zip(owner_read(&acc, want)) {
+                for (&i, got) in need.iter().zip(owner_read(&acc, &reads_of, &record, want)) {
                     out[i] = match got {
                         Got::Text(b) => Ok(Some(String::from_utf8_lossy(&b).into_owned())),
                         other => Err(other),
                     };
-                    if let Err(Got::Unreadable(_)) = &out[i] {
-                        un.add(row_str(&items[i]["row"], "rel").unwrap_or(""), row_str(&items[i]["row"], "hash").unwrap_or(""));
-                    }
                 }
             }
             out
         });
         // A resolver error makes okdb index the file as UNVOUCHED in a trigram index (always a candidate) and leave a word
-        // index's postings of it as they are (the error is recorded; see `Unread`): never "this file is empty".
+        // index's postings of it as they are (see `UNREAD_KEY`): never "this file is empty".
         let pending = |got: Got| match got {
             Got::Pending => json!({ "__error": true, "code": PENDING, "message": "content read in flight" }),
             _ => json!({ "__error": true, "code": "OKCODE_CONTENT_UNREADABLE", "message": "content not readable as recorded (unreadable, gone or changed since)" }),
@@ -1136,7 +1147,6 @@ impl Store {
             tri_supported,
             tri_query,
             builder,
-            unread,
             cq_failed: std::sync::atomic::AtomicBool::new(false),
             drains,
             creates,
@@ -1147,7 +1157,6 @@ impl Store {
             log,
             ids: RwLock::new(Ids::default()),
         };
-        store.unread.persist(&store.db, &store.env_name); // what a build above could not read
         for p in &opts.profiles {
             store.ensure_profile(p)?;
         }
@@ -2298,7 +2307,6 @@ impl Store {
                     let _ = self.db.call("fts", None, "flush", vec![json!(FILES), json!(self.env_name)]);
                 }
             }
-            self.unread.persist(&self.db, &self.env_name);
             Ok(SaveOutcome { written, failed })
         })();
         if let (Ok(_), true, true) = (&outcome, self.drains && self.content_fts, self.profiles.lock().map_or(true, |p| p.is_empty())) {
@@ -2572,20 +2580,28 @@ impl Store {
         self.content_candidates(literal)
     }
 
-    /// What the word index may have missed (see `Unread`). None = too much to trust it.
+    /// What the word index may have missed (see `UNREAD_KEY`). None = do not trust it. To be asked BEFORE and AFTER the
+    /// index's answer, and united. After: an answer that got past a skipped change comes after the error reached okdb, so
+    /// after the record's commit (a change not got past is pending to okdb, or the answer is null). Before: an entry
+    /// dropped in between (its row was written anew) is one the answer, given before that write, may still need.
     pub fn word_unread(&self) -> Option<HashSet<String>> {
-        self.unread.all(&self.db, &self.env_name)
+        unread(&self.db, &self.env_name)
     }
 
     /// `content_candidates` in okdb's key order, de-duplicated (the order a JS `Set` would iterate in), then the files
     /// the index may have missed.
     pub fn content_candidates_ordered(&self, literal: &str) -> Result<Option<Vec<String>>> {
-        let Some(mut unread) = self.word_unread() else { return Ok(None) };
-        let Some(mut out) = self.word_answer(literal)? else { return Ok(None) };
-        for k in &out {
-            unread.remove(k);
+        if !self.content_fts {
+            return Ok(None);
         }
-        out.extend(unread);
+        let Some(mut missed) = self.word_unread() else { return Ok(None) };
+        let Some(mut out) = self.word_answer(literal)? else { return Ok(None) };
+        let Some(after) = self.word_unread() else { return Ok(None) };
+        missed.extend(after);
+        for k in &out {
+            missed.remove(k);
+        }
+        out.extend(missed);
         Ok(Some(out))
     }
 
@@ -3342,5 +3358,80 @@ mod tests {
         assert_eq!(indexed_text(None), "");
         assert_eq!(indexed_text(Some(&json!({"$re": "a+", "flags": "g"}))), "/a+/g");
         assert_eq!(sym_key("a.js", "f", "3"), "a.js::f::3");
+    }
+}
+
+#[cfg(test)]
+mod owner_read_tests {
+    use super::*;
+    use okcode_analysis::access::fn_access::fn_access;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn ask_until(mut f: impl FnMut() -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end {
+            if f() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// The error reaches okdb only after its record is committed; a record that blocks or fails leaves it pending.
+    #[test]
+    fn unreadable_is_published_after_its_record() {
+        let good = b"text".to_vec();
+        let h = crate::workspace::state::sha1_upper(&good);
+        let g = good.clone();
+        // `gone` is not returned, `other` has other bytes than recorded
+        let acc: Arc<dyn Access> = Arc::new(fn_access(Box::new(|_| Ok(vec![])), Box::new(move |p| Ok(p.iter().filter(|p| *p != "gone").map(|p| (p.clone(), g.clone())).collect())), None));
+        let items = || vec![("gone".to_string(), h.clone()), ("other".to_string(), "0".repeat(40))];
+        let (tx, rx) = mpsc::channel::<bool>();
+        let (rx, calls) = (Mutex::new(rx), Arc::new(Mutex::new(Vec::new())));
+        let c = calls.clone();
+        let record: Record = Arc::new(move |i| {
+            c.lock().unwrap().push(i.to_vec());
+            rx.lock().unwrap().recv().unwrap()
+        });
+        let pending = |v: &[Got]| v.iter().all(|g| *g == Got::Pending);
+        assert!(pending(&owner_read(&acc, "s", &record, items())));
+        assert!(ask_until(|| calls.lock().unwrap().len() == 1), "the record is asked for");
+        // committing: the owner is answered at once, and pending (no lock is held, nothing published)
+        for _ in 0..20 {
+            let t = Instant::now();
+            assert!(pending(&owner_read(&acc, "s", &record, items())));
+            assert!(t.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        tx.send(false).unwrap(); // the commit failed: still pending, asked again after the pause
+        assert!(ask_until(|| {
+            assert!(pending(&owner_read(&acc, "s", &record, items())));
+            calls.lock().unwrap().len() == 2
+        }));
+        tx.send(true).unwrap();
+        let mut got = vec![];
+        assert!(ask_until(|| {
+            got = owner_read(&acc, "s", &record, items());
+            !pending(&got)
+        }));
+        assert_eq!(got, vec![Got::Unreadable(None), Got::Unreadable(Some(good.clone()))]);
+        // another store over the same facade has its own answer, and its own record
+        assert!(pending(&owner_read(&acc, "t", &record, items())));
+        assert!(ask_until(|| calls.lock().unwrap().len() == 3));
+        // purged while committing (stop, close): the answer is dropped
+        purge_reads(&acc);
+        tx.send(true).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(READS.lock().unwrap().as_ref().unwrap().keys().all(|k| !k.contains("\0t\0")));
+        // a readable file needs no record
+        let ok = || vec![("fine".to_string(), h.clone())];
+        let mut got = vec![];
+        assert!(ask_until(|| {
+            got = owner_read(&acc, "s", &record, ok());
+            !pending(&got)
+        }));
+        assert_eq!((got, calls.lock().unwrap().len()), (vec![Got::Text(good)], 3));
     }
 }

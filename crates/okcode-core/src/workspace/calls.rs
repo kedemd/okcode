@@ -16,7 +16,14 @@
 //!     `foo` defined by that module (`module`).
 //!   - `C.foo()`, `C` a class (local or imported): `C.foo` (`static`).
 //!   - `x.foo()`, `x` bound in the same function by `x = new C()` / `x = C()`: `C.foo` (`new`).
+//!   - PHP `$g->run()`: `C.run` when the extractor proved `$g` still holds `new C()` there (`new`).
 //!   - any other receiver: `ambiguous`; its candidates are the symbols of that name (read on demand).
+//!
+//! Functions passed as values (`apply(target)`) are `kind: "value"` rows: `target` like a call's, `name` =
+//! `&name` (so the name index of calls is not diluted). They are never callers and never followed. Only
+//! what the extractors proved by scope is bound (their facts are `bind` references whose `of` starts with
+//! `=`: php.rs, pyvalues.rs, values.rs); one whose module resolves but does not prove the export is kept
+//! unresolved as `target` = `rel#=name`, which nothing queries: it re-resolves this file when `rel` changes.
 //!
 //! Freshness: `callfiles` keeps, per file, the hash and symbol signature its rows came from. Before a
 //! query (and after a sync) the files whose hash moved are resolved again, plus every file that called
@@ -104,6 +111,82 @@ struct Ctx<'a> {
     edges: &'a dyn Imports,
     /// whether anything in the workspace defines a name (None: keep every site)
     defined: Option<&'a dyn Fn(&str) -> bool>,
+    /// per file: exported name → the function it certainly is (see `exports_in`)
+    exports: &'a HashMap<String, HashMap<String, String>>,
+    /// per file, built when first asked: its symbols by path (`only`, `php_method`)
+    index: std::cell::RefCell<HashMap<String, std::rc::Rc<PathIndex>>>,
+}
+
+/// A file's symbols by path: how many share it and whether all are top-level, the first one's kind and position.
+type PathIndex = HashMap<String, (usize, bool, String, usize)>;
+
+/// The innermost symbol on each line, for a file asked about many lines (`owner_of`, which scans).
+struct Owners(Vec<usize>);
+impl Owners {
+    fn new(f: &FileRecord, last: i64) -> Owners {
+        let mut at: Vec<(i64, usize, i64)> = Vec::new();
+        for (i, s) in f.symbols.iter().enumerate() {
+            if let (Some(a), Some(b)) = (s.line_start(), s.line_end()) {
+                let (a, b) = (a as i64, b as i64);
+                at.push((b - a, i, a));
+            }
+        }
+        at.sort();
+        let n = last.max(0) as usize + 1;
+        let mut own = vec![usize::MAX; n];
+        // next line not painted yet (path-compressed), so every line is painted once
+        let mut next: Vec<usize> = (0..=n).collect();
+        for (span, i, a) in at {
+            let (lo, hi) = (a.max(0) as usize, (a + span).min(last));
+            let mut l = lo.min(n);
+            loop {
+                let mut r = l;
+                while next[r] != r {
+                    next[r] = next[next[r]];
+                    r = next[r];
+                }
+                if r >= n || r as i64 > hi {
+                    break;
+                }
+                own[r] = i;
+                next[r] = r + 1;
+                l = r + 1;
+            }
+        }
+        Owners(own)
+    }
+    fn of<'f>(&self, f: &'f FileRecord, line: i64) -> Option<&'f Sym> {
+        let i = *self.0.get(usize::try_from(line).ok()?)?;
+        f.symbols.get(i)
+    }
+}
+
+/// A file's `bind` references by name.
+#[derive(Default)]
+struct Binds {
+    /// `x = new C()`: name → (line, class)
+    locals: HashMap<String, Vec<(i64, String)>>,
+    /// PHP: (`$g`, line of a `$g->…()`) → class key
+    php: HashMap<(String, i64), String>,
+}
+
+/// A `bind` reference that is an extractor's proven fact, not a local's class: its `of` without the `=`.
+fn fact_of(r: &Value) -> Option<&str> {
+    if r.get("kind").and_then(Value::as_str) != Some("bind") {
+        return None;
+    }
+    r.get("of").and_then(Value::as_str)?.strip_prefix('=')
+}
+
+/// The functions a file certainly exports, by exported name (one name exported twice is none).
+fn exports_in(refs: &[Value]) -> HashMap<String, String> {
+    let mut out: HashMap<String, Option<String>> = HashMap::new();
+    for r in refs {
+        if let (Some(x), Some(n)) = (fact_of(r).and_then(|f| f.strip_prefix("export:")), r.get("name").and_then(Value::as_str)) {
+            out.entry(x.to_string()).and_modify(|e| *e = None).or_insert(Some(n.to_string()));
+        }
+    }
+    out.into_iter().filter_map(|(k, v)| Some((k, v?))).collect()
 }
 
 fn is_top(s: &Sym) -> bool {
@@ -114,13 +197,33 @@ fn sym_path(s: &Sym) -> String {
 }
 
 impl<'a> Ctx<'a> {
+    fn paths(&self, rel: &str) -> Option<std::rc::Rc<PathIndex>> {
+        if let Some(x) = self.index.borrow().get(rel) {
+            return Some(x.clone());
+        }
+        let mut m: PathIndex = HashMap::new();
+        for (i, s) in self.files.get(rel)?.symbols.iter().enumerate() {
+            let e = m.entry(sym_path(s)).or_insert_with(|| (0, true, s.kind().unwrap_or("").to_string(), i));
+            e.0 += 1;
+            e.1 &= is_top(s);
+        }
+        let m = std::rc::Rc::new(m);
+        self.index.borrow_mut().insert(rel.to_string(), m.clone());
+        Some(m)
+    }
     fn top_def(&self, rel: &str, name: &str) -> Option<&'a Sym> {
-        self.files.get(rel)?.symbols.iter().find(|s| is_top(s) && s.name() == Some(name))
+        let f = self.files.get(rel)?;
+        // a top-level symbol's path is its name (any other shape is found by looking)
+        match self.paths(rel)?.get(name) {
+            Some(&(_, true, _, i)) if f.symbols[i].name() == Some(name) => Some(&f.symbols[i]),
+            None if !name.contains('.') => None,
+            _ => f.symbols.iter().find(|s| is_top(s) && s.name() == Some(name)),
+        }
     }
     /// `class.name` in `rel` (a method or static member).
     fn member(&self, rel: &str, class: &str, name: &str) -> Option<String> {
         let want = format!("{class}.{name}");
-        self.files.get(rel)?.symbols.iter().find(|s| sym_path(s) == want).map(|_| want)
+        self.paths(rel)?.contains_key(&want).then_some(want)
     }
 
     /// What the local name `local` is bound to by this file's imports: Some((target rel or "" when the
@@ -177,9 +280,9 @@ impl<'a> Ctx<'a> {
         self.exported(&to, &imported)
     }
 
-    fn resolve(&self, f: &FileRecord, name: &str, line: i64, recv: Option<&str>, binds: &[(String, i64, String)]) -> Resolved {
-        let owner = owner_of(f, line);
+    fn resolve(&self, f: &FileRecord, name: &str, line: i64, recv: Option<&str>, binds: &Binds, owner: Option<&Sym>) -> Resolved {
         match recv {
+            Some(r) if f.lang == "php" && !r.starts_with('$') => ("ambiguous", "receiver", None),
             None => {
                 if let Some(s) = self.top_def(&f.rel, name) {
                     return ("resolved", "local", Some(format!("{}#{}", f.rel, sym_path(s))));
@@ -233,6 +336,14 @@ impl<'a> Ctx<'a> {
                     }
                     return ("ambiguous", "static", None);
                 }
+                // PHP: the extractor decides per call site which class `$g` holds, or nothing does
+                if f.lang == "php" {
+                    let class = binds.php.get(&(r.to_string(), line));
+                    return match class.and_then(|key| self.php_method(f, key, name)) {
+                        Some(t) => ("resolved", "new", Some(t)),
+                        None => ("ambiguous", "receiver", None),
+                    };
+                }
                 // a class of this file
                 if let Some(s) = self.top_def(&f.rel, r).filter(|s| s.kind() == Some("class")) {
                     if let Some(p) = self.member(&f.rel, &sym_path(s), name) {
@@ -241,8 +352,8 @@ impl<'a> Ctx<'a> {
                 }
                 // a local bound by `x = new C()` / `x = C()` earlier in the same function
                 let (lo, hi) = owner.map_or((1, line), |o| (o.line_start().unwrap_or(1.0) as i64, line));
-                let bound = binds.iter().filter(|(n, l, _)| n == r && *l >= lo && *l <= hi).max_by_key(|(_, l, _)| *l);
-                if let Some((_, _, class)) = bound {
+                let bound = binds.locals.get(r).into_iter().flatten().filter(|(l, _)| *l >= lo && *l <= hi).max_by_key(|(l, _)| *l);
+                if let Some((_, class)) = bound {
                     if let Some((cr, cp)) = self.class_seen_from(&f.rel, class) {
                         if let Some(p) = self.member(&cr, &cp, name) {
                             return ("resolved", "new", Some(format!("{cr}#{p}")));
@@ -288,33 +399,130 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// The one top-level symbol `name` of `rel`, when it is a `kind`.
+    fn only(&self, rel: &str, name: &str, kind: &str) -> Option<String> {
+        let ix = self.paths(rel)?;
+        let (n, top, k, _) = ix.get(name)?;
+        (*n == 1 && *top && k == kind).then(|| name.to_string())
+    }
+
+    /// PHP: the method `name` the class itself declares; `key` = `local:C` (this file) or `use:C` (an alias).
+    fn php_method(&self, f: &FileRecord, key: &str, name: &str) -> Option<String> {
+        let (rel, class) = match key.split_once(':')? {
+            ("local", c) => (f.rel.clone(), c.to_string()),
+            ("use", alias) => {
+                let mut hit: Option<(String, String)> = None;
+                for e in self.edges.imports_of(&f.rel).iter().filter(|e| e.kind.as_deref() == Some("import")) {
+                    for n in e.names.iter().flatten().filter(|n| n.local.as_deref() == Some(alias)) {
+                        if n.imported.is_none() || e.name != n.imported {
+                            continue;
+                        }
+                        let found = (e.to.clone(), n.imported.clone()?);
+                        if hit.as_ref().is_some_and(|h| *h != found) {
+                            return None;
+                        }
+                        hit = Some(found);
+                    }
+                }
+                hit?
+            }
+            _ => return None,
+        };
+        let class = self.only(&rel, &class, "class")?;
+        let want = format!("{class}.{name}");
+        let ix = self.paths(&rel)?;
+        let (n, _, k, _) = ix.get(&want)?;
+        (*n == 1 && k == "method").then(|| format!("{rel}#{want}"))
+    }
+
+    /// A function passed as a value (`fact` as the extractor wrote it): (status, via, target), or None
+    /// when nothing here can ever be it.
+    fn resolve_value(&self, f: &FileRecord, name: &str, fact: &str, by_from: &HashMap<&str, Vec<&Edge>>) -> Option<Resolved> {
+        if fact == "fn" {
+            return Some(("resolved", "local", Some(format!("{}#{}", f.rel, self.only(&f.rel, name, "function")?))));
+        }
+        if let Some(key) = fact.strip_prefix("fn:") {
+            return Some(("resolved", "callable", Some(self.php_method(f, key, name)?)));
+        }
+        let (via, imported, from) = match fact.strip_prefix("use:") {
+            Some(x) => {
+                let (i, m) = x.split_once(':')?;
+                ("import", i, m)
+            }
+            None => ("module", name, fact.strip_prefix("mod:")?),
+        };
+        let mut to: Option<&str> = None;
+        for e in by_from.get(from).into_iter().flatten() {
+            // Python: `from pkg import name` may name a submodule (no edge name); `import m` is its own kind
+            if f.lang == "python" && (via == "module") != (e.kind.as_deref() == Some("modimport")) {
+                continue;
+            }
+            if f.lang == "python" && via == "import" && e.name.as_deref() != Some(imported) {
+                continue;
+            }
+            if to.is_some_and(|t| t != e.to) {
+                return None;
+            }
+            to = Some(&e.to);
+        }
+        let to = to?;
+        let def = self.exports.get(to).and_then(|x| x.get(imported)).and_then(|d| self.only(to, d, "function"));
+        Some(match def {
+            Some(p) => ("resolved", via, Some(format!("{to}#{p}"))),
+            None => ("unresolved", via, Some(format!("{to}#={imported}"))),
+        })
+    }
+
     /// Every link row of one file, from its call sites and supertypes (`refs`: the record's own when
     /// freshly parsed, else the stored ones).
     fn rows_of(&self, f: &FileRecord, refs: Vec<Value>) -> Vec<Value> {
-        let binds: Vec<(String, i64, String)> = refs
-            .iter()
-            .filter(|r| r.get("kind").and_then(Value::as_str) == Some("bind"))
-            .filter_map(|r| Some((r.get("name")?.as_str()?.to_string(), r.get("line")?.as_i64()?, r.get("of")?.as_str()?.to_string())))
-            .collect();
+        let mut binds = Binds::default();
+        for r in refs.iter().filter(|r| r.get("kind").and_then(Value::as_str) == Some("bind")) {
+            let (Some(n), Some(l), Some(of)) = (r.get("name").and_then(Value::as_str), r.get("line").and_then(Value::as_i64), r.get("of").and_then(Value::as_str)) else { continue };
+            match of.strip_prefix('=') {
+                None => binds.locals.entry(n.to_string()).or_default().push((l, of.to_string())),
+                Some(x) => {
+                    if let Some(key) = x.strip_prefix("new:") {
+                        binds.php.entry((n.to_string(), l)).or_insert_with(|| key.to_string());
+                    }
+                }
+            }
+        }
+        let last = refs.iter().filter_map(|r| r.get("line").and_then(Value::as_i64)).max().unwrap_or(0).min(10_000_000);
+        let owners = Owners::new(f, last);
+        // edges by specifier, for the value references
+        let mut by_from: HashMap<&str, Vec<&Edge>> = HashMap::new();
+        for e in self.edges.imports_of(&f.rel).iter().filter(|e| !e.reexport && !e.to.is_empty()) {
+            by_from.entry(e.from.as_deref().unwrap_or("")).or_default().push(e);
+        }
         // One row per (kind, caller, name, target, status, via, receiver), its lines listed: a function
         // that calls the same thing many times is one row (sites = lines.len()). An `extends` row's
         // caller is the subtype.
         type Key = (&'static str, Option<String>, String, Option<String>, &'static str, &'static str, Option<String>);
         let mut groups: indexmap::IndexMap<Key, Vec<i64>> = indexmap::IndexMap::new();
         for r in &refs {
+            let fact = fact_of(r);
             let kind = match r.get("kind").and_then(Value::as_str) {
                 None | Some("call") => "call",
+                Some("bind") if fact.is_some_and(|x| !x.starts_with("new:") && !x.starts_with("export:")) => "value",
                 Some("extends") => "extends",
                 Some(_) => continue,
             };
             let (Some(name), Some(line)) = (r.get("name").and_then(Value::as_str), r.get("line").and_then(Value::as_i64)) else { continue };
             let recv = r.get("recv").and_then(Value::as_str);
+            if kind == "value" {
+                if let Some((st, via, t)) = self.resolve_value(f, name, fact.unwrap_or(""), &by_from) {
+                    let caller = owners.of(f, line).map(sym_path);
+                    groups.entry((kind, caller, format!("&{name}"), t, st, via, None)).or_default().push(line);
+                }
+                continue;
+            }
             let (status, via, target, caller) = if kind == "extends" {
                 let (st, via, t) = self.resolve_type(f, name, recv);
                 (st, via, t, r.get("of").and_then(Value::as_str).map(|of| subtype_path(f, of, line)))
             } else {
-                let (st, via, t) = self.resolve(f, name, line, recv, &binds);
-                (st, via, t, owner_of(f, line).map(sym_path))
+                let (st, via, t) = self.resolve(f, name, line, recv, &binds, owners.of(f, line));
+                (st, via, t, owners.of(f, line).map(sym_path))
             };
             groups.entry((kind, caller, name.to_string(), target, status, via, recv.map(String::from))).or_default().push(line);
         }
@@ -323,7 +531,7 @@ impl<'a> Ctx<'a> {
         let mut loose: indexmap::IndexMap<(&'static str, String, &'static str), Vec<Value>> = indexmap::IndexMap::new();
         let mut bound = Vec::new();
         for (k, lines) in groups {
-            if k.4 == "resolved" {
+            if k.4 == "resolved" || k.0 == "value" {
                 bound.push((k, lines));
             } else {
                 let at = loose.entry((k.0, k.2.clone(), k.4)).or_default();
@@ -717,7 +925,7 @@ impl Workspace {
         // Files whose resolution may read what moved, found through the link table's indexes (no edge
         // index is built): rows that resolved INTO it (target), rows that could not bind one of its
         // names before (name: a new definition makes them resolvable), docs linking to it.
-        if !done.is_empty() && (!moved.is_empty() || !removed.is_empty()) {
+        if !done.is_empty() {
             let mut extra: HashSet<String> = HashSet::new();
             let names_of: HashMap<String, Vec<String>> = {
                 let ix = self.read_ix();
@@ -733,6 +941,20 @@ impl Workspace {
                     })
                     .collect()
             };
+            // A file can stop (or start) proving an export while its symbols stay the same: files holding a
+            // value reference into a file whose bytes changed resolve again. (An analyser upgrade brings
+            // every file of the language here by itself.)
+            let analyser = |v: &str| v.split_once('|').map(|x| x.1.to_string());
+            let moved_set: HashSet<&String> = moved.iter().collect();
+            let edited: Vec<&String> = dirty
+                .iter()
+                .filter(|r| !moved_set.contains(r))
+                .filter(|r| matches!((done.get(*r), cur.get(*r)), (Some(d), Some(c)) if analyser(&d.0) == analyser(&c.0)))
+                .collect();
+            for rel in edited {
+                let (rows, _) = store.calls_where_prefix("target", &format!("{rel}#"))?;
+                extra.extend(rows.iter().filter(|r| is_kind(r, "value")).filter_map(|r| r.get("file").and_then(Value::as_str).map(String::from)));
+            }
             for rel in moved.iter().chain(removed.iter()) {
                 let (rows, _) = store.calls_where_prefix("target", &format!("{rel}#"))?;
                 extra.extend(rows.iter().filter_map(|r| r.get("file").and_then(Value::as_str).map(String::from)));
@@ -799,6 +1021,8 @@ impl Workspace {
         };
         // Resolved edges, kept across chunks (hub files are imported by nearly every chunk), bounded.
         let mut edge_cache: HashMap<String, Vec<Edge>> = HashMap::new();
+        // What each file certainly exports as a function (read once per file that a value comes from).
+        let mut exports: HashMap<String, HashMap<String, String>> = HashMap::new();
         let first_build = done.is_empty();
         let (mut t_refs, mut t_edges, mut t_rows, mut t_docs, mut t_write) = (0.0, 0.0, 0.0, 0.0, 0.0);
         for chunk in dirty.chunks(SYNC_CHUNK) {
@@ -866,10 +1090,38 @@ impl Workspace {
                 // Resolution reads the symbols of these files and the files they import from.
                 let mut need: Vec<String> = edges.keys().cloned().collect();
                 need.extend(edges.values().flatten().map(|e| e.to.clone()).filter(|t| !t.is_empty()));
+                // Where this chunk's value references come from: those files' proven exports.
+                let mut from: HashSet<String> = HashSet::new();
+                for rel in chunk {
+                    let fresh = ix.files.get(rel).and_then(|f| f.extra_get("references"));
+                    let refs = match &fresh {
+                        Some(Value::Array(a)) => a.as_slice(),
+                        _ => stored.get(rel).map(Vec::as_slice).unwrap_or(&[]),
+                    };
+                    let mods: HashSet<&str> = refs.iter().filter_map(fact_of).filter_map(|x| x.strip_prefix("mod:").or_else(|| x.strip_prefix("use:")?.split_once(':').map(|p| p.1))).collect();
+                    if mods.is_empty() {
+                        continue;
+                    }
+                    from.extend(edges.get(rel).into_iter().flatten().filter(|e| !e.to.is_empty() && e.from.as_deref().is_some_and(|m| mods.contains(m))).map(|e| e.to.clone()).filter(|t| !exports.contains_key(t)));
+                }
+                let mut unread: Vec<String> = Vec::new();
+                for t in from {
+                    match ix.files.get(&t).and_then(|f| f.extra_get("references")) {
+                        Some(Value::Array(a)) => {
+                            exports.insert(t, exports_in(&a));
+                        }
+                        _ => unread.push(t),
+                    }
+                }
                 drop(ix);
+                let got = store.references_of(&unread)?;
+                for t in unread {
+                    let e = got.get(&t).map(|a| exports_in(a)).unwrap_or_default();
+                    exports.insert(t, e);
+                }
                 self.ensure_file_symbols(&need)?;
                 let ix = self.read_ix();
-                let ctx = Ctx { files: &ix.files, edges: &edges, defined: Some(&defined) };
+                let ctx = Ctx { files: &ix.files, edges: &edges, defined: Some(&defined), exports: &exports, index: Default::default() };
                 let out = chunk
                     .iter()
                     .filter(|rel| !is_doc(rel))
@@ -1009,6 +1261,28 @@ impl Workspace {
                 "candidatesShown": candidates,
             },
         });
+        // Where the target is passed as a value: not calls, not counted above, not followed.
+        let mut values: Vec<Value> = Vec::new();
+        let mut value_sites = 0usize;
+        for (key, _) in &seeds {
+            for row in store.calls_where("target", key, None)?.0.iter().filter(|r| is_kind(r, "value")) {
+                value_sites += row.get("lines").and_then(Value::as_array).map_or(1, Vec::len);
+                let file = row["file"].as_str().unwrap_or("");
+                values.push(json!({
+                    "kind": "value reference",
+                    "from": format!("{file}#{}", row.get("caller").and_then(Value::as_str).unwrap_or("(top level)")),
+                    "file": file,
+                    "line": row["line"],
+                    "sites": row.get("lines").and_then(Value::as_array).map_or(1, Vec::len),
+                    "via": row["via"],
+                    "target": key,
+                }));
+            }
+        }
+        values.sort_by(|a, b| (a["file"].as_str(), a["line"].as_i64()).cmp(&(b["file"].as_str(), b["line"].as_i64())));
+        let value_total = values.len();
+        values.truncate(o.limit);
+        out["valueReferences"] = json!({ "total": value_total, "sites": value_sites, "capped": values.len() < value_total, "list": values });
         // A method's overrides in subtypes: a call through the base type may land in any of them.
         if let Some(ov) = self.overrides_for(&store, query)? {
             out["overrides"] = json!(ov);
@@ -1314,9 +1588,23 @@ impl Workspace {
 mod tests {
     use super::*;
 
+    fn refs_in(f: &FileRecord) -> Vec<Value> {
+        match f.extra_get("references") {
+            Some(Value::Array(a)) => a,
+            _ => Vec::new(),
+        }
+    }
+
     /// The `extends` rows of every file of a small workspace, as `subtype → target|(status)`.
     fn extends_rows(files: &[(&str, &str)]) -> Vec<String> {
-        let dir = std::env::temp_dir().join(format!("okcode-types-{}-{}", std::process::id(), files[0].0.replace(['/', '.'], "_")));
+        rows_of_kind(files, "extends")
+    }
+
+    /// The rows of one kind, as `file#caller → target|(status)`.
+    fn rows_of_kind(files: &[(&str, &str)], kind: &str) -> Vec<String> {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("okcode-types-{}-{n}", std::process::id()));
         let mut ix: indexmap::IndexMap<String, FileRecord> = indexmap::IndexMap::new();
         for (rel, text) in files {
             let p = dir.join(rel);
@@ -1330,14 +1618,11 @@ mod tests {
         let mut edges = EdgeIndex::new(EdgeAccess(std::sync::Arc::new(access)));
         let rows: Vec<_> = ix.values().map(crate::workspace::graph::file_row).collect();
         edges.ensure(&rows, 1);
-        let ctx = Ctx { files: &ix, edges: &edges, defined: None };
+        let exports: HashMap<String, HashMap<String, String>> = ix.values().map(|f| (f.rel.clone(), exports_in(&refs_in(f)))).collect();
+        let ctx = Ctx { files: &ix, edges: &edges, defined: None, exports: &exports, index: Default::default() };
         let mut out = Vec::new();
         for f in ix.values() {
-            let refs = match f.extra_get("references") {
-                Some(Value::Array(a)) => a,
-                _ => Vec::new(),
-            };
-            for r in expand_all(ctx.rows_of(f, refs)).into_iter().filter(|r| r["kind"] == "extends") {
+            for r in expand_all(ctx.rows_of(f, refs_in(f))).into_iter().filter(|r| r["kind"] == kind) {
                 let to = r["target"].as_str().map_or_else(|| format!("({})", r["status"].as_str().unwrap_or("")), String::from);
                 out.push(format!("{}#{} → {to}", r["file"].as_str().unwrap(), r["caller"].as_str().unwrap_or("")));
             }
@@ -1385,6 +1670,433 @@ mod tests {
         assert_eq!(cs, ["A.cs#A → A.cs#Base", "A.cs#A → A.cs#IThing"]);
         let php = extends_rows(&[("a.php", "<?php\nclass Base {}\ninterface I {}\nclass A extends Base implements I {}\n")]);
         assert_eq!(php, ["a.php#A → a.php#Base", "a.php#A → a.php#I"]);
+    }
+
+    /// `target` of every resolved row of `kind`, as `file#caller → target`.
+    fn bound(files: &[(&str, &str)], kind: &str) -> Vec<String> {
+        rows_of_kind(files, kind).into_iter().filter(|r| !r.ends_with(')') && !r.contains("#=")).collect()
+    }
+
+    const GUARD: &str = "class Guarded { private $f; function run() {} function stop() {} }\n";
+
+    /// Calls of one PHP file whose first lines declare Guarded.
+    fn php_calls(body: &str) -> Vec<String> {
+        bound(&[("a.php", &format!("<?php\n{GUARD}{body}"))], "call")
+    }
+
+    #[test]
+    fn php_receiver_binds() {
+        for body in [
+            "function t() { $g = new Guarded(); $g->run(); }",
+            "function t() { $g = new Guarded; if ($x) { $g->run(); } }",
+            "function t() { foreach ($xs as $x) { $g = new Guarded($x); $g->run(); } }",
+            "function t($g) { $g = new Guarded(); $g->run(); }",
+            "function t() { include 'x.php'; $g = new Guarded(); $g->run(); }",
+            "function t() { $g = new \\Guarded(); $g->run($g->f); return $g; }",
+            "function t() { $g = new Guarded(); $h = $g; $g\n->run(); }",
+        ] {
+            assert_eq!(php_calls(body), ["a.php#t → a.php#Guarded.run"], "{body}");
+        }
+        assert_eq!(php_calls("$g = new Guarded();\n$g->run();"), ["a.php# → a.php#Guarded.run"]);
+        for body in ["$g = new Guarded(); /* c */ if ($x) { echo 'a' . $g->run(); }", "$g = new Guarded(); f($g->run());"] {
+            assert!(php_calls(body).contains(&"a.php# → a.php#Guarded.run".to_string()), "{body}");
+        }
+        assert_eq!(php_calls("function t() { $g = new Guarded(); $g->run(); $g->stop(); }"), ["a.php#t → a.php#Guarded.run", "a.php#t → a.php#Guarded.stop"]);
+    }
+
+    #[test]
+    fn php_receiver_stays_name_only() {
+        for body in [
+            "function t($g) { $g->run(); }",
+            "function t() { $g->run(); $g = new Guarded(); }",
+            "function t() { $g = new Guarded(); $g = other(); $g->run(); }",
+            "function t() { $g = new Guarded(); if ($x) { $g = null; } $g->run(); }",
+            "function t() { if ($x) $g = new Guarded(); else $g->run(); }",
+            "function t() { if ($x) { $g = new Guarded(); } $g->run(); }",
+            "function t() { $g = new Guarded(); $r = &$g; $r = 1; $g->run(); }",
+            "function t() { $g = new Guarded(); swap($g); $g->run(); }",
+            "function t() { $g = new Guarded(); new class($g) {}; $g->run(); }",
+            "function t(&$g) { $g = new Guarded(); other(); $g->run(); }",
+            "function t() { global $g; $g = new Guarded(); $g->run(); }",
+            "function t() { static $g; $g = new Guarded(); $g->run(); }",
+            "function t() { $g = new Guarded(); $f = function () use (&$g) { $g = 1; }; $f(); $g->run(); }",
+            "function t() { $g = new Guarded(); $f = function () use ($g) { $g->run(); }; }",
+            "function t() { $g = new Guarded(); $f = fn() => $g->run(); }",
+            "function t() { $g = new Guarded(); $f = function () { $g->run(); }; }",
+            "function t() { $g = new Guarded(); include 'x.php'; $g->run(); }",
+            "function t() { $g = new Guarded(); while ($x) { $g->run(); include 'x.php'; } }",
+            "function t() { $g = new Guarded(); extract($x); $g->run(); }",
+            "function t() { $n = 'g'; $g = new Guarded(); $$n = 1; $g->run(); }",
+            "function t() { $g = new Guarded(); foreach ($x as $g) {} $g->run(); }",
+            "function t() { $g = new Guarded(); [$g] = f(); $g->run(); }",
+            "function t() { $g = new Guarded(); list($a, $g) = f(); $g->run(); }",
+            "function t() { $g = new Guarded(); try {} catch (E $g) {} $g->run(); }",
+            "function t() { $g = new Guarded(); unset($g); $g->run(); }",
+            "function t() { $g = new Guarded(); x: $g->run(); goto x; }",
+            "function t() { switch ($x) { case 1: $g = new Guarded(); break; case 2: $g->run(); } }",
+            "function t() { $g = new $class(); $g->run(); }",
+            "function t() { $g = new class { function run() {} }; $g->run(); }",
+            "function t() { $g = new Guarded(); $g->missing(); $g->f(); $g->RUN(); }",
+            "function t() { $g = new Other\\Guarded(); $g->run(); }",
+            "function t() { $g ??= new Guarded(); $g->run(); }",
+            "function t() { $g = $x ? new Guarded() : null; $g->run(); }",
+            "function run() {} function t() { $x->run(); $this->run(); X::run(); a()->run(); }",
+            "$g = new Guarded(); rebind(); $g->run();",
+            "$g = new Guarded(); require 'x.php'; $g->run();",
+            "while (1) { $g->run(); $g = new Guarded(); }",
+            "$g = new Guarded(); echo $o; $g->run();",
+            "$g = new Guarded(); $x = \"a$o\"; $g->run();",
+            "$g = new Guarded(); $o . 'x'; $g->run();",
+            "$g = new Guarded(); $o->p; $g->run();",
+            "$g = new Guarded(); (string) $o; $g->run();",
+            "$g = new Guarded(); $o['k']; $g->run();",
+            "$g = new Guarded(); $old = null; $g->run();",
+            "$g = new Guarded(); foreach ($o as $v) {} $g->run();",
+            "$g = new Guarded(); while ($x) { $g->run(); }",
+            "$g = new Guarded(); while ($x) { echo $g->run(); }",
+        ] {
+            assert_eq!(php_calls(body), Vec::<String>::new(), "{body}");
+        }
+        // two on one line that disagree
+        assert_eq!(php_calls("function a() { $g = new Guarded(); $g->run(); } function b($g) { $g->run(); }"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn php_receiver_names() {
+        let app = "{\"autoload\":{\"psr-4\":{\"App\\\\\":\"src/\"}}}";
+        let cls = "<?php\nnamespace App;\nclass Base { function up() {} }\n";
+        let g = "<?php\nnamespace App;\nclass Guarded extends Base { function run() {} }\n";
+        let run = |main: &str| bound(&[("composer.json", app), ("src/Base.php", cls), ("src/Guarded.php", g), ("src/Other.php", "<?php\nnamespace App;\nclass Other { function run() {} }\n"), ("m.php", main)], "call");
+        assert_eq!(run("<?php\nuse App\\Guarded;\nfunction t() { $g = new Guarded(); $g->run(); $g->up(); }"), ["m.php#t → src/Guarded.php#Guarded.run"], "inherited: existing rules do not walk up");
+        assert_eq!(run("<?php\nuse App\\Guarded as G;\nfunction t() { $g = new G(); $g->run(); }"), ["m.php#t → src/Guarded.php#Guarded.run"]);
+        assert_eq!(run("<?php\nuse App\\{Other, Guarded as G};\nfunction t() { $g = new G(); $g->run(); }"), ["m.php#t → src/Guarded.php#Guarded.run"]);
+        // the un-aliased name is NOT the imported class once aliased; nor is a swapped alias
+        assert_eq!(run("<?php\nuse App\\Guarded as G;\nfunction t() { $g = new Guarded(); $g->run(); }"), Vec::<String>::new());
+        assert_eq!(run("<?php\nuse App\\Guarded as Other;\nuse App\\Other as Guarded;\nfunction t() { $g = new Guarded(); $g->run(); }"), ["m.php#t → src/Other.php#Other.run"]);
+        assert_eq!(run("<?php\nuse function App\\Guarded;\nfunction t() { $g = new Guarded(); $g->run(); }"), Vec::<String>::new());
+        assert_eq!(run("<?php\nnamespace Z;\nclass Guarded { function run() {} }\nfunction t() { $g = new \\Guarded(); $g->run(); }"), Vec::<String>::new());
+        assert_eq!(run("<?php\nnamespace Z;\nclass Guarded { function run() {} }\nfunction t() { $g = new \\Z\\Guarded(); $g->run(); }"), ["m.php#t → m.php#Guarded.run"]);
+        assert_eq!(run("<?php\nnamespace A;\nclass Guarded { function run() {} }\nnamespace B;\nfunction t() { $g = new Guarded(); $g->run(); }"), Vec::<String>::new());
+        assert_eq!(run("<?php\nif (!class_exists('Guarded')) { class Guarded { function run() {} } }\nfunction t() { $g = new Guarded(); $g->run(); }"), Vec::<String>::new());
+    }
+
+    /// The include edges of `main` in a small workspace.
+    fn includes(main: &str, body: &str) -> Vec<String> {
+        let mut rows: Vec<FileRecord> = Vec::new();
+        for (rel, text) in [(main, body), ("inc/x.php", "<?php"), ("p/inc/x.php", "<?php"), ("p/x.php", "<?php"), ("p/inc/only.php", "<?php"), ("x.php", "<?php"), ("px.php", "<?php")] {
+            if rows.iter().any(|r| r.rel == rel) {
+                continue;
+            }
+            let mut v = okcode_analysis::extract(rel, Some(text));
+            v["lang"] = json!("php");
+            rows.push(FileRecord::from_value(rel, v));
+        }
+        let access = okcode_analysis::access::local_fs::LocalFs::new(&std::env::temp_dir()).unwrap();
+        let mut edges = EdgeIndex::new(EdgeAccess(std::sync::Arc::new(access)));
+        edges.ensure(&rows.iter().map(crate::workspace::graph::file_row).collect::<Vec<_>>(), 1);
+        edges.imports_of(main).iter().map(|e| {
+            assert_eq!(e.kind.as_deref(), Some("require"));
+            e.to.clone()
+        }).collect()
+    }
+
+    #[test]
+    fn php_includes() {
+        for (e, want) in [
+            ("'inc/only.php'", "p/inc/only.php"),
+            ("'inc' . '/only.php'", "p/inc/only.php"),
+            ("('./inc/only.php')", "p/inc/only.php"),
+            ("'../inc/x.php'", "inc/x.php"),
+            ("__DIR__ . '/x.php'", "p/x.php"),
+            ("(__DIR__) . ('/inc' . \"/x.php\")", "p/inc/x.php"),
+            ("__DIR__ . '/inc/' . 'x.php'", "p/inc/x.php"),
+            ("__dir__ . '/../inc/x.php'", "inc/x.php"),
+            ("__DIR__ . 'x.php'", "px.php"),
+            ("__DIR__ . DIRECTORY_SEPARATOR . 'x.php'", "p/x.php"),
+            ("dirname(__FILE__) . '/x.php'", "p/x.php"),
+            ("\\dirname( __FILE__ ) . '/x.php'", "p/x.php"),
+            ("dirname(__DIR__) . '/x.php'", "x.php"),
+            ("dirname(__FILE__, 2) . '/x.php'", "x.php"),
+            ("dirname(dirname(__FILE__)) . '/inc/x.php'", "inc/x.php"),
+            ("dirname(__DIR__ . '/inc') . '/x.php'", "p/x.php"),
+            ("plugin_dir_path(__FILE__) . 'inc/x.php'", "p/inc/x.php"),
+            ("plugin_dir_path( __FILE__ ) . '/inc/x.php'", "p/inc/x.php"),
+            ("plugin_dir_path(dirname(__FILE__)) . 'x.php'", "x.php"),
+        ] {
+            for kw in ["require", "include_once"] {
+                assert_eq!(includes("p/m.php", &format!("<?php\n{kw} {e};\n")), [want], "{e}");
+            }
+        }
+        for e in [
+            "__DIR__ . '/X.php'",
+            "__DIR__ . '/Inc/x.php'",
+            "__DIR__ . '/missing.php'",
+            "__DIR__ . '/x'",
+            "__DIR__ . '/../../x.php'",
+            "__DIR__ . '/../../p/x.php'",
+            "'../../x.php'",
+            "'/x.php'",
+            "'inc/x.php'", // the root has inc/x.php too: include_path decides
+            "'./x.php'",
+            "dirname(__DIR__, 01) . '/x.php'",
+            "dirname(__DIR__, 0x1) . '/x.php'",
+            "dirname(__DIR__, 2) . '/x.php'",
+            "dirname(__DIR__, 3) . '/p/x.php'",
+            "dirname(__DIR__, $n) . '/x.php'",
+            "dirname(__DIR__, 0) . '/x.php'",
+            "__DIR__ . $x . '/x.php'",
+            "__DIR__ . \"/$x.php\"",
+            "__DIR__ . \"/{$x}x.php\"",
+            "\"inc/x$y.php\"",
+            "\"$y/x.php\"",
+            "$x",
+            "$x . '/x.php'",
+            "PLUG_DIR . 'x.php'",
+            "Foo::DIR . '/x.php'",
+            "'p/' . __DIR__ . '/x.php'",
+            "getcwd() . '/x.php'",
+            "dirname(FOO) . '/x.php'",
+            "other\\dirname(__FILE__) . '/x.php'",
+            "$x ? __DIR__ . '/x.php' : 'x.php'",
+            "dirname(...$a) . '/x.php'",
+        ] {
+            assert_eq!(includes("p/m.php", &format!("<?php\nrequire {e};\n")), Vec::<String>::new(), "{e}");
+        }
+        // the name means something else in this file
+        assert_eq!(includes("p/m.php", "<?php\nnamespace N;\nfunction dirname($x) { return '/'; }\nrequire dirname(__FILE__) . '/x.php';\n"), Vec::<String>::new());
+        assert_eq!(includes("p/m.php", "<?php\nuse function N\\dirname;\nrequire dirname(__FILE__) . '/x.php';\n"), Vec::<String>::new());
+        for (e, want) in [("dirname(__FILE__)", false), ("plugin_dir_path(__FILE__)", false), ("__DIR__ . DIRECTORY_SEPARATOR", false), ("__DIR__", true), ("\\dirname(__FILE__)", true), ("__DIR__ . \\DIRECTORY_SEPARATOR", true)] {
+            let got = includes("p/m.php", &format!("<?php\nnamespace N;\nrequire {e} . '/x.php';\n"));
+            assert_eq!(got.len(), usize::from(want), "in a namespace: {e}");
+        }
+        // a file at the root: its own directory has no name here
+        assert_eq!(includes("m.php", "<?php\nrequire __DIR__ . '/x.php';\n"), ["x.php"]);
+        assert_eq!(includes("m.php", "<?php\nrequire __DIR__ . 'x.php';\n"), Vec::<String>::new());
+        assert_eq!(includes("m.php", "<?php\nrequire dirname(__DIR__) . '/x.php';\n"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn php_values() {
+        let v = |body: &str| bound(&[("a.php", &format!("<?php\n{body}"))], "value");
+        for body in [
+            "function cb() {}\nfunction t() { array_map('cb', $x); }",
+            "function cb() {}\nfunction t() { usort($x, \"cb\"); }",
+            "function cb() {}\nfunction t() { add_action('init', 'cb'); }",
+            "function cb() {}\nfunction t() { $f = cb(...); }",
+            "namespace N;\nfunction cb() {}\nfunction t() { array_map('N\\cb', $x); }",
+            "namespace N;\nfunction cb() {}\nfunction t() { array_map(__NAMESPACE__ . '\\cb', $x); }",
+        ] {
+            assert_eq!(v(body), ["a.php#t → a.php#cb"], "{body}");
+        }
+        for body in [
+            "class C { function m() {}\nfunction t() { add_action('i', [$this, 'm']); } }",
+            "class C { function m() {}\nfunction t() { add_action('i', array($this, 'm')); } }",
+            "class C { function m() {}\nfunction t() { add_action('i', [self::class, 'm']); } }",
+            "class C { function m() {}\nfunction t() { add_action('i', 'C::m'); } }",
+            "class C { function m() {}\nfunction t() { add_action('i', [C::class, 'm']); } }",
+        ] {
+            assert_eq!(v(body), ["a.php#C.t → a.php#C.m"], "{body}");
+        }
+        for body in [
+            "function cb() {}\nfunction t() { echo_it('cb'); array_map($x, 'cb'); array_map('CB', $x); array_map(\"cb$x\", $y); }",
+            "namespace N;\nfunction cb() {}\nfunction t() { array_map('cb', $x); }",
+            "if (!function_exists('cb')) { function cb() {} }\nfunction t() { array_map('cb', $x); }",
+            "namespace N;\nfunction array_map() {}\nfunction cb() {}\nfunction t() { array_map('N\\cb', $x); }",
+            "function cb() {}\nfunction t() { array_map(...$a); $o->usort($x, 'cb'); array_map(callback: 'cb'); }",
+            "class C { function m() {} static function t() { add_action('i', [$this, 'm']); } }",
+            "class C { function m() {}\nfunction t() { $f = function () { add_action('i', [$this, 'm']); }; } }",
+            "trait C { function m() {} function t() { add_action('i', [$this, 'm']); } }",
+            "class C { function m() {}\nfunction t() { add_action('i', [$o, 'm']); add_action('i', ['D', 'm']); add_action('i', [static::class, 'm']); } }",
+        ] {
+            assert_eq!(v(body), Vec::<String>::new(), "{body}");
+        }
+        assert_eq!(php_calls("function cb() {}\nfunction t() { $f = cb(...); }"), Vec::<String>::new(), "not a call");
+    }
+
+    #[test]
+    fn python_values() {
+        let m = "def target():\n    pass\ndef other():\n    pass\ntarget2 = other\nother = None\nclass K:\n    pass\ndef maybe():\n    pass\nif x:\n    def maybe():\n        pass\nif y:\n    def cond():\n        pass\ndef glob():\n    pass\ndef setg():\n    global glob\n    glob = 1\n";
+        let v = |body: &str| bound(&[("pkg/__init__.py", ""), ("pkg/m.py", m), ("pkg/n.py", "def target():\n    pass\n"), ("a.py", body)], "value");
+        assert_eq!(v("def target(): pass\ndef t():\n    apply(target)\n    apply(key=target)\n"), ["a.py#t → a.py#target", "a.py#t → a.py#target"]);
+        assert_eq!(v("from pkg.m import target\ndef t():\n    apply(target)\n"), ["a.py#t → pkg/m.py#target"]);
+        assert_eq!(v("from pkg.m import target as q\ndef t():\n    apply(q)\n"), ["a.py#t → pkg/m.py#target"]);
+        assert_eq!(v("import pkg.m as mm\ndef t():\n    apply(mm.target)\n"), ["a.py#t → pkg/m.py#target"]);
+        // a class attribute or method of the name does not hide the module's function from a method body
+        assert_eq!(v("def target(): pass\nclass C:\n    def target(self): pass\n    def t(self):\n        apply(target)\n"), ["a.py#C.t → a.py#target"]);
+        for body in [
+            "def target(): pass\ndef t(target):\n    apply(target)\n",
+            "def target(): pass\ndef t(*target, **kw):\n    apply(target)\n",
+            "def target(): pass\ndef t():\n    target = 1\n    apply(target)\n",
+            "def target(): pass\ndef t():\n    for target in x:\n        apply(target)\n",
+            "def target(): pass\ndef t():\n    with x as target:\n        apply(target)\n",
+            "def target(): pass\ndef t():\n    try:\n        pass\n    except E as target:\n        apply(target)\n",
+            "def target(): pass\ndef t():\n    [apply(target) for target in x]\n",
+            "def target(): pass\ndef t():\n    (lambda target: apply(target))\n",
+            "def target(): pass\ndef t():\n    if (target := x):\n        apply(target)\n",
+            "def target(): pass\ndef t():\n    [y for y in x if (target := y)]\n    apply(target)\n",
+            "def target(): pass\ndef t():\n    import target\n    apply(target)\n",
+            "def target(): pass\ndef t():\n    def target(): pass\n    apply(target)\n",
+            "def target(): pass\ndef t():\n    def u():\n        apply(target)\n    target = 1\n",
+            "def target(): pass\ndef t():\n    match x:\n        case target:\n            apply(target)\n",
+            "def target(): pass\nclass C:\n    target = 1\n    apply(target)\n",
+            "def target(): pass\ntarget = wrap(target)\ndef t():\n    apply(target)\n",
+            "def target(): pass\ndef s():\n    global target\n    target = 1\ndef t():\n    apply(target)\n",
+            "if x:\n    def target(): pass\ndef t():\n    apply(target)\n",
+            "try:\n    from pkg.m import target\nexcept ImportError:\n    target = None\ndef t():\n    apply(target)\n",
+            "from pkg.m import target\nfrom pkg.n import target\ndef t():\n    apply(target)\n",
+            "from pkg.m import target\nfrom x import *\ndef t():\n    apply(target)\n",
+            "def target(): pass\ndel target\ndef t():\n    apply(target)\n",
+            "def target(): pass\nglobals()['target'] = 1\ndef t():\n    apply(target)\n",
+            "def t():\n    from pkg.n import target\n    apply(target)\n",
+            "from pkg.m import other, maybe, cond, glob, K, target2\ndef t():\n    apply(other, maybe, cond, glob, K, target2)\n",
+            "import pkg.m as mm\nmm.target = 1\ndef t():\n    apply(mm.target)\n",
+            "import pkg.m as mm\ndef t(mm):\n    apply(mm.target)\n",
+            "from pkg.m import target\ndef t():\n    apply(x.target)\n    apply(target())\n    apply(*target)\n    apply(target.x)\n",
+            "class K: pass\ndef t():\n    apply(K)\n",
+            "def target(): pass\nvars()['target'] = 1\ndef t():\n    apply(target)\n",
+            "def target(): pass\nlocals()['target'] = 1\ndef t():\n    apply(target)\n",
+            "def target(): pass\neval(x)\ndef t():\n    apply(target)\n",
+            "def target(): pass\nsetattr(sys.modules[__name__], 'target', 1)\ndef t():\n    apply(target)\n",
+            "def target(): pass\nsys.modules[__name__].target = 1\ndef t():\n    apply(target)\n",
+            "import pkg.m as mm\nsetattr(mm, 'target', 1)\ndef t():\n    apply(mm.target)\n",
+            "from pkg.m import target\ndef t(:\n    apply(target)\n",
+        ] {
+            assert_eq!(v(body), Vec::<String>::new(), "{body}");
+        }
+        // an import inside another function must not lend its module to the module-level name
+        assert_eq!(v("from ext import target\ndef u():\n    from pkg.n import target\ndef t():\n    apply(target)\n"), Vec::<String>::new());
+    }
+
+    /// rows_of at n and 4n: linear is 4, quadratic 16.
+    #[test]
+    fn rows_scale() {
+        // records built directly: extraction has its own costs
+        let sym = |p: &str, kind: &str, a: usize, b: usize| json!({ "name": p.rsplit('.').next(), "path": p, "kind": kind, "lineStart": a, "lineEnd": b, "parent": p.rsplit_once('.').map(|x| x.0) });
+        let record = |rel: &str, lang: &str, n: usize| {
+            let mut syms: Vec<Value> = (0..n).map(|i| sym(&format!("f{i}"), "function", i + 1, i + 1)).collect();
+            let mut refs: Vec<Value> = Vec::new();
+            for i in 0..n {
+                if lang == "php" {
+                    syms.push(sym(&format!("C{i}"), "class", n + i + 1, n + i + 1));
+                    syms.push(sym(&format!("C{i}.run"), "method", n + i + 1, n + i + 1));
+                    refs.push(json!({ "kind": "call", "name": "run", "line": i + 1, "recv": format!("$g{i}") }));
+                    refs.push(json!({ "kind": "bind", "name": format!("$g{i}"), "line": i + 1, "of": format!("=new:local:C{i}") }));
+                    refs.push(json!({ "kind": "bind", "name": "run", "line": i + 1, "of": format!("=fn:local:C{i}") }));
+                } else {
+                    refs.push(json!({ "kind": "call", "name": "run", "line": i + 1, "recv": format!("x{i}") }));
+                    refs.push(json!({ "kind": "bind", "name": format!("x{i}"), "line": i + 1, "of": format!("f{i}") }));
+                    refs.push(json!({ "kind": "call", "name": format!("f{i}"), "line": i + 1 }));
+                    refs.push(json!({ "kind": "bind", "name": format!("u{i}"), "line": i + 1, "of": format!("=use:u{i}:./m{i}") }));
+                }
+                refs.push(json!({ "kind": "bind", "name": format!("f{i}"), "line": i + 1, "of": "=fn" }));
+            }
+            (FileRecord::from_value(rel, json!({ "lang": lang, "symbols": syms })), refs)
+        };
+        for lang in ["php", "javascript", "python"] {
+            let time = |n: usize| {
+                let (f, refs) = record("a.x", lang, n);
+                let mut ix: indexmap::IndexMap<String, FileRecord> = indexmap::IndexMap::new();
+                ix.insert("a.x".into(), f);
+                let edges: HashMap<String, Vec<Edge>> = HashMap::new();
+                let exports = HashMap::new();
+                (0..5)
+                    .map(|_| {
+                        let ctx = Ctx { files: &ix, edges: &edges, defined: None, exports: &exports, index: Default::default() };
+                        let r = refs.clone();
+                        let t = std::time::Instant::now();
+                        ctx.rows_of(&ix["a.x"], r);
+                        t.elapsed().as_secs_f64()
+                    })
+                    .fold(f64::MAX, f64::min)
+            };
+            let ratio = (0..3).map(|_| time(10_000) / time(2500)).fold(f64::MAX, f64::min);
+            assert!(ratio < 8.0, "{lang}: x{ratio:.1} for 4x the input");
+        }
+    }
+
+    /// The painted owners are exactly what owner_of answers.
+    #[test]
+    fn owners_match() {
+        let spans = [(1, 50), (2, 10), (2, 10), (5, 5), (8, 20), (30, 29), (49, 60), (70, 71)];
+        let syms: Vec<Value> = spans.iter().enumerate().map(|(i, (a, b))| json!({ "name": format!("s{i}"), "path": format!("s{i}"), "lineStart": a, "lineEnd": b })).collect();
+        let f = FileRecord::from_value("a.x", json!({ "symbols": syms }));
+        let o = Owners::new(&f, 80);
+        for l in 0..=80 {
+            assert_eq!(o.of(&f, l).and_then(Sym::path), owner_of(&f, l).and_then(Sym::path), "line {l}");
+        }
+    }
+
+    #[test]
+    fn js_values() {
+        let files = |main: &str, body: &str| {
+            bound(
+                &[
+                    ("esm.ts", "export function target() {}\nexport const arrow = () => 1;\nexport let loose = () => 1;\nloose = null;\nfunction a() {}\nfunction b() {}\nexport { a as b2, b };\nexport default function dflt() {}\nexport class K {}\nexport function over(x: string): void;\nexport function over(x: any) {}\n"),
+                    ("swap.js", "export function f() {}\nfunction g() {}\nfunction h() {}\nexport { g as h, h as g };\nexport default wrap(f);\n"),
+                    ("cjs.js", "function target() {}\nfunction wrapped() {}\nmodule.exports = { target, alias: target, wrapped: wrap(wrapped) };\n"),
+                    ("late.js", "function target() {}\nmodule.exports = { target };\nmodule.exports.target = 1;\n"),
+                    ("spread.js", "function target() {}\nmodule.exports = { target, ...x };\n"),
+                    (main, body),
+                ],
+                "value",
+            )
+            .into_iter()
+            .filter(|r| r.starts_with(&format!("{main}#t ")))
+            .collect::<Vec<_>>()
+        };
+        for main in ["m.js", "m.ts", "m.tsx"] {
+            let v = |body: &str| files(main, body);
+            let one = |t: &str| vec![format!("{main}#t → {t}")];
+            assert_eq!(v("function target() {}\nfunction t() { apply(target); }\n"), one(&format!("{main}#target")));
+            assert_eq!(v("const target = () => 1;\nfunction t() { new X(target); }\n"), one(&format!("{main}#target")));
+            assert_eq!(v("import { target } from './esm';\nexport function t() { apply(target); }\n"), one("esm.ts#target"));
+            assert_eq!(v("import { arrow as q } from './esm';\nexport function t() { apply(q); }\n"), one("esm.ts#arrow"));
+            assert_eq!(v("import { b2 } from './esm';\nexport function t() { apply(b2); }\n"), one("esm.ts#a"));
+            assert_eq!(v("import any from './esm';\nexport function t() { apply(any); }\n"), one("esm.ts#dflt"));
+            assert_eq!(v("import { g } from './swap';\nexport function t() { apply(g); }\n"), one("swap.js#h"));
+            assert_eq!(v("const { target } = require('./cjs');\nfunction t() { apply(target); }\n"), one("cjs.js#target"));
+            assert_eq!(v("const { alias: z } = require('./cjs');\nfunction t() { apply(z); }\n"), one("cjs.js#target"));
+            for body in [
+                "function target() {}\nfunction t(target) { apply(target); }\n",
+                "function target() {}\nfunction t() { const target = 1; apply(target); }\n",
+                "function target() {}\nfunction t() { { let target = 1; apply(target); } }\n",
+                "function target() {}\nfunction t() { try {} catch (target) { apply(target); } }\n",
+                "function target() {}\nfunction t() { const [target] = x; apply(target); }\n",
+                "function target() {}\nfunction t() { apply(target); var target; }\n",
+                "function target() {}\ntarget = wrap(target);\nfunction t() { apply(target); }\n",
+                "let target = () => 1;\nfunction s() { target = 2; }\nfunction t() { apply(target); }\n",
+                "const target = wrap(() => 1);\nfunction t() { apply(target); }\n",
+                "class K {}\nfunction t() { apply(K); }\n",
+                "function t() { apply(target); }\n",
+                "function target() {}\nfunction t() { eval(x); apply(target); }\n",
+                "function target() {}\nfunction t() { apply(target()); apply(x.target); apply(...target); target(1); }\n",
+                "import { loose, K, missing, over } from './esm';\nexport function t() { apply(loose, K, missing, over); }\n",
+                "import dflt from './swap';\nexport function t() { apply(dflt); }\n",
+                "import { target } from './nowhere';\nexport function t() { apply(target); }\n",
+                "import { target } from 'lodash';\nexport function t() { apply(target); }\n",
+                "import * as target from './esm';\nexport function t() { apply(target); }\n",
+                "const { wrapped } = require('./cjs');\nfunction t() { apply(wrapped); }\n",
+                "const { target } = require('./late');\nfunction t() { apply(target); }\n",
+                "const { target } = require('./spread');\nfunction t() { apply(target); }\n",
+                "let { target } = require('./cjs');\ntarget = 1;\nfunction t() { apply(target); }\n",
+                "function u() { const { target } = require('./cjs'); }\nfunction t() { apply(target); }\n",
+                "function target() {}\nglobalThis.target = 1;\nfunction t() { apply(target); }\n",
+                "function target() {}\nwindow['target'] = 1;\nfunction t() { apply(target); }\n",
+                "function target() {}\nwindow[k] = 1;\nfunction t() { apply(target); }\n",
+                "function target() {}\nObject.assign(globalThis, x);\nfunction t() { apply(target); }\n",
+                "function target() {}\nnew Function('x')();\nfunction t() { apply(target); }\n",
+                "require('./cjs').target = 1;\nconst { target } = require('./cjs');\nfunction t() { apply(target); }\n",
+                "const m = require('./cjs');\nm.target = 1;\nconst { target } = require('./cjs');\nfunction t() { apply(target); }\n",
+                "function require() {}\nconst { target } = require('./cjs');\nfunction t() { apply(target); }\n",
+            ] {
+                assert_eq!(v(body), Vec::<String>::new(), "{main}: {body}");
+            }
+        }
+        assert_eq!(files("m.jsx", "import { target } from './esm';\nexport function t() { return <B onClick={target} x={other} />; }\n"), ["m.jsx#t → esm.ts#target"]);
+        assert_eq!(files("m.js", "function target() {}\nfunction t(o) { with (o) { apply(target); } }\n"), Vec::<String>::new());
+        // the TYPE Function is not code built from text
+        assert_eq!(files("m.ts", "function target() {}\nexport function t(f: Function) { apply(target); }\n"), ["m.ts#t → m.ts#target"]);
+        assert_eq!(files("m.ts", "import type { target } from './esm';\nexport function t() { apply(target as any); }\n"), Vec::<String>::new());
     }
 
     #[test]

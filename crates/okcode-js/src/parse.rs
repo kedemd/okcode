@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 pub const TEXT_MAX: u64 = 512 * 1024;
 const MAX_DEPTH: usize = 3;
 // The analyzer versions stored rows are checked against; JSX_TAG matches okcode-treesitter's jsxFallbackVersionTag.
-pub const JS_ANALYZER_VERSION: &str = "js:6";
+pub const JS_ANALYZER_VERSION: &str = "js:7";
 const JSX_TAG: &str = "0.23.2+tree-sitter-javascript@0.23.1:q6.1";
 
 const TEXT: &[&str] = &[
@@ -1017,6 +1017,12 @@ fn foreign_lang(lang: &str) -> bool {
     matches!(lang, "typescript" | "python" | "go" | "rust" | "php" | "java" | "csharp" | "c" | "cpp" | "yaml")
 }
 
+fn with_values(references: Value, g: &Geo, program: &Program) -> Value {
+    let Value::Array(mut a) = references else { return references };
+    a.extend(crate::values::facts(g, program));
+    Value::Array(a)
+}
+
 pub fn extract(path: &str, src: Option<&str>) -> Result<Value, String> {
     let lang = lang_of(path);
     let Some(src) = src else {
@@ -1053,7 +1059,7 @@ pub fn extract(path: &str, src: Option<&str>) -> Result<Value, String> {
         m.insert("symbols".into(), x.symbols);
         m.insert("imports".into(), x.imports);
         m.insert("exports".into(), x.exports);
-        m.insert("references".into(), x.references);
+        m.insert("references".into(), with_values(x.references, &g, &r.program));
         m.insert("analyzerVersion".into(), json!(analyzer));
         m.insert("extractor".into(), json!("acorn"));
         return Ok(Value::Object(m));
@@ -1069,7 +1075,7 @@ pub fn extract(path: &str, src: Option<&str>) -> Result<Value, String> {
             m.insert("symbols".into(), x.symbols);
             m.insert("imports".into(), x.imports);
             m.insert("exports".into(), x.exports);
-            m.insert("references".into(), x.references);
+            m.insert("references".into(), with_values(x.references, &g, &r.program));
             m.insert("analyzerVersion".into(), json!(analyzer));
             m.insert("extractor".into(), json!("treesitter-tsx"));
             return Ok(Value::Object(m));

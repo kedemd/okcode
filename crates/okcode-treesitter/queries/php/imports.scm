@@ -1,16 +1,8 @@
 ; Import edges — read generically by treesitter.rs build_imports
-; (grouping convention: see queries/typescript/imports.scm). Two families:
-; `import.*` for `use` statements (a class/interface/trait/function/const
-; brought into this file's namespace) and `require.*` for a literal-string
-; `require`/`require_once`/`include`/`include_once` of another file — PHP's
-; OWN "import a file directly" construct, which `use` does not do at all
-; (`use` only aliases a NAMESPACE path; it never loads a file by itself —
-; that is what Composer's autoloader, i.e. edges.js's PSR-4 resolver, is
-; for). Only a plain string literal path is captured for `require`/
-; `include` — `require __DIR__ . '/x.php'` (a concatenation) cannot be
-; resolved without evaluating PHP, so it is simply not matched here and
-; produces no edge at all, same "stay silent rather than guess" choice
-; Python/Rust/Go's own resolvers make elsewhere in this project.
+; (grouping convention: see queries/typescript/imports.scm). One family,
+; `import.*`, for `use` statements (a class/interface/trait/function/const
+; brought into this file's namespace). include/require are not here: their
+; path is an expression (`__DIR__ . '/x.php'`), read by src/php.rs.
 
 ; use App\Other\Thing;  /  use App\Other\Thing as T; — an UNGROUPED,
 ; dotted (qualified) name. `@import.source` is the namespace PREFIX
@@ -56,53 +48,3 @@
     (namespace_use_clause
       . (name) @import.importedName
       alias: (name)? @import.name))) @import.stmt
-
-; require 'x.php'; / require_once 'x.php'; / include 'x.php'; /
-; include_once 'x.php'; — with or without the optional parens
-; (`include('x.php')`), single- or double-quoted (a double-quoted string
-; with no interpolation is still `encapsed_string`, same as any OTHER
-; string in this grammar — see queries/php/tags.local.scm's sibling
-; comment for the same distinction).
-(require_expression
-  [
-    (string (string_content) @require.source)
-    (encapsed_string (string_content) @require.source)
-    (parenthesized_expression
-      [
-        (string (string_content) @require.source)
-        (encapsed_string (string_content) @require.source)
-      ])
-  ]) @require.stmt
-
-(require_once_expression
-  [
-    (string (string_content) @require.source)
-    (encapsed_string (string_content) @require.source)
-    (parenthesized_expression
-      [
-        (string (string_content) @require.source)
-        (encapsed_string (string_content) @require.source)
-      ])
-  ]) @require.stmt
-
-(include_expression
-  [
-    (string (string_content) @require.source)
-    (encapsed_string (string_content) @require.source)
-    (parenthesized_expression
-      [
-        (string (string_content) @require.source)
-        (encapsed_string (string_content) @require.source)
-      ])
-  ]) @require.stmt
-
-(include_once_expression
-  [
-    (string (string_content) @require.source)
-    (encapsed_string (string_content) @require.source)
-    (parenthesized_expression
-      [
-        (string (string_content) @require.source)
-        (encapsed_string (string_content) @require.source)
-      ])
-  ]) @require.stmt

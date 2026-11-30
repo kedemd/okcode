@@ -46,7 +46,7 @@ static LANGUAGES: &[Cfg] = &[
         id: "typescript",
         exts: &[".ts", ".mts", ".cts"],
         tsx_exts: &[".tsx"],
-        query_version: 9,
+        query_version: 10,
         import_query_version: 1,
         comment: C_STYLE,
         widen: Some((&["lexical_declaration", "variable_declaration", "export_statement"], true)),
@@ -56,7 +56,7 @@ static LANGUAGES: &[Cfg] = &[
         id: "python",
         exts: &[".py"],
         tsx_exts: &[],
-        query_version: 6,
+        query_version: 7,
         import_query_version: 1,
         comment: HASH,
         widen: None,
@@ -77,8 +77,8 @@ static LANGUAGES: &[Cfg] = &[
         id: "php",
         exts: &[".php", ".phtml"],
         tsx_exts: &[],
-        query_version: 5,
-        import_query_version: 1,
+        query_version: 6,
+        import_query_version: 2,
         comment: C_STYLE,
         widen: None,
         decorators: Some(Decorators { wrapper: &[], sibling: &[], leading: &["attribute_list"] }),
@@ -724,6 +724,8 @@ fn truthy(o: &Option<String>) -> bool {
 }
 
 struct Ref {
+    /// the reference node's byte range
+    at: (usize, usize),
     name: String,
     kind: String,
     line: usize,
@@ -795,6 +797,7 @@ fn build_symbols(cfg: &Cfg, src: &Src, root: Node, query: &Query) -> (Vec<Value>
             }
             ref_at.insert(key, refs.len());
             refs.push(Ref {
+                at: (node.start_byte(), node.end_byte()),
                 name: name.map(|n| text_of(n, src.b).into_owned()).unwrap_or_else(|| text_of(node, src.b).into_owned()),
                 kind,
                 line: src.line_of(node.start_byte()),
@@ -993,7 +996,7 @@ struct ImportGroup {
     names: Vec<(String, String)>,
 }
 
-fn build_imports(src: &Src, root: Node, query: &Option<Query>) -> Vec<Value> {
+fn build_imports(src: &Src, root: Node, query: &Option<Query>) -> Vec<(usize, Value)> {
     let Some(query) = query else { return vec![] };
     let cn = query.capture_names();
     let mut cursor = QueryCursor::new();
@@ -1044,16 +1047,43 @@ fn build_imports(src: &Src, root: Node, query: &Option<Query>) -> Vec<Value> {
     groups
         .into_iter()
         .map(|g| {
-            json!({
+            (g.start, json!({
                 "local": null,
                 "from": g.source,
                 "line": src.line_of(g.start),
                 "kind": g.family,
                 "reexport": g.family == "reexport",
                 "names": if g.names.is_empty() { Value::Null } else { Value::Array(g.names.iter().map(|(l, i)| json!({"local": l, "imported": i})).collect()) },
-            })
+            }))
         })
         .collect()
+}
+
+/// Everything read from one parse: (symbols, imports, references).
+fn read_tree(id: &str, cfg: &Cfg, src: &Src, root: Node, g: &Grammar) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    let (symbols, mut refs) = build_symbols(cfg, src, root, &g.query);
+    let mut imports = build_imports(src, root, &g.import_query);
+    let mut binds: Vec<(usize, String, String)> = Vec::new();
+    match id {
+        "php" => {
+            let f = crate::php::facts(root, src.b);
+            refs.retain(|r| r.kind != "call" || !f.not_calls.contains(&r.at));
+            for r in refs.iter_mut().filter(|r| r.kind == "call") {
+                if let Some(v) = f.recv.get(&r.at) {
+                    r.recv = Some(v.clone());
+                }
+            }
+            imports.extend(f.includes.into_iter().map(|(at, kind, from)| {
+                (at, json!({ "local": null, "from": from, "line": src.line_of(at), "kind": kind, "reexport": false, "names": null }))
+            }));
+            imports.sort_by_key(|x| x.0);
+            binds = f.binds;
+        }
+        "python" => binds = crate::pyvalues::facts(root, src.b),
+        _ => {}
+    }
+    refs.extend(binds.into_iter().map(|(at, name, of)| Ref { at: (at, at), name, kind: "bind".into(), line: src.line_of(at), recv: None, of: Some(of) }));
+    (symbols, imports.into_iter().map(|x| x.1).collect(), refs.iter().map(ref_json).collect())
 }
 
 fn ref_json(r: &Ref) -> Value {
@@ -1079,10 +1109,8 @@ pub fn extract_for(id: &str, path: &str, text: &str) -> Result<Value, String> {
     let tree = g.parser.borrow_mut().parse(text, None).ok_or("tree-sitter parse failed")?;
     let src = Src::new(text);
     let root = tree.root_node();
-    let (symbols, refs) = build_symbols(cfg, &src, root, &g.query);
-    let imports = build_imports(&src, root, &g.import_query);
+    let (symbols, imports, references) = read_tree(id, cfg, &src, root, &g);
     let exports: Vec<Value> = symbols.iter().filter(|s| s.get("exported").is_some() && s.get("parent").is_none()).map(|s| s["name"].clone()).collect();
-    let references: Vec<Value> = refs.iter().map(ref_json).collect();
     let mut out = json!({
         "symbols": symbols,
         "imports": imports,
@@ -1162,10 +1190,8 @@ pub fn extract_jsx_fallback(text: &str) -> Result<Value, String> {
     let src = Src::new(text);
     let root = tree.root_node();
     let has_errors = !collect_syntax_errors(root).is_empty();
-    let (symbols, refs) = build_symbols(cfg, &src, root, &g.query);
-    let imports = build_imports(&src, root, &g.import_query);
+    let (symbols, imports, references) = read_tree("typescript", cfg, &src, root, &g);
     let exports: Vec<Value> = symbols.iter().filter(|s| s.get("exported").is_some() && s.get("parent").is_none()).map(|s| s["name"].clone()).collect();
-    let references: Vec<Value> = refs.iter().map(ref_json).collect();
     Ok(json!({
         "symbols": symbols, "imports": imports, "exports": exports, "references": references,
         "analyzerVersion": format!("{}:q{}.{}", manifest_version("typescript"), cfg.query_version, cfg.import_query_version),

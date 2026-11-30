@@ -582,43 +582,70 @@ impl DbHost {
     }
 }
 
-/// Start (`first` = the reset's `clear` argument) or continue (`None`: buildStep) an fts build of STORED fields until it
-/// settles: BUILD_CONTINUE resumes with `buildStep` (after a short sleep when it says `wait`, the ~fts flush being behind).
-/// Bounded by progress, not by time: only 120 s of nothing but waiting (or of a pending resolver) gives up. Content indexes
-/// (a resolved field) are built by fts_build.rs, where the resolver never misses: a PENDING here restarts the scan.
+/// A `FIELD_RESOLVER_PENDING` of an okdb that parks the build (`capabilities().buildParks`): resume with `buildStep`.
+pub fn build_parked(e: &Error) -> bool {
+    e.extra.get("details").and_then(|d| d.get("parked")) == Some(&Value::Bool(true))
+}
+
+/// [`drive_build_until`] that is never stopped.
 pub fn drive_build(db: &DbHost, ty: &str, name: &str, env: &str, first: Option<Value>) -> Result<()> {
+    drive_build_until(db, ty, name, env, first, &|| false)
+}
+
+/// Start (`first` = the reset's `clear` argument) or continue (`None`: buildStep) an fts build until it settles:
+/// BUILD_CONTINUE and a PARKED resolver wait resume with `buildStep` (after a short sleep when okdb waits for its
+/// flush or for the resolver). An okdb that does not park gave the build up on FIELD_RESOLVER_PENDING: it is retried as a
+/// clearing `reset` (every read again). Bounded by progress, not by time: 120 s without a step that scanned more, or
+/// `stop()`, gives up (the build is then abandoned: okdb rebuilds it later). FTS_BUILD_TAKEN_OVER: another
+/// process or a reset owns it now, which is no failure of this caller's.
+pub fn drive_build_until(db: &DbHost, ty: &str, name: &str, env: &str, first: Option<Value>, stop: &dyn Fn() -> bool) -> Result<()> {
+    let at = || vec![json!(ty), json!(name), json!(env)];
+    // OKCODE_FTS_STALL_MS: a shorter limit, for tests
+    let stall = std::env::var("OKCODE_FTS_STALL_MS").ok().and_then(|v| v.parse().ok()).map_or(FTS_DEADLINE, Duration::from_millis);
     let mut worked = Instant::now();
-    let mut stepping = first.is_none();
+    let (mut stepping, mut scanned) = (first.is_none(), Value::Null);
     let mut clear = first.unwrap_or(Value::Bool(true));
     loop {
-        let req = if stepping {
-            request("fts", None, "buildStep", vec![json!(ty), json!(name), json!(env)])
-        } else {
-            request("fts", None, "reset", vec![json!(ty), json!(name), clear.clone(), json!(env)])
-        };
+        let req = if stepping { request("fts", None, "buildStep", at()) } else { request("fts", None, "reset", vec![json!(ty), json!(name), clear.clone(), json!(env)]) };
+        let mut nap = 0;
         match db.send(&req) {
             Ok(Value::Bool(false)) => stepping = true,
             Ok(_) => return Ok(()),
             Err(e) if matches!(e.code.as_deref(), Some("FTS_BUILD_CONTINUE") | Some("BUILD_CONTINUE")) => {
                 stepping = true;
                 if e.extra.get("details").and_then(|d| d.get("wait")) == Some(&Value::Bool(true)) {
-                    parked_sleep(Duration::from_millis(10));
+                    nap = 10;
                 } else {
                     worked = Instant::now();
                 }
             }
-            Err(e) if e.code.as_deref() == Some("FIELD_RESOLVER_PENDING") => {
-                if worked.elapsed() >= FTS_DEADLINE {
-                    return Err(e);
+            Err(e) if build_parked(&e) => {
+                stepping = true;
+                let now = e.extra.get("details").and_then(|d| d.get("scanned")).cloned().unwrap_or(Value::Null);
+                if now != scanned {
+                    (worked, scanned) = (Instant::now(), now);
                 }
-                parked_sleep(Duration::from_millis(10));
-                stepping = false;
-                clear = Value::Bool(true);
+                nap = 20;
             }
+            Err(e) if e.code.as_deref() == Some("FIELD_RESOLVER_PENDING") => {
+                (stepping, clear, nap) = (false, Value::Bool(true), 10);
+            }
+            // another process (or a reset) owns the build now and okdb finishes it: not this caller's error
+            Err(e) if e.code.as_deref() == Some("FTS_BUILD_TAKEN_OVER") && !stop() => return Ok(()),
             Err(e) => return Err(e),
         }
-        if worked.elapsed() >= FTS_DEADLINE {
-            return Err(Error::code("FTS_READY_TIMEOUT", format!("fts build of {ty} made no progress for {}s", FTS_DEADLINE.as_secs())));
+        if stop() || worked.elapsed() >= stall {
+            // also before the first parked answer: a build parked by `ensure` / `reset` is this caller's (an okdb without
+            // parking refuses the call)
+            let _ = db.send(&request("fts", None, "buildAbandon", at()));
+            return Err(if stop() {
+                Error::code("OKCODE_BUILD_STOPPED", "the index build was stopped")
+            } else {
+                Error::code("FTS_READY_TIMEOUT", format!("fts build of {ty} made no progress for {}s", stall.as_secs()))
+            });
+        }
+        if nap > 0 {
+            parked_sleep(Duration::from_millis(nap));
         }
     }
 }

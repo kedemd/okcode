@@ -307,7 +307,9 @@ impl Workspace {
     /// intersecting / uniting and stopping an AND at `stop_at` candidates. Word conjuncts (`trigram_and`)
     /// only where `needles::word_ok` (ASCII folding is enough for the match). None = scan.
     fn trigram_tree(&self, store: &crate::store::Store, matcher: &Matcher) -> Option<(HashSet<String>, &'static str)> {
-        let word = self.opts.trigram_and;
+        // files the word index may have missed: added to an answer it took part in
+        let unread = if self.opts.trigram_and { store.word_unread() } else { None };
+        let word = unread.is_some();
         let lit = matcher.literal.is_some();
         let folds = okcode_analysis::grep::regex_folds(&matcher.source, matcher.ignore_case);
         let alts = super::needles::required_runs(matcher.literal.as_deref(), &matcher.source);
@@ -344,7 +346,8 @@ impl Workspace {
         *self.grep.last_tri.lock().unwrap_or_else(|e| e.into_inner()) = Some(
             json!({ "query": tree, "keys": nk, "unvouched": nu, "pending": np, "word": word_leaves, "answered": got.is_some(), "used": used }),
         );
-        got.map(|g| (g.keys.into_iter().chain(g.unvouched).chain(g.pending).collect(), if used { "trigram" } else { "index" }))
+        let unread = unread.filter(|_| n > 0).unwrap_or_default();
+        got.map(|g| (g.keys.into_iter().chain(g.unvouched).chain(g.pending).chain(unread).collect(), if used { "trigram" } else { "index" }))
     }
 
     /// grepTexts(rels, ready) → the text of each readable rel. Ready: verified first, then served

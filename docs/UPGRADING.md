@@ -26,8 +26,8 @@ changes the shape of `callers`, and the CLI is the native binary (some error tex
 - **The first call-graph query after the upgrade relinks everything** (callers, callees, impact, subtypes, …): the
   link table now records whether its last sync finished, and a store written by an older okcode has no such record.
   On vscode under load that took about 143 s; later queries relink only what changed.
-- **grep's trigram index** is built once in the background after the first open; see the CHANGELOG for its disk and
-  time cost.
+- **grep's trigram index** needs an okdb whose builds park (`capabilities().buildParks`; 3.3.1 does not: grep works as
+  before). With one it is built once in the background after the first open; see the CHANGELOG for its time cost.
 - **`includeAmbiguous`** (callers) lists name-only callers as their own group (`nameOnly`) instead of mixing them into
   `callers`; PHP callers bound by a unique name are in `uniqueName`, functions passed as values in `valueReferences`.
 

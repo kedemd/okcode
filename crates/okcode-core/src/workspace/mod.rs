@@ -286,14 +286,21 @@ impl Workspace {
         if let Some(st) = &store {
             let weak = Arc::downgrade(&ws);
             st.set_text_source(Some(Arc::new(move |rel: &str, hash: &str| {
-                let ws = weak.upgrade()?;
+                use crate::store::Cached;
+                let Some(ws) = weak.upgrade() else { return Cached::Miss };
                 // try_read, never read(): okdb's resolvers call this on the JS thread, and a worker can
-                // hold (or queue for) the index lock while it waits on that very thread. Contended = not
-                // cached: the resolver falls back to the stash, then a background facade read (pending,
+                // hold (or queue for) the index lock while it waits on that very thread. Contended = busy:
+                // the resolver falls back to the stash, then a background facade read (pending,
                 // retried by okdb / by a worker's DbHost::call).
-                let ix = ws.ix.try_read().ok()?;
-                let f = ix.files.get(rel)?;
-                (f.hash.as_deref() == Some(hash)).then(|| f.content.clone()).flatten()
+                let ix = match ws.ix.try_read() {
+                    Ok(ix) => ix,
+                    Err(std::sync::TryLockError::WouldBlock) => return Cached::Busy,
+                    Err(_) => return Cached::Miss,
+                };
+                match ix.files.get(rel).filter(|f| f.hash.as_deref() == Some(hash)).and_then(|f| f.content.clone()) {
+                    Some(t) => Cached::Text(t),
+                    None => Cached::Miss,
+                }
             })));
         }
         Ok(ws)

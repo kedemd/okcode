@@ -1,5 +1,5 @@
 'use strict';
-// bin/okcode.js end to end: spawned against the fixture tree with a temp store,
+// The CLI (bin/okcode.js starts the native binary) end to end: spawned against the fixture tree with a temp store,
 // the way a person at a terminal (or a script) drives it. Human output by
 // default, --json parseable on stdout (okdb's own logging must not leak into
 // it), `at` on stderr for reads, and --at enforced for edits.

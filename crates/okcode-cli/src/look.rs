@@ -567,6 +567,9 @@ pub fn read_at(w: &Ws) -> R {
     let from = num_pos(a.positional.get(1));
     // Number(positional[2] || positional[1])
     let to = num_pos(a.positional.get(2).filter(|x| !x.is_empty()).or(a.positional.get(1)));
+    if from.is_null() || to.is_null() {
+        return Err(Exit::fail("read-at needs <file> <a> <b>".into()));
+    }
     let at = fv(a, "at").filter(truthy).unwrap_or(Value::Null);
     let r = w.call("readAt", vec![json!(file), from, to, at])?;
     if w.json() {
@@ -651,6 +654,9 @@ pub fn callers(w: &Ws) -> R {
             out(&format!("  {}:{}  {recv}…  in {}", u(&a, "file"), u(&a, "line"), if a["caller"].is_null() { "(top level)".into() } else { s(&a["caller"]) }));
         }
     }
+    caller_group(&r["uniqueName"], "bound because the workspace has one definition of the name (PHP; not proven, not counted above)");
+    caller_group(&r["nameOnly"], "by name alone, followed (--include-ambiguous; a lead, not counted above)");
+    value_refs(&r["valueReferences"]);
     let ov = items(&r["overrides"]);
     if !ov.is_empty() {
         out(&format!("\n{} override(s) in subtypes — a call through the base may land there:", ov.len()));
@@ -659,6 +665,38 @@ pub fn callers(w: &Ws) -> R {
         }
     }
     Ok(())
+}
+
+/// A group of callers kept apart from the resolved ones (unique name, name only).
+fn caller_group(g: &Value, what: &str) {
+    if g["total"].as_u64().unwrap_or(0) == 0 {
+        return;
+    }
+    let capped = if truthy(&g["capped"]) { format!(" (capped: at least {})", u(g, "atLeast")) } else { String::new() };
+    out(&format!("\n{} caller(s) {what} — {} direct, {} call site(s){capped}:", u(g, "total"), u(g, "direct"), u(g, "sites")));
+    for c in items(&g["callers"]) {
+        let ind = "  ".repeat(c["depth"].as_u64().unwrap_or(1) as usize);
+        out(&format!("{ind}{}  {}:{}  [{}]", u(&c, "caller"), u(&c, "file"), u(&c, "line"), u(&c, "via")));
+    }
+}
+
+/// Where a definition is passed as a value, and the same by unique name (PHP).
+fn value_refs(v: &Value) {
+    for (g, what) in [(v, "passed as a value"), (&v["uniqueName"], "passed as a value, by unique name (PHP; not proven)")] {
+        let list = items(&g["list"]);
+        if list.is_empty() {
+            continue;
+        }
+        out(&format!("\n{} site(s) {what} — not calls, not counted, not followed:", u(g, "sites")));
+        for x in &list {
+            let n = x["sites"].as_u64().unwrap_or(1);
+            let sites = if n > 1 { format!("  ×{n}") } else { String::new() };
+            out(&format!("  {}  {}:{}{sites}", u(x, "from"), u(x, "file"), u(x, "line")));
+        }
+        if truthy(&g["capped"]) {
+            out(&format!("  [showing {} of {} functions]", list.len(), u(g, "total")));
+        }
+    }
 }
 
 /// subtypes / supertypes <type> [--depth N] [--limit N]
@@ -681,6 +719,15 @@ pub fn types(w: &Ws, verb: &str) -> R {
         let ind = "  ".repeat(t["depth"].as_u64().unwrap_or(1) as usize);
         let ov = if truthy(&t["overrides"]) { format!("  overrides {}", s(&t["overrides"])) } else { String::new() };
         out(&format!("{ind}{}  {}:{}  [{}]{ov}", u(&t, "type"), u(&t, "file"), u(&t, "line"), u(&t, "via")));
+    }
+    let unique = items(&r["uniqueName"]);
+    if !unique.is_empty() {
+        out(&format!("\n{} more by unique name (PHP; not proven):", unique.len()));
+        for t in &unique {
+            let ind = "  ".repeat(t["depth"].as_u64().unwrap_or(1) as usize);
+            let ov = if truthy(&t["overrides"]) { format!("  overrides {}", s(&t["overrides"])) } else { String::new() };
+            out(&format!("{ind}{}  {}:{}  [{}]{ov}", u(t, "type"), u(t, "file"), u(t, "line"), u(t, "via")));
+        }
     }
     let loose = items(&r["unresolved"]);
     if !loose.is_empty() {
@@ -742,8 +789,175 @@ pub fn docs(w: &Ws) -> R {
     Ok(())
 }
 
-/// impact [--since REF] [--depth N]
+/// impact <symbol> [--depth N] [--limit N]
+fn impact_symbol(w: &Ws, q: &str) -> R {
+    let depth = match w.a.flags.get("depth") {
+        None => json!(2),
+        f => match number(f) {
+            n if w.a.on("depth") || n.is_nan() || n < 1.0 || n.fract() != 0.0 => {
+                return Err(Exit::fail(format!("--depth must be a whole number from 1 to 5, not {}", w.a.get("depth").unwrap_or_default())));
+            }
+            n => jnum(n),
+        },
+    };
+    let mut o = json!({ "symbol": q, "depth": depth, "limit": num_or(w.a, "limit", 500.0) });
+    if w.a.flags.contains_key("since") {
+        o["since"] = json!(w.a.get("since"));
+    }
+    let r = w.call("impact", vec![json!(q), o])?;
+    if w.json() {
+        j(&plain(&r));
+        return if truthy(&r["ok"]) { Ok(()) } else { Err(Exit { code: 1, message: String::new() }) };
+    }
+    if !truthy(&r["ok"]) {
+        out(&u(&r, "reason"));
+        let cands = items(&r["candidates"]);
+        for c in &cands {
+            out(&format!("  {}  {}:{}  ({})", u(c, "symbol"), u(c, "file"), u(c, "line"), u(c, "kind")));
+        }
+        if r["total"].as_u64().unwrap_or(0) > cands.len() as u64 {
+            out(&format!("  [showing {} of {}]", cands.len(), u(&r, "total")));
+        }
+        return Err(Exit { code: 1, message: String::new() });
+    }
+    let capped = if truthy(&r["capped"]) { format!(" (capped: at least {})", u(&r, "atLeast")) } else { String::new() };
+    let again = if truthy(&r["recursive"]) { "; it also reaches itself" } else { "" };
+    out(&format!("\n{} caller(s) of {} within depth {}{capped}{again}", u(&r, "total"), u(&r, "symbol"), u(&r, "depth")));
+    if truthy(&r["note"]) {
+        out(&format!("  ({})", s(&r["note"])));
+    }
+    if r["declarations"].as_u64().unwrap_or(1) > 1 {
+        let lines: Vec<String> = items(&r["lines"]).iter().map(js_str).collect();
+        out(&format!("  ({} declarations of this path taken together, lines {})", u(&r, "declarations"), lines.iter().take(10).cloned().collect::<Vec<_>>().join(", ") + if lines.len() > 10 { ", …" } else { "" }));
+    }
+    let imp = items(&r["impacted"]);
+    for l in items(&r["levels"]) {
+        out(&format!("\n  level {} — {} caller(s)", u(&l, "depth"), u(&l, "callers")));
+        for c in imp.iter().filter(|c| c["depth"] == l["depth"]) {
+            let n = c["sites"].as_u64().unwrap_or(1);
+            let sites = if n > 1 { format!("  ×{n}") } else { String::new() };
+            let t = if truthy(&c["test"]) { "  [test]" } else { "" };
+            out(&format!("    {}  {}:{}  [{}]{sites}{t}", u(c, "caller"), u(c, "file"), u(c, "line"), u(c, "via")));
+        }
+    }
+    let n = &r["nameOnly"];
+    let sites = n["sites"].as_u64().unwrap_or(0);
+    if sites > 0 {
+        let shown: Vec<Value> = items(&n["shown"]).into_iter().take(20).collect();
+        out(&format!(
+            "\n{sites}{} call site(s) by name only — not bound to this definition, not counted above ({}{} definition(s) carry the name):",
+            if truthy(&n["atLeast"]) { "+" } else { "" },
+            u(n, "definitions"),
+            if truthy(&n["definitionsAtLeast"]) { "+" } else { "" }
+        ));
+        for x in &shown {
+            let recv = if truthy(&x["recv"]) { format!("  {}.…", s(&x["recv"])) } else { String::new() };
+            out(&format!("    {}  {}:{}{recv}  [name only]", u(x, "caller"), u(x, "file"), u(x, "line")));
+        }
+        if sites > shown.len() as u64 {
+            out(&format!("    [showing {} of {sites}]", shown.len()));
+        }
+    }
+    let deep = &n["deeper"];
+    if truthy(&deep["skipped"]) {
+        out("\ncall sites by name only of the walked callers: not looked at (the walk stopped at its limit)");
+    } else if deep["sites"].as_u64().unwrap_or(0) > 0 {
+        out(&format!(
+            "\n{}{} call site(s) by name only of {} walked caller(s) — not followed",
+            u(deep, "sites"),
+            if truthy(&deep["atLeast"]) { "+" } else { "" },
+            u(deep, "callers")
+        ));
+    }
+    let un = &r["uniqueName"];
+    let ui = items(&un["impacted"]);
+    if !ui.is_empty() {
+        out(&format!("\n{}{} more caller(s) by unique name (PHP; not proven, not counted above):", ui.len(), if truthy(&un["capped"]) { "+" } else { "" }));
+        for c in ui.iter().take(20) {
+            let t = if truthy(&c["test"]) { "  [test]" } else { "" };
+            out(&format!("    {}  {}:{}  level {}  [{}]{t}", u(c, "caller"), u(c, "file"), u(c, "line"), u(c, "depth"), u(c, "via")));
+        }
+        if ui.len() > 20 {
+            out(&format!("    [showing 20 of {}]", ui.len()));
+        }
+    }
+    value_refs(&r["valueReferences"]);
+    let ov = items(&r["overrides"]);
+    if !ov.is_empty() {
+        out(&format!("\n{} override(s) in subtypes — a call through the base may land there:", ov.len()));
+        for x in ov.iter().take(20) {
+            out(&format!("  {}", s(x)));
+        }
+        if ov.len() > 20 {
+            out(&format!("  [showing 20 of {}]", ov.len()));
+        }
+    }
+    let up = items(&r["overridden"]);
+    if !up.is_empty() {
+        out(&format!("\noverrides {} base member(s) — a call through the base may land here; not followed:", up.len()));
+        for x in &up {
+            out(&format!("  {}  {} caller(s)", u(x, "symbol"), u(x, "callers")));
+        }
+    }
+    let tests = items(&r["tests"]);
+    if tests.is_empty() {
+        out("\nno test file among these resolved callers — tests may still reach it (see incomplete / scope)");
+    } else {
+        out(&format!("\n{} test file(s) to run:", tests.len()));
+    }
+    for t in &tests {
+        out(&format!("  {}", s(t)));
+    }
+    // name-only test files: a count and the first 20
+    let maybe = |x: &Value, what: &str| {
+        let t = items(&x["tests"]);
+        if t.is_empty() {
+            return;
+        }
+        let total = x["testsTotal"].as_u64().unwrap_or(t.len() as u64);
+        out(&format!("\n{total}{} {what}:", if truthy(&x["testsAtLeast"]) { "+" } else { "" }));
+        for x in &t {
+            out(&format!("  {}", s(x)));
+        }
+        if total > t.len() as u64 {
+            out(&format!("  [showing {} of {total}]", t.len()));
+        }
+    };
+    maybe(n, "more test file(s) with name-only calls");
+    maybe(deep, "more test file(s) with name-only calls of its callers");
+    maybe(un, "more test file(s) among the callers by unique name");
+    for x in &up {
+        maybe(x, &format!("test file(s) calling {}", u(x, "symbol")));
+    }
+    let docs = items(&r["docs"]);
+    if !docs.is_empty() {
+        out(&format!("\n{} doc(s) to update:", items(&r["docFiles"]).len()));
+        if docs.len() > 20 {
+            out(&format!("  [showing 20 of {} mentions]", docs.len()));
+        }
+        for d in docs.iter().take(20) {
+            let sec = if d["section"].is_null() { String::new() } else { format!("  § {}", s(&d["section"])) };
+            out(&format!("  {}:{}{sec}  → {}", u(d, "file"), u(d, "line"), u(d, "target")));
+        }
+    }
+    out(&format!("\nscope: {}", u(&r["scope"], "text")));
+    for x in items(&r["reasons"]) {
+        out(&format!("  incomplete: {}", u(&x, "text")));
+    }
+    Ok(())
+}
+
+/// impact [--since REF] [--depth N] | impact <symbol> [--depth N]
 pub fn impact(w: &Ws) -> R {
+    if w.a.flags.contains_key("symbol") {
+        return Err(Exit::fail("impact takes the symbol as an argument: okcode impact <symbol>".into()));
+    }
+    if let Some(q) = w.a.positional.first() {
+        if w.a.positional.len() > 1 {
+            return Err(Exit::fail("impact takes one symbol".into()));
+        }
+        return impact_symbol(w, q);
+    }
     let mut o = json!({ "depth": num_or(w.a, "depth", 2.0), "limit": num_or(w.a, "limit", 500.0) });
     if let Some(sn) = w.a.get("since").filter(|_| !w.a.on("since")) {
         o["since"] = json!(sn);
@@ -779,6 +993,23 @@ pub fn impact(w: &Ws) -> R {
     out(&format!("\n{} test file(s) to run{}", tests.len(), if tests.is_empty() { String::new() } else { ":".into() }));
     for t in &tests {
         out(&format!("  {}", s(t)));
+    }
+    let un = &r["uniqueName"];
+    let ui = items(&un["impacted"]);
+    if !ui.is_empty() {
+        out(&format!("\n{} more caller(s) by unique name (PHP; not proven){}:", ui.len(), if truthy(&un["capped"]) { " (capped)" } else { "" }));
+        for c in &ui {
+            let ind = "  ".repeat(c["depth"].as_u64().unwrap_or(1) as usize);
+            let t = if truthy(&c["test"]) { "  [test]" } else { "" };
+            out(&format!("{ind}{}  {}:{}  [{}]{t}", u(c, "caller"), u(c, "file"), u(c, "line"), u(c, "via")));
+        }
+        let ut = items(&un["tests"]);
+        if !ut.is_empty() {
+            out(&format!("\n{} test file(s) that may be affected through those:", ut.len()));
+            for t in &ut {
+                out(&format!("  {}", s(t)));
+            }
+        }
     }
     let docs = items(&r["docs"]);
     if !docs.is_empty() {

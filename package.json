@@ -20,6 +20,7 @@
     "scripts": {
         "test": "node --test --test-force-exit test/*.test.js",
         "build": "node scripts/release/build.js",
+        "build:native": "node scripts/build-native.js",
         "check": "node scripts/release/check.js",
         "test:dist": "node scripts/release/test-dist.js",
         "publish": "node scripts/release/publish.js",

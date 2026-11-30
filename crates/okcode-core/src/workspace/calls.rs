@@ -647,7 +647,7 @@ pub(crate) fn expand_all(rows: Vec<Value>) -> Vec<Value> {
 }
 
 /// The call sites among stored rows (the `links` table holds `extends` rows too).
-fn expand_calls(rows: Vec<Value>) -> Vec<Value> {
+pub(crate) fn expand_calls(rows: Vec<Value>) -> Vec<Value> {
     rows.iter().filter(|r| is_kind(r, "call")).flat_map(expand).collect()
 }
 
@@ -850,7 +850,7 @@ pub(crate) struct Walk {
 
 /// A call with no receiver cannot be a method's, nor one with a receiver a function's (PHP has no imports
 /// that would turn one into the other).
-fn php_mismatch(r: &Value, path: &str) -> bool {
+pub(crate) fn php_mismatch(r: &Value, path: &str) -> bool {
     r["file"].as_str().is_some_and(is_php) && r["recv"].is_null() == path.contains('.')
 }
 
@@ -1563,7 +1563,7 @@ fn mention_out(r: &Value) -> Value {
 }
 
 /// The mention rows pointing at each of `targets` (exact `target` match), deduplicated, in doc/line order.
-fn mentions_of(store: &crate::store::Store, targets: &[String]) -> Result<Vec<Value>> {
+pub(crate) fn mentions_of(store: &crate::store::Store, targets: &[String]) -> Result<Vec<Value>> {
     let mut seen = HashSet::new();
     let mut out: Vec<Value> = Vec::new();
     for t in targets {
@@ -1620,6 +1620,8 @@ impl Workspace {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ImpactOpts {
+    /// one definition instead of a change (impact_symbol.rs)
+    pub symbol: Option<String>,
     /// what the changes are measured against (a git ref); default HEAD = the uncommitted changes
     pub since: Option<String>,
     /// caller hops (default 2, at most 5)
@@ -1632,7 +1634,7 @@ pub struct ImpactOpts {
 }
 impl Default for ImpactOpts {
     fn default() -> Self {
-        ImpactOpts { since: None, depth: 2, limit: 500, diff: None }
+        ImpactOpts { symbol: None, since: None, depth: 2, limit: 500, diff: None }
     }
 }
 
@@ -1676,7 +1678,11 @@ pub fn diff_ranges(diff: &str) -> indexmap::IndexMap<String, Vec<(i64, i64)>> {
 impl Workspace {
     /// impact({ since, depth, diff }): what a change touches — the symbols its changed lines are in,
     /// their callers (depth hops), and the test files among both.
-    pub fn impact(&self, o: ImpactOpts) -> Result<Value> {
+    /// With `symbol`: what changing that one definition touches.
+    pub fn impact(&self, mut o: ImpactOpts) -> Result<Value> {
+        if let Some(q) = o.symbol.take().filter(|q| !q.trim().is_empty()) {
+            return self.impact_symbol(&q, o);
+        }
         if self.unindexed {
             return Err(Error::code("OKCODE_NOT_INDEXED", format!("workspace \"{}\" is not indexed — impact needs an index", self.id)));
         }

@@ -45,7 +45,7 @@ pub fn candidates(start: &Path, key: &str) -> Vec<PathBuf> {
 
 /// The okdb .node to load, or every path tried.
 pub fn find_okdb_node() -> Result<PathBuf, Vec<PathBuf>> {
-    if let Some(p) = std::env::var_os("OKDB_NATIVE_BINARY").map(PathBuf::from) {
+    if let Some(p) = std::env::var_os("OKDB_NATIVE_BINARY").filter(|p| !p.is_empty()).map(PathBuf::from) {
         return if p.is_file() { Ok(p) } else { Err(vec![p]) };
     }
     let exe = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok());

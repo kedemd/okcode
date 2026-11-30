@@ -27,6 +27,7 @@ fn read_body(file: &str) -> Result<String, (String, String)> {
             std::io::ErrorKind::NotFound => ("ENOENT", "no such file or directory"),
             std::io::ErrorKind::PermissionDenied => ("EACCES", "permission denied"),
             std::io::ErrorKind::IsADirectory => ("EISDIR", "illegal operation on a directory"),
+            _ if e.raw_os_error() == Some(6) => ("ENXIO", "no such device or address"),
             _ => ("EIO", "i/o error"),
         };
         let msg = if code == "EISDIR" { format!("{code}: {what}, read") } else { format!("{code}: {what}, open '{file}'") };

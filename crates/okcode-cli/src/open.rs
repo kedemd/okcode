@@ -1,4 +1,4 @@
-//! bin/okcode.js boot: root/store/id resolution, the in-folder store's .gitignore line,
+//! Boot: root/store/id resolution, the in-folder store's .gitignore line,
 //! --embedder-config, --license, openOkcode and openWs.
 
 use crate::args::Args;

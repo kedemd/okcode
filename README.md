@@ -15,7 +15,7 @@ Agentless workspace tools for code: **find, read and edit code by name** in loca
 
 ## Requirements
 
-- Node.js ≥ 20 (for the library and the `okcode` command), or no Node at all for the standalone native `okcode` binary.
+- Node.js ≥ 20 (for the library and npm's `okcode` command), or no Node at all for the standalone native `okcode` binary.
 - `@kedem/okdb` ^3 (a normal dependency; npm dedupes it with your own). A host that passes its own `db` must pass an
   okdb **v3** instance; a v2 `db` is refused (`OKCODE_OKDB_V3_REQUIRED`) — v2 hosts stay on okcode 0.2.
 - linux-x64 with glibc 2.28+ (Debian 11+, Ubuntu 20.04+, RHEL 8+), the one platform 1.0.0 bundles a native addon for.
@@ -73,6 +73,7 @@ CLI — run it in a folder; the index lives in `.okcode/` there (workspace `defa
 
 ```sh
 okcode find retryWithBackoff
+okcode impact retryWithBackoff          # who calls it, level by level, and which tests
 okcode read retryWithBackoff            # prints the code; at=<hash> on stderr
 okcode edit retryWithBackoff --file body.txt --at <hash>
 okcode status
@@ -108,7 +109,7 @@ okcode find retry --store /data/okcode --id api   # a shared store holding many 
 
 | group   | methods                                                                                                                       |
 | ------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| look up | `find(q, { kind, path, limit, offset })`, `ask(q, { profile, path, limit })`, `refs(q, { limit, offset })`, `importers(file)`, `mentions(text)`, `grep(pattern, opts)`, `glob(patterns)`, `outline(file)`, `structure({ dir })`, `files({ dir, lang, stat })`, `symbols(file, { kind, stat })`, `packages({ refresh })`, `package(name)`, `isLibraryPath(rel)` |
+| look up | `find(q, { kind, path, limit, offset })`, `ask(q, { profile, path, limit })`, `refs(q, { limit, offset })`, `importers(file)`, `callers(symbol, { depth, includeAmbiguous, limit })`, `callees(symbol)`, `subtypes(type, { depth })`, `supertypes(type, { depth })`, `impact({ since, depth })` or `impact(symbol, { depth })`, `docs(symbol \| file)`, `coverage({ dir, lang })`, `mentions(text)`, `grep(pattern, opts)`, `glob(patterns)`, `outline(file)`, `structure({ dir })`, `files({ dir, lang, stat })`, `symbols(file, { kind, stat })`, `packages({ refresh })`, `package(name)`, `isLibraryPath(rel)` |
 | read    | `read(symbol \| file#name \| file \| file:a-b)`, `readFile(file, { maxLines })`, `readAt(file, a, b, at?)` — results carry `body` and `at` |
 | edit    | `edit(target, body, { at })`, `editBatch({ at, edits: [{ target, body }] })`, `writeAt(file, a, b, body, { at })`, `writeWholeFile(file, text, { create \| expectedHash })`, `syntaxCheck(file)` (`node --check` on the target, through the facade's `exec`) |
 | manage  | `sync({ force })`, `refresh()`, `flush()`, `stats()`, `scanWarnings()`, `close()`                                              |
@@ -130,20 +131,32 @@ A host adds its own analysers with `registerExtension({ id, match, analyze, vers
 new `version` re-analyses those files on the next scan); every other path keeps the built-in analysis.
 
 **Model-facing tools** — `require('@kedem/okcode/lib/tools').createTools({ workspace: async (hint) => ws, workspaces })` →
-`{ schemas(), render(name, args), TOOLS }` for `code_map`, `code_find`, `code_grep`, `code_glob`, `code_outline`,
+`{ schemas(), render(name, args), TOOLS }` for `code_map`, `code_find`, `code_callers`, `code_impact`, `code_grep`, `code_glob`, `code_outline`,
 `code_read`, `code_package`, `code_ask`, `code_edit`, `code_write`. `render` resolves to text and never throws.
 
 ## CLI
 
 `okcode <command> [args] [--root DIR] [--id NAME] [--store DIR] [--json]`; `okcode help <command>` describes one command.
 
-- look up: `structure`, `find`, `refs`, `importers`, `grep`, `glob`, `outline`, `read`, `read-at`, `packages`, `ask`
+- look up: `structure`, `find`, `refs`, `callers`, `callees`, `supertypes`, `subtypes`, `impact`, `docs`, `importers`, `coverage`, `grep`, `glob`, `outline`, `read`, `read-at`, `packages`, `ask`
 - edit: `edit`, `edit-batch`, `write`, `check`
 - manage: `status`, `sync [--force] [--no-wait]`, `reset --scope vectors|fts|all`, `embedders`, `workspaces`, `remove-workspace`, `stats`
 - flags: `--root`, `--store`, `--id`, `--fts full|symbols`, `--embedder-config FILE`, `--license FILE`, `--json`
-- environment: `OKCODE_VERBOSE=1` routes okdb's log to stderr; `OKDB_LICENSE_FILE` installs a license on every open.
+- environment: `OKCODE_VERBOSE=1` prints which binary (path, version) runs and routes okdb's log to stderr; `OKDB_LICENSE_FILE` installs a license on every open.
 
-The same commands run without Node from the standalone binary in the package ([docs/NATIVE.md](docs/NATIVE.md)).
+`okcode impact` maps the uncommitted changes (or `--since REF`) to the functions they touch, their callers and the tests
+among them; `okcode impact <symbol|file#symbol> [--depth N]` asks the same about one definition before it is changed. A
+name several definitions share lists them and exits 1 (pick one as `file#symbol`); call sites bound only by name are
+listed apart. The answer always ends with its scope (only resolved calls are walked: not a function passed or stored as
+a value, nor dynamic calls) and an `incomplete:` line for each thing that may be missing for this symbol. In JSON,
+`reasons` are those lines, `scope` the rest, and `complete` is true only when there is no reason and the scope leaves
+nothing out, so it is `false` today; check `reasons` to tell one answer from another. Name-only test lists are cut to 20
+(`testsTotal`, `testsAtLeast`).
+
+There is one CLI: the native binary in the package. npm's `okcode` starts it, and it runs without Node as well
+([docs/NATIVE.md](docs/NATIVE.md)).
+
+**In a source checkout** the native parts are not there until built: `npm install && npm run build:native` (needs Rust).
 
 ## Docs
 

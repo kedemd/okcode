@@ -772,7 +772,7 @@ impl Okcode {
     }
 
     /// grep's trigram index: `{ kind, status, reason? }`. status: 'ready' (grep asks it) | 'building' (some process) |
-    /// 'error' | 'absent' | 'unsupported' (this okdb has no trigram index grep may build). Anything but 'ready': grep uses
+    /// 'pending' (an interrupted build) | 'error' | 'absent' | 'unsupported' (this okdb has no trigram index grep may build). Anything but 'ready': grep uses
     /// its other paths.
     fn trigram_status(&self, env: &str, store: Option<&Arc<Store>>) -> Value {
         let mut out = json!({ "kind": "trigram" });
@@ -791,16 +791,20 @@ impl Okcode {
         let st = entry.get("status").and_then(Value::as_str).unwrap_or("");
         let building = entry.get("building") == Some(&json!(true)) || store.is_some_and(|s| s.builder().active());
         out["status"] = json!(match st {
-            "" if !building => "absent",
-            "ready" if !building => "ready",
-            "error" if !building => "error",
-            _ => "building",
+            _ if building => "building",
+            "" => "absent",
+            "ready" => "ready",
+            "error" => "error",
+            // an interrupted build nobody owns: rebuilt by okdb, or by the next open that indexes
+            _ => "pending",
         });
         if st == "ready" && !building {
             out["lag"] = entry.get("lag").cloned().unwrap_or(Value::Null);
         }
         if let Some(m) = entry.get("error").and_then(|e| e.get("message")).filter(|_| st == "error") {
             out["reason"] = m.clone();
+        } else if out["status"] == "pending" {
+            out["reason"] = json!("an interrupted build; okdb or the next open rebuilds it");
         }
         out
     }

@@ -29,9 +29,12 @@
   read, and okcode dropped the texts it had already read with it, so it read everything again, over and over (1,501
   files: 200,214 reads; now 1,501) — with an okdb whose builds park; on okdb 3.3.1 `fts: 'symbols'` → `'full'` still
   re-reads as okcode 1.1.0 did (correct, slow).
-- A build cut short (killed process, downgrade, closed store) is redone by the next open; okdb owns retries after a
-  failure.
-- A facade read that failed while the content was being indexed indexed the file as empty; it is now read again.
+- With an okdb whose builds park, a build cut short (killed process, downgrade, closed store) is redone by the next
+  open; okdb owns retries after a failure.
+- Content read for the full-text and trigram indexes is checked against the file's recorded hash. A file the facade
+  cannot read, or whose bytes changed since it was recorded, was indexed as empty (or with its old text); it is now
+  indexed as unknown (a trigram index keeps it a candidate for every search; the word index keeps what it had) until
+  it is read again. A failing facade read is retried after a growing pause (50 ms to 5 s), not at once.
 
 **Known limits**
 

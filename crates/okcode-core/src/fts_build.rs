@@ -20,6 +20,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 pub struct Builder {
     db: Arc<DbHost>,
+    access: Arc<dyn okcode_analysis::access::Access>,
     env: String,
     log: LogFn,
     stop: AtomicBool,
@@ -29,8 +30,8 @@ pub struct Builder {
 }
 
 impl Builder {
-    pub fn new(db: Arc<DbHost>, env: String, log: LogFn) -> Arc<Builder> {
-        Arc::new(Builder { db, env, log, stop: AtomicBool::new(false), thread: Mutex::new(None), usable_at: Mutex::new(None) })
+    pub fn new(db: Arc<DbHost>, env: String, access: Arc<dyn okcode_analysis::access::Access>, log: LogFn) -> Arc<Builder> {
+        Arc::new(Builder { db, env, access, log, stop: AtomicBool::new(false), thread: Mutex::new(None), usable_at: Mutex::new(None) })
     }
 
     /// fts.list's entry of `name` on FILES.
@@ -65,8 +66,10 @@ impl Builder {
     /// Build what is wanted and not READY, in the background: absent → `ensure`, broken → `reset`; one some process
     /// is building (`building`) is left to it.
     pub fn start(self: &Arc<Self>, wanted: Vec<(&'static str, Value)>) {
+        let busy = |e: &Option<Value>| e.as_ref().is_some_and(|e| e.get("building") == Some(&Value::Bool(true)));
+        let wanted: Vec<_> = wanted.into_iter().filter(|(n, _)| !self.ready(n) && !busy(&self.entry(n))).collect();
         let mut t = lock(&self.thread);
-        if t.is_some() || self.stop.load(Ordering::SeqCst) {
+        if wanted.is_empty() || t.is_some() || self.stop.load(Ordering::SeqCst) {
             return;
         }
         let me = self.clone();
@@ -80,7 +83,7 @@ impl Builder {
                         return;
                     }
                     let e = me.entry(name);
-                    if me.ready(name) || e.as_ref().is_some_and(|e| e.get("building") == Some(&Value::Bool(true))) {
+                    if me.ready(name) || busy(&e) {
                         continue;
                     }
                     let first = match &e {
@@ -94,8 +97,14 @@ impl Builder {
                         }
                         Err(e) => Err(e),
                     };
-                    if let (Err(e), false) = (&r, stop()) {
-                        (me.log)(&format!("[okcode] {name} index build: {} (grep uses its other paths; okdb retries it later)", e.message));
+                    match r {
+                        // another process (or a reset) took the build over: it is theirs now
+                        Err(e) if e.code.as_deref() == Some("FTS_BUILD_TAKEN_OVER") => {}
+                        Err(e) if !stop() => {
+                            crate::store::purge_reads(&me.access);
+                            (me.log)(&format!("[okcode] {name} index build: {} (grep uses its other paths; okdb retries it later)", e.message));
+                        }
+                        _ => {}
                     }
                 }
             })
@@ -106,6 +115,7 @@ impl Builder {
     /// waiting for it).
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        crate::store::purge_reads(&self.access);
         if self.db.on_js_thread() {
             return;
         }
@@ -136,13 +146,11 @@ impl Builder {
         if row.is_object() && (row.get("owner").is_none_or(Value::is_null) || gone || now.saturating_sub(beat) > 30_000) {
             let _ = self.db.call("env", Some(&self.env), "commit", vec![json!([{ "action": "remove", "args": [META, "fts.build"] }])]);
         }
-        for dir in [store_dir.to_path_buf(), std::env::temp_dir()] {
-            for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                let n = f.file_name().to_string_lossy().into_owned();
-                let pid = n.strip_prefix(".okcode-spool-").and_then(|r| r.split('-').next()).and_then(|p| p.parse::<u32>().ok());
-                if pid.is_some_and(|p| Path::new("/proc/self").exists() && !Path::new(&format!("/proc/{p}")).exists()) {
-                    let _ = std::fs::remove_file(f.path());
-                }
+        for f in std::fs::read_dir(store_dir).into_iter().flatten().flatten() {
+            let n = f.file_name().to_string_lossy().into_owned();
+            let pid = n.strip_prefix(".okcode-spool-").and_then(|r| r.split('-').next()).and_then(|p| p.parse::<u32>().ok());
+            if pid.is_some_and(|p| Path::new("/proc/self").exists() && !Path::new(&format!("/proc/{p}")).exists()) {
+                let _ = std::fs::remove_file(f.path());
             }
         }
     }

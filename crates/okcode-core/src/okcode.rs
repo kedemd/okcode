@@ -173,6 +173,8 @@ pub struct Okcode {
     pub state: Mutex<ApiState>,
     defaults: Value,
     log: Option<LogFn>,
+    /// close() is final (crate::workspace::Gate)
+    gate: crate::workspace::Gate,
 }
 
 fn sync_result(id: &str, r: &Value, ms: i64) -> Value {
@@ -445,7 +447,7 @@ impl Okcode {
     /// persisted), the active profile. On an error after the db was opened here, close it.
     pub fn open(db: Arc<DbHost>, opts: OpenOptions) -> Result<Arc<Okcode>> {
         let owns = opts.owns_db;
-        let okc = Okcode { db: db.clone(), owns_db: owns, state: Mutex::new(ApiState::default()), defaults: opts.workspace.clone(), log: opts.log.clone() };
+        let okc = Okcode { db: db.clone(), owns_db: owns, state: Mutex::new(ApiState::default()), defaults: opts.workspace.clone(), log: opts.log.clone(), gate: Default::default() };
         if owns {
             db.open()?;
             if !opts.license.is_null() {
@@ -547,6 +549,7 @@ impl Okcode {
     /// addWorkspace(id, { access, options, index, fts }) — registers (index 'full'), opens store +
     /// workspace, runs the open walk (refresh), patches lastSync/lastScan, learns dims.
     pub fn add_workspace(&self, id: &str, access: Arc<dyn Access>, caps: Caps, o: AddOptions) -> Result<Opened> {
+        let _in = self.admit()?;
         env_name_for(id)?; // validates the id
         let index = match o.index.as_str() {
             Some(i @ ("full" | "none")) => i.to_string(),
@@ -1119,6 +1122,7 @@ impl Okcode {
     }
 
     pub fn add_embedder(&self, hp: HostProfile) -> Result<Value> {
+        let _in = self.admit()?;
         let name = hp.name.clone();
         let prior = self.lock().profiles.get(&name).cloned();
         if prior.as_ref().is_some_and(|p| !p.needs_config) {
@@ -1277,6 +1281,7 @@ impl Okcode {
     /// (okcode.js openOne's ws.ask wrapper).
     /// Tied to the workspace it was built for (`o`), not to whatever is open under its id now.
     pub fn ws_ask(&self, o: &Opened, query: &Value, opts: &Value) -> Result<Value> {
+        let _in = self.admit()?;
         let has = o.store.as_ref().is_some_and(|s| s.has_profiles());
         if !has {
             return o.ws.call("ask", &[query.clone(), opts.clone()]);
@@ -1306,8 +1311,19 @@ impl Okcode {
         Value::Array(profs.iter().map(|p| self.profile_entry(p, &active)).collect())
     }
 
-    /// close() — closes the open workspaces, closes the db when owned.
+    /// close() — final: refuses new calls (OKCODE_CLOSED), waits for those in flight, closes the open
+    /// workspaces (each final, see Workspace::close), closes the db when owned. A host closes its own
+    /// okdb only after this resolved. A second close waits for the first.
     pub fn close(&self) -> Result<()> {
+        self.gate.close(|| self.close_now()).unwrap_or(Ok(()))
+    }
+
+    /// A call admitted while open; None once closing.
+    pub fn admit(&self) -> Result<crate::workspace::GateGuard<'_>> {
+        self.gate.enter().ok_or_else(|| coded("okcode is closed".to_string(), "OKCODE_CLOSED"))
+    }
+
+    fn close_now(&self) -> Result<()> {
         let all: Vec<OpenWs> = {
             let mut st = self.lock();
             let v = st.opened.values().cloned().collect();
@@ -1326,6 +1342,10 @@ impl Okcode {
     /// The binding's dispatch for the JSON-only methods (args as the JS caller passed them).
     /// addWorkspace (needs an access handle) and open are separate binding entries.
     pub fn call(&self, method: &str, args: &[Value]) -> Result<Value> {
+        if method == "close" {
+            return self.close().map(|_| Value::Null);
+        }
+        let _in = self.admit()?;
         let a = |i: usize| args.get(i).cloned().unwrap_or(Value::Null);
         // Null/absent = no id ('all'); non-strings were rejected above, before this is used
         let opt_s = |i: usize| match args.get(i) {

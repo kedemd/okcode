@@ -3,20 +3,22 @@
 //! JS layer: lib/ (workspace.js, store.js, okcode.js, tools.js and the pure wrappers; lib/native/
 //! loads this addon and converts arguments, results and errors).
 //!
-//! Every workspace/store API call runs on the libuv threadpool (`AsyncTask`); the core is sync with
-//! interior locking. Errors cross as JSON in the napi error message (`{"$okcode":1,code,message,extra}`)
+//! Every workspace/store/okcode/db API call runs on the addon's own worker threads (blocking.rs), never
+//! the libuv threadpool: a call may wait on JS (a JS facade), and that JS may need the pool. The core
+//! is sync with interior locking. Errors cross as JSON in the napi error message (`{"$okcode":1,code,message,extra}`)
 //! and the JS layer rebuilds an `Error` with `code` and the extra properties. A panic in the core
 //! is caught and becomes an OKCODE_PANIC error, never an abort.
 mod access_bridge;
 mod access_api;
 mod analysis_host;
+mod blocking;
 mod okcode;
 mod okdb;
 mod store;
 mod tools;
 
 use napi::bindgen_prelude::*;
-use napi::Task;
+use napi::{JsObject, Task};
 use napi_derive::napi;
 use okcode_core::host::{NativeWs, ToolWorkspace};
 use okcode_core::workspace::Caps;
@@ -89,8 +91,8 @@ impl Task for OpenWorkspace {
 
 /// openWorkspace(id, access, store|null, options) → Promise<WorkspaceHandle>
 #[napi(ts_return_type = "Promise<WorkspaceHandle>")]
-pub fn open_workspace(id: String, access: &AccessHandle, store: Option<&store::StoreHandle>, options: Option<Value>) -> AsyncTask<OpenWorkspace> {
-    AsyncTask::new(OpenWorkspace {
+pub fn open_workspace(jsenv: Env, id: String, access: &AccessHandle, store: Option<&store::StoreHandle>, options: Option<Value>) -> napi::Result<JsObject> {
+    crate::blocking::spawn(&jsenv, OpenWorkspace {
         id,
         access: access.access.clone(),
         caps: access.caps,
@@ -135,10 +137,17 @@ fn args_of(args: Option<Value>) -> Vec<Value> {
     }
 }
 
-/// ws.<method>(...args) on the threadpool → Promise<result>
+/// ws.<method>(...args) on a worker thread (blocking.rs) → Promise<result>
 #[napi(ts_return_type = "Promise<unknown>")]
-pub fn ws_call(ws: &WorkspaceHandle, method: String, args: Option<Value>) -> AsyncTask<WsCall> {
-    AsyncTask::new(WsCall { ws: ws.ws.clone(), method, args: args_of(args) })
+pub fn ws_call(jsenv: Env, ws: &WorkspaceHandle, method: String, args: Option<Value>) -> napi::Result<JsObject> {
+    crate::blocking::spawn(&jsenv, WsCall { ws: ws.ws.clone(), method, args: args_of(args) })
+}
+
+/// nativeThreads() → { live, idle, queued, floor }: the worker threads blocking.rs has running (for tests).
+#[napi]
+pub fn native_threads() -> Value {
+    let (live, idle, queued, floor) = blocking::stats();
+    json!({ "live": live, "idle": idle, "queued": queued, "floor": floor })
 }
 
 /// The sync methods (isLibraryPath, scanWarnings) on the JS thread. They must never touch the facade.

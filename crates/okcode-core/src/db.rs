@@ -305,7 +305,7 @@ impl DbHost {
         if self.on_owner() {
             self.handle.raw(req).map_err(berr)
         } else {
-            self.handle.submit_wait(req).map_err(berr)
+            parked(|| self.handle.submit_wait(req)).map_err(berr)
         }
     }
 
@@ -342,7 +342,33 @@ impl DbHost {
         if scope == "fts" && method == "reset" {
             return self.fts_reset(&args);
         }
-        self.send(&request(scope, env, method, args))
+        if scope == "fts" && method == "flush" {
+            return self.fts_flush(&args);
+        }
+        let req = request(scope, env, method, args);
+        // The callers of these drive their own retries (ensure_fts / drive_build).
+        if self.on_owner() || (scope == "fts" && matches!(method, "ensure" | "reset" | "buildStep")) {
+            return self.send(&req);
+        }
+        self.send_retrying(&req)
+    }
+
+    /// Off the owner thread: okdb's EMBED_PENDING / FIELD_RESOLVER_PENDING mean "an answer (a query
+    /// embedding, a resolved field) is still on its way"; retry with backoff 1 → 20 ms up to 120 s, as
+    /// okdb-node's `_retryPending` does for its JS callers. Never on the JS thread: nothing could arrive
+    /// while it waited.
+    fn send_retrying(&self, req: &Value) -> Result<Value> {
+        let end = Instant::now() + PENDING_DEADLINE;
+        let mut wait = 1u64;
+        loop {
+            match self.send(req) {
+                Err(e) if matches!(e.code.as_deref(), Some("EMBED_PENDING") | Some("FIELD_RESOLVER_PENDING")) && Instant::now() < end => {
+                    parked_sleep(Duration::from_millis(wait));
+                    wait = (wait * 2).min(20);
+                }
+                r => return r,
+            }
+        }
     }
 
     /// [`call`](Self::call), kept for the binding's sync methods.
@@ -374,7 +400,7 @@ impl DbHost {
             self.handle.batch(&reqs)
         } else if self.handle.bridge().has_submit_batch() {
             // ABI 1.1: ONE write group from a threadpool thread (completed on the owner)
-            self.handle.submit_batch_wait(&reqs)
+            parked(|| self.handle.submit_batch_wait(&reqs))
         } else {
             return Ok(reqs.iter().map(|r| self.send(r)).collect());
         };
@@ -449,7 +475,49 @@ mod open_env_tests {
 
 // ───────────────────────── fts waits (on the CALLING thread) ─────────────────────────
 
+/// Threads parked waiting on the owner (the JS thread when attached) or sleeping between retries of
+/// such waits: an okdb submit, a PENDING retry, an fts flush/ready slice. A host pool (okcode-node's
+/// blocking.rs) counts them as not running, as it does its own JS round trips.
+pub static PARKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    static COUNTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Mark this thread as one whose parked waits count (the host pool's workers); others never count.
+pub fn count_parked_here() {
+    COUNTED.with(|c| c.set(true));
+}
+
+/// Run `f` counted in [`PARKED`] (on threads marked by [`count_parked_here`]).
+pub fn parked<R>(f: impl FnOnce() -> R) -> R {
+    if !COUNTED.with(|c| c.get()) {
+        return f();
+    }
+    struct G;
+    impl Drop for G {
+        fn drop(&mut self) {
+            PARKED.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    PARKED.fetch_add(1, Ordering::Relaxed);
+    let _g = G;
+    f()
+}
+
+fn parked_sleep(d: Duration) {
+    parked(|| std::thread::sleep(d))
+}
+
 const FTS_DEADLINE: Duration = Duration::from_millis(120_000);
+const PENDING_DEADLINE: Duration = Duration::from_millis(120_000);
+/// One fts.flush wait from a worker: short, so the owner (the JS thread when attached) is never held
+/// while the flush needs it (a content resolver's facade read runs there).
+const FLUSH_SLICE_MS: u64 = 50;
+
+fn is_flush_timeout(e: &Error) -> bool {
+    matches!(e.code.as_deref(), Some("FTS_FLUSH_TIMEOUT") | Some("TIMEOUT")) || e.message.contains("timed out")
+}
 
 fn env_name(v: Option<&Value>) -> Result<String> {
     match v {
@@ -477,9 +545,29 @@ impl DbHost {
                     if Instant::now() >= end || (matches!(self.mode, Mode::Attached { .. }) && self.on_owner()) {
                         return Err(e);
                     }
-                    std::thread::sleep(Duration::from_millis(2))
+                    parked_sleep(Duration::from_millis(2))
                 }
                 Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// `fts.flush(type, env, timeout?)`: on the owner thread one call as given; from any other thread short
+    /// slices (FLUSH_SLICE_MS) retried until done or the deadline (the 3rd argument in ms, or 120 s), so the
+    /// owner gets back to its loop between slices.
+    fn fts_flush(&self, a: &[Value]) -> Result<Value> {
+        if self.on_owner() {
+            return self.send(&request("fts", None, "flush", a.to_vec()));
+        }
+        let ty = a.first().cloned().unwrap_or(Value::Null);
+        let env = a.get(1).cloned().unwrap_or(Value::Null);
+        let limit = a.get(2).and_then(Value::as_f64).filter(|t| *t > 0.0).map(|t| Duration::from_millis(t as u64)).unwrap_or(FTS_DEADLINE);
+        let end = Instant::now() + limit;
+        loop {
+            match self.send(&request("fts", None, "flush", vec![ty.clone(), env.clone(), json!(FLUSH_SLICE_MS)])) {
+                Err(e) if is_flush_timeout(&e) && Instant::now() < end => parked_sleep(Duration::from_millis(2)),
+                Err(e) if matches!(e.code.as_deref(), Some("FIELD_RESOLVER_PENDING")) && Instant::now() < end => parked_sleep(Duration::from_millis(2)),
+                r => return r,
             }
         }
     }
@@ -514,7 +602,7 @@ pub fn drive_build(db: &DbHost, ty: &str, name: &str, env: &str, first: Option<V
             Err(e) if matches!(e.code.as_deref(), Some("FTS_BUILD_CONTINUE") | Some("BUILD_CONTINUE")) => {
                 stepping = true;
                 if e.extra.get("details").and_then(|d| d.get("wait")) == Some(&Value::Bool(true)) {
-                    std::thread::sleep(Duration::from_millis(10));
+                    parked_sleep(Duration::from_millis(10));
                 } else {
                     worked = Instant::now();
                 }
@@ -523,7 +611,7 @@ pub fn drive_build(db: &DbHost, ty: &str, name: &str, env: &str, first: Option<V
                 if worked.elapsed() >= FTS_DEADLINE {
                     return Err(e);
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                parked_sleep(Duration::from_millis(10));
                 stepping = false;
                 clear = Value::Bool(true);
             }

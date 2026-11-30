@@ -2,13 +2,13 @@
 //!
 //! Library mode: the HOST's `@kedem/okdb` v3 instance. JS calls `dbAttach(db._native.bridgeTable(),
 //! db._native.bridgeHandle(), db.path)` ON THE JS THREAD (lib/native/okdb.js `bridgeOf`); okcode's Rust core then
-//! talks to that very instance through its bridge (jobs from the threadpool are submitted and completed on the JS
+//! talks to that very instance through its bridge (jobs from okcode's worker threads are submitted and completed on the JS
 //! loop). okcode never opens, pumps or closes the host's instance.
 //!
-//! `dbCall(db, scope, env, method, args)` stays for the JS layer's rare direct requests (async, threadpool).
+//! `dbCall(db, scope, env, method, args)` stays for the JS layer's rare direct requests (async, worker thread).
 use crate::guarded;
 use napi::bindgen_prelude::*;
-use napi::{Env, Task};
+use napi::{Env, JsObject, Task};
 use napi_derive::napi;
 use okcode_core::db::DbHost;
 use serde_json::Value;
@@ -56,6 +56,6 @@ impl Task for DbCall {
 }
 
 #[napi(ts_return_type = "Promise<unknown>")]
-pub fn db_call(db: &DbHandle, scope: String, env: Option<String>, method: String, args: Option<Vec<Value>>) -> AsyncTask<DbCall> {
-    AsyncTask::new(DbCall { host: db.host.clone(), scope, env, method, args: args.unwrap_or_default() })
+pub fn db_call(jsenv: Env, db: &DbHandle, scope: String, env: Option<String>, method: String, args: Option<Vec<Value>>) -> napi::Result<JsObject> {
+    crate::blocking::spawn(&jsenv, DbCall { host: db.host.clone(), scope, env, method, args: args.unwrap_or_default() })
 }

@@ -55,6 +55,17 @@ fn no_null_depth(mut v: Value) -> Value {
 
 impl Workspace {
     pub fn call(&self, method: &str, args: &[Value]) -> Result<Value> {
+        if method == "close" {
+            return self.close();
+        }
+        // close() is final: a call after it is refused; one in flight holds close() until it is done
+        let Some(_in) = self.gate.enter() else {
+            return Err(Error::code("OKCODE_CLOSED", format!("workspace \"{}\" is closed", self.id)));
+        };
+        self.call_open(method, args)
+    }
+
+    fn call_open(&self, method: &str, args: &[Value]) -> Result<Value> {
         // Symbols are loaded on first need (see `ensure_symbols`). Every verb gets them except the few
         // that only ever look at files, so a verb that reads symbols can never see an unloaded record.
         if !SYMBOL_FREE.contains(&method) && !self.unindexed {

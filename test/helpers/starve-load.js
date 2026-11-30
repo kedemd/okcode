@@ -1,0 +1,31 @@
+'use strict';
+// Child process for facade-concurrency.test.js (from the review's starve.js). node starve-load.js <embedDelayMs> <asks> <reads>: slow-embedder asks in flight, then quick reads: read latency
+const fs = require('fs'), path = require('path');
+const OKDB = require('@kedem/okdb');
+const { openWorkspace } = require('../../lib/workspace');
+const { openStore } = require('../../lib/store');
+const { localFs } = require('../../lib/access');
+const [delay, asks, reads] = process.argv.slice(2).map(Number);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+(async () => {
+  const base = fs.mkdtempSync(path.join(process.env.TMPDIR || '/tmp', 'okcode-stv-'));
+  const root = path.join(base, 'root'); fs.mkdirSync(root);
+  for (let i = 0; i < 32; i++) fs.writeFileSync(path.join(root, `f${i}.js`), `// helper number ${i}\nfunction hello${i}(x) { return x + ${i}; }\n`);
+  const db = new OKDB(path.join(base, 'okdb'), { auth: { open: true } });
+  let slow = false;
+  db.embeddings.registerEmbedderFactory('fake', () => ({ dims: 16, embed: async (t) => { if (slow) await sleep(delay); const v = new Float32Array(16); for (const w of String(t).split(/\W+/)) if (w) v[w.length % 16] += 1; v[0] += 1; return v; } }));
+  await db.open();
+  const access = localFs(root);
+  const store = await openStore({ db, id: 's', access, profiles: [{ name: 'p', embedder: { type: 'fake', model: 'fake' }, dims: 16 }], fts: 'symbols' });
+  const ws = await openWorkspace({ id: 's', access, store });
+  await ws.refresh(); await ws.flush();
+  slow = true;
+  const A = Array.from({ length: asks }, (_, i) => ws.ask(`unique question ${i} about helpers`).catch((e) => e.code));
+  await sleep(100);
+  const t0 = Date.now(); const lat = [];
+  await Promise.all(Array.from({ length: reads }, (_, i) => { const s = Date.now(); return ws.read(`f${i % 32}.js`).then(() => lat.push(Date.now() - s)); }));
+  lat.sort((a, b) => a - b);
+  console.log(`MEDIAN ${lat[lat.length >> 1]} delay=${delay} asks=${asks} reads=${reads}: reads all done in ${Date.now() - t0}ms, median ${lat[lat.length >> 1]} max ${lat[lat.length - 1]}`);
+  const r = await Promise.all(A); console.log('asks', JSON.stringify(r.map((x) => (typeof x === 'string' ? x : 'ok'))).slice(0, 100));
+  await ws.close(); await db.close(); fs.rmSync(base, { recursive: true, force: true }); process.exit(0);
+})().catch((e) => { console.log('ERR', e.message); process.exit(1); });

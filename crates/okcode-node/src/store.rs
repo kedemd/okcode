@@ -1,7 +1,7 @@
 //! lib/store.js over okcode_core::Store.
 //!
 //! openStore({ db, id, access, profiles, fts, log }) in JS → `openStore(dbHandle, id, accessHandle,
-//! options)`; every store method → `storeCall(store, method, args)` → `Store::call` on the threadpool.
+//! options)`; every store method → `storeCall(store, method, args)` → `Store::call` on a worker thread (blocking.rs).
 //! A profile's custom embed fn never reaches here: lib/embedders.js registers it on the db as an
 //! okdb embedder factory.
 use crate::access_bridge::AccessHandle;
@@ -9,7 +9,7 @@ use crate::guarded;
 use crate::okdb::DbHandle;
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction, ThreadsafeFunctionCallMode};
-use napi::Task;
+use napi::{JsObject, Task};
 use napi_derive::napi;
 use okcode_core::store::{FtsMode, Store, StoreOptions};
 use okcode_core::store::LogFn;
@@ -86,7 +86,7 @@ pub(crate) fn log_bridge(env: &Env, f: Option<JsFunction>) -> napi::Result<Optio
 
 /// openStore(db, id, access, { profiles, fts }, log)
 #[napi(ts_return_type = "Promise<StoreHandle>")]
-pub fn open_store(env: Env, db: &DbHandle, id: Value, access: &AccessHandle, options: Option<Value>, log: Option<JsFunction>) -> napi::Result<AsyncTask<OpenStore>> {
+pub fn open_store(env: Env, db: &DbHandle, id: Value, access: &AccessHandle, options: Option<Value>, log: Option<JsFunction>) -> napi::Result<JsObject> {
     let id = match id {
         Value::String(s) if !s.is_empty() => s,
         _ => return Err(napi::Error::from_reason("a workspace id is required")),
@@ -95,7 +95,7 @@ pub fn open_store(env: Env, db: &DbHandle, id: Value, access: &AccessHandle, opt
     let fts = if o["fts"].as_str() == Some("symbols") { FtsMode::Symbols } else { FtsMode::Full };
     let profiles = o["profiles"].as_array().cloned().unwrap_or_default();
     let log = log_bridge(&env, log)?;
-    Ok(AsyncTask::new(OpenStore { db: db.host.clone(), access: access.access.clone(), opts: Some(StoreOptions { id, profiles, fts, log }) }))
+    crate::blocking::spawn(&env, OpenStore { db: db.host.clone(), access: access.access.clone(), opts: Some(StoreOptions { id, profiles, fts, log }) })
 }
 
 pub struct StoreCall {
@@ -116,8 +116,8 @@ impl Task for StoreCall {
 }
 
 #[napi(ts_return_type = "Promise<unknown>")]
-pub fn store_call(store: &StoreHandle, method: String, args: Option<Vec<Value>>) -> AsyncTask<StoreCall> {
-    AsyncTask::new(StoreCall { store: store.store.clone(), method, args: args.unwrap_or_default() })
+pub fn store_call(jsenv: Env, store: &StoreHandle, method: String, args: Option<Vec<Value>>) -> napi::Result<JsObject> {
+    crate::blocking::spawn(&jsenv, StoreCall { store: store.store.clone(), method, args: args.unwrap_or_default() })
 }
 
 /// The sync store methods (setTextSource is internal; search/searchContent/contentCandidates/hasProfiles/load are sync in JS).

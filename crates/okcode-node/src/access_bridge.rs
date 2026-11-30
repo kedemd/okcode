@@ -9,7 +9,6 @@
 //! A plain `localFs(root)` facade (tagged by lib/access/local-fs.js, methods not wrapped) skips all of
 //! this: `accessLocalFs(root)` builds the native okcode_access::LocalFs.
 use napi::bindgen_prelude::Buffer;
-use napi::Status;
 use napi::threadsafe_function::{ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi::{Env, JsFunction};
 use napi_derive::napi;
@@ -68,6 +67,7 @@ pub fn access_js(env: Env, desc: Value, call: JsFunction) -> napi::Result<Access
         js_check: desc["checkPath"].as_bool().unwrap_or(false),
         tsfn,
         main,
+        life: crate::blocking::Life::watch(&env)?,
     };
     Ok(AccessHandle { access: Arc::new(js), caps })
 }
@@ -110,6 +110,7 @@ struct JsAccess {
     js_check: bool,
     tsfn: ThreadsafeFunction<Req, ErrorStrategy::Fatal>,
     main: ThreadId,
+    life: Arc<crate::blocking::Life>,
 }
 
 impl JsAccess {
@@ -121,12 +122,10 @@ impl JsAccess {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed).max(1);
         let (tx, rx) = sync_channel(1);
         pending().lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
-        let st = self.tsfn.call(Req { id, method, args, bufs }, ThreadsafeFunctionCallMode::Blocking);
-        if st != Status::Ok {
+        let r = crate::blocking::round_trip(&self.life, || self.tsfn.call(Req { id, method, args, bufs }, ThreadsafeFunctionCallMode::Blocking), &rx).map_err(|e| {
             pending().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-            return Err(format!("access.{method}: the JS thread is gone ({st:?})"));
-        }
-        let r = rx.recv().map_err(|_| format!("access.{method}: no reply"))?;
+            format!("access.{method}: {e}")
+        })?;
         match r.err {
             Some(e) => Err(e),
             None => Ok((r.value, r.bufs)),
@@ -135,7 +134,7 @@ impl JsAccess {
 
     /// Fire and forget (lock release).
     fn post(&self, method: &'static str, args: Value) {
-        let _ = self.tsfn.call(Req { id: 0, method, args, bufs: vec![] }, ThreadsafeFunctionCallMode::NonBlocking);
+        let _ = self.life.alive(|| self.tsfn.call(Req { id: 0, method, args, bufs: vec![] }, ThreadsafeFunctionCallMode::NonBlocking));
     }
 }
 
@@ -262,7 +261,7 @@ impl Access for JsAccess {
         let (v, _) = self.call("lock", json!({"path": path, "id": id}), vec![])?;
         if v["ok"].as_bool() == Some(true) {
             let lock_id = v["lockId"].clone();
-            let me = JsAccess { kind: self.kind.clone(), root: self.root.clone(), dialect: self.dialect, caps: self.caps, js_check: self.js_check, tsfn: self.tsfn.clone(), main: self.main };
+            let me = JsAccess { kind: self.kind.clone(), root: self.root.clone(), dialect: self.dialect, caps: self.caps, js_check: self.js_check, tsfn: self.tsfn.clone(), main: self.main, life: self.life.clone() };
             Ok(LockOutcome::Held(LockGuard::new(move || me.post("release", json!({"lockId": lock_id})))))
         } else {
             Ok(LockOutcome::Failed(v["reason"].as_str().unwrap_or("locked").to_string()))

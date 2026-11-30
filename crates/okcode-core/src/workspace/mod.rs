@@ -131,6 +131,73 @@ impl Caps {
     pub const LOCAL_FS: Caps = Caps { commit: true, lock: true, remove: true, exec: true, files_containing: false, tree: true };
 }
 
+/// Makes close() final for a Workspace or an Okcode: `enter` admits a call (None once closing), `close`
+/// runs the closing work once, after every admitted call has left; a second close waits for the first.
+#[derive(Default)]
+pub struct Gate {
+    st: std::sync::Mutex<GateState>,
+    cv: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    closing: bool,
+    done: bool,
+    inflight: usize,
+}
+
+pub struct GateGuard<'a>(&'a Gate);
+
+impl Drop for GateGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.st.lock().unwrap_or_else(|e| e.into_inner());
+        st.inflight -= 1;
+        if st.inflight == 0 {
+            self.0.cv.notify_all();
+        }
+    }
+}
+
+impl Gate {
+    pub fn enter(&self) -> Option<GateGuard<'_>> {
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closing {
+            return None;
+        }
+        st.inflight += 1;
+        Some(GateGuard(self))
+    }
+    pub fn is_closed(&self) -> bool {
+        self.st.lock().unwrap_or_else(|e| e.into_inner()).closing
+    }
+    /// Refuse new calls, wait for those in flight, then run `f` (only the first close runs it; a later
+    /// one waits until it is done and gets None).
+    pub fn close<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closing {
+            while !st.done {
+                st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            return None;
+        }
+        st.closing = true;
+        while st.inflight > 0 {
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(st);
+        // done even if `f` panics: a second close must never wait forever
+        struct Done<'a>(&'a Gate);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.st.lock().unwrap_or_else(|e| e.into_inner()).done = true;
+                self.0.cv.notify_all();
+            }
+        }
+        let _done = Done(self);
+        Some(f())
+    }
+}
+
 pub struct Workspace {
     pub id: String,
     pub access: Arc<dyn Access>,
@@ -156,6 +223,8 @@ pub struct Workspace {
     pub calls: calls::CallsState,
     /// serialises the one-time symbol load (`ensure_symbols`)
     pub symbols_load: std::sync::Mutex<()>,
+    /// close() is final: refuses new calls, waits for the ones in flight (api.rs)
+    pub gate: Gate,
 }
 
 impl Workspace {
@@ -212,12 +281,17 @@ impl Workspace {
             graph: Default::default(),
             calls: Default::default(),
             symbols_load: Default::default(),
+            gate: Default::default(),
         });
         if let Some(st) = &store {
             let weak = Arc::downgrade(&ws);
             st.set_text_source(Some(Arc::new(move |rel: &str, hash: &str| {
                 let ws = weak.upgrade()?;
-                let ix = ws.ix.read().ok()?;
+                // try_read, never read(): okdb's resolvers call this on the JS thread, and a worker can
+                // hold (or queue for) the index lock while it waits on that very thread. Contended = not
+                // cached: the resolver falls back to the stash, then a background facade read (pending,
+                // retried by okdb / by a worker's DbHost::call).
+                let ix = ws.ix.try_read().ok()?;
                 let f = ix.files.get(rel)?;
                 (f.hash.as_deref() == Some(hash)).then(|| f.content.clone()).flatten()
             })));

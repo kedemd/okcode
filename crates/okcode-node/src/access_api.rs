@@ -1,8 +1,8 @@
 //! The native access facades (localFs, shell, fn/memory) for the thin
 //! lib/access/*.js wrappers.
 //!
-//! A `Facade` wraps one `Arc<dyn Access>`; `facade.call(method, args, buffers)` runs the sync core on
-//! the libuv threadpool (AsyncTask) and resolves to JSON (read: `[paths, buffers]`). Host JS the
+//! A `Facade` wraps one `Arc<dyn Access>`; `facade.call(method, args, buffers)` runs the sync core
+//! (localFs: the libuv threadpool; shell/fn: the addon's worker threads, blocking.rs) and resolves to JSON (read: `[paths, buffers]`). Host JS the
 //! facade needs (a shell's `run(script, stdin)`, an `access.fn` user's list/read/stat) is reached
 //! through ONE threadsafe function per facade: the worker thread posts `(id, kind, args)` to the JS
 //! thread, the JS dispatcher awaits the host function and answers `facadeReply(id, err, value,
@@ -10,7 +10,7 @@
 //! it is refused, it would deadlock).
 use napi::bindgen_prelude::Buffer;
 use napi::threadsafe_function::{ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction, ThreadsafeFunctionCallMode};
-use napi::{Env, JsFunction, JsObject, JsUnknown, Status, Task};
+use napi::{Env, JsFunction, JsObject, JsUnknown, Task};
 use napi_derive::napi;
 use okcode_core::analysis::access::{
     self as acc, fn_access, CommitOpts, FileRow, ListOpts, LockOutcome, Runner, Shell, ShellDialect, StatRow, DEFAULT_SKIP,
@@ -50,6 +50,7 @@ fn pending() -> &'static Mutex<HashMap<u32, SyncSender<CReply>>> {
 struct Callout {
     tsfn: ThreadsafeFunction<CReq, ErrorStrategy::Fatal>,
     main: ThreadId,
+    life: Arc<crate::blocking::Life>,
 }
 
 impl Callout {
@@ -63,7 +64,7 @@ impl Callout {
         })?;
         tsfn.unref(env)?;
         let main = *MAIN.get_or_init(|| std::thread::current().id());
-        Ok(Callout { tsfn, main })
+        Ok(Callout { tsfn, main, life: crate::blocking::Life::watch(env)? })
     }
 
     /// Post one request to the JS dispatcher and block for its reply.
@@ -74,12 +75,10 @@ impl Callout {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed).max(1);
         let (tx, rx) = sync_channel(1);
         pending().lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
-        let st = self.tsfn.call(CReq { id, kind, args }, ThreadsafeFunctionCallMode::Blocking);
-        if st != Status::Ok {
+        let r = crate::blocking::round_trip(&self.life, || self.tsfn.call(CReq { id, kind, args }, ThreadsafeFunctionCallMode::Blocking), &rx).map_err(|e| {
             pending().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-            return Err(format!("access.{kind}: the JS thread is gone ({st:?})"));
-        }
-        let r = rx.recv().map_err(|_| format!("access.{kind}: no reply"))?;
+            format!("access.{kind}: {e}")
+        })?;
         match r.err {
             Some(e) => Err(e),
             None => Ok((r.value, r.bufs)),
@@ -102,7 +101,7 @@ pub fn facade_reply(id: u32, err: Option<String>, value: Option<Value>, bufs: Op
 pub struct Facade {
     a: Arc<dyn Access>,
     /// true for shell/fn facades: their calls block on a JS host answer, so they must NOT occupy a
-    /// libuv pool thread (the host's own work, e.g. localRunner's spawn, needs the pool).
+    /// libuv pool thread (the host's own work, e.g. localRunner's spawn or fs, needs the pool).
     callout: bool,
     locks: Arc<Mutex<HashMap<u32, acc::LockGuard>>>,
 }
@@ -389,8 +388,9 @@ fn out_to_js(env: Env, out: Out) -> napi::Result<JsUnknown> {
 #[napi]
 impl Facade {
     /// call(method, args, buffers) → Promise (list/stat/read/commit/lock/release/remove/exec/filesContaining).
-    /// localFs: libuv pool (pure IO). shell/fn: a dedicated thread per call (it blocks on the JS host),
-    /// settled through a deferred, so host work that needs the pool can never be starved.
+    /// localFs: libuv pool (pure IO, never waits on JS; nothing okcode runs holds the pool while waiting
+    /// on JS). shell/fn: the addon's worker threads (they block on the JS host, blocking.rs), settled
+    /// through a deferred, so host work that needs the pool can never be starved.
     #[napi(ts_return_type = "Promise<unknown>")]
     pub fn call(&self, env: Env, method: String, args: Option<Value>, bufs: Option<Vec<Buffer>>) -> napi::Result<JsObject> {
         let mut call = FacadeCall {
@@ -403,14 +403,16 @@ impl Facade {
         if !self.callout {
             return Ok(env.spawn(call)?.promise_object());
         }
-        let (deferred, promise) = env.create_deferred::<JsUnknown, Box<dyn FnOnce(Env) -> napi::Result<JsUnknown>>>()?;
-        std::thread::Builder::new()
-            .name("okcode-facade".into())
-            .spawn(move || match run_guarded(&mut call) {
-                Ok(out) => deferred.resolve(Box::new(move |env| out_to_js(env, out))),
-                Err(e) => deferred.reject(e),
-            })
-            .map_err(|e| gen_err(e.to_string()))?;
+        let (settle, promise) = crate::blocking::Settle::<JsUnknown>::new(&env)?;
+        crate::blocking::submit(Box::new(move |fail: Option<String>| {
+            if let Some(why) = fail {
+                return settle.reject(gen_err(why));
+            }
+            match run_guarded(&mut call) {
+                Ok(out) => settle.settle(move |env| out_to_js(env, out)),
+                Err(e) => settle.reject(e),
+            }
+        }));
         Ok(promise)
     }
 }
@@ -423,23 +425,23 @@ pub fn facade_sha1(b: Buffer) -> String {
     acc::common::sha1_upper(&b)
 }
 
-/// facadeLocalRun(dialect, script, stdin) → Promise<string>: shell.localRunner's spawn, on its own
-/// thread (never the libuv pool: pool threads may be blocked in facade callouts waiting on this).
+/// facadeLocalRun(dialect, script, stdin) → Promise<string>: shell.localRunner's spawn, on a worker
+/// thread (blocking.rs), not the libuv pool.
 #[napi(ts_return_type = "Promise<string>")]
 pub fn facade_local_run(env: Env, dialect: String, script: String, stdin: Option<String>) -> napi::Result<JsObject> {
     let d = dialect_of(&dialect)?;
     let stdin = stdin.unwrap_or_default();
-    let (deferred, promise) = env.create_deferred::<String, Box<dyn FnOnce(Env) -> napi::Result<String>>>()?;
-    std::thread::Builder::new()
-        .name("okcode-localrun".into())
-        .spawn(move || {
-            let run = acc::local_runner(d);
-            match std::panic::catch_unwind(AssertUnwindSafe(|| run(&script, stdin.as_bytes()))) {
-                Ok(Ok(out)) => deferred.resolve(Box::new(move |_| Ok(out))),
-                Ok(Err(e)) => deferred.reject(gen_err(e)),
-                Err(_) => deferred.reject(gen_err("local runner panicked".into())),
-            }
-        })
-        .map_err(|e| gen_err(e.to_string()))?;
+    let (settle, promise) = crate::blocking::Settle::<String>::new(&env)?;
+    crate::blocking::submit(Box::new(move |fail: Option<String>| {
+        if let Some(why) = fail {
+            return settle.reject(gen_err(why));
+        }
+        let run = acc::local_runner(d);
+        match std::panic::catch_unwind(AssertUnwindSafe(|| run(&script, stdin.as_bytes()))) {
+            Ok(Ok(out)) => settle.settle(move |_| Ok(out)),
+            Ok(Err(e)) => settle.reject(gen_err(e)),
+            Err(_) => settle.reject(gen_err("local runner panicked".into())),
+        }
+    }));
     Ok(promise)
 }

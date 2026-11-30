@@ -30,6 +30,7 @@
 //! into or imports a file whose symbols moved, added or removed.
 use super::docs_links::{self, is_doc};
 use super::lookup::owner_of;
+use super::php_calls::{self, is_php, UNIQUE};
 use super::Workspace;
 use crate::error::{Error, Result};
 use crate::record::{FileRecord, Sym};
@@ -92,7 +93,7 @@ impl Default for CallersOpts {
 type Resolved = (&'static str, &'static str, Option<String>);
 
 /// The forward edges a resolution reads: the whole index (`EdgeIndex`) or just the files at hand.
-trait Imports {
+pub(crate) trait Imports {
     fn imports_of(&self, rel: &str) -> &[Edge];
 }
 impl Imports for EdgeIndex<EdgeAccess> {
@@ -115,6 +116,8 @@ struct Ctx<'a> {
     exports: &'a HashMap<String, HashMap<String, String>>,
     /// per file, built when first asked: its symbols by path (`only`, `php_method`)
     index: std::cell::RefCell<HashMap<String, std::rc::Rc<PathIndex>>>,
+    /// what every PHP file declares (php_calls.rs)
+    php: &'a php_calls::Defs<'a>,
 }
 
 /// A file's symbols by path: how many share it and whether all are top-level, the first one's kind and position.
@@ -441,9 +444,6 @@ impl<'a> Ctx<'a> {
         if fact == "fn" {
             return Some(("resolved", "local", Some(format!("{}#{}", f.rel, self.only(&f.rel, name, "function")?))));
         }
-        if let Some(key) = fact.strip_prefix("fn:") {
-            return Some(("resolved", "callable", Some(self.php_method(f, key, name)?)));
-        }
         let (via, imported, from) = match fact.strip_prefix("use:") {
             Some(x) => {
                 let (i, m) = x.split_once(':')?;
@@ -499,30 +499,45 @@ impl<'a> Ctx<'a> {
         // that calls the same thing many times is one row (sites = lines.len()). An `extends` row's
         // caller is the subtype.
         type Key = (&'static str, Option<String>, String, Option<String>, &'static str, &'static str, Option<String>);
+        let php = (f.lang == "php").then(|| php_calls::File::new(&f.rel, &refs, self.php, self.edges));
         let mut groups: indexmap::IndexMap<Key, Vec<i64>> = indexmap::IndexMap::new();
         for r in &refs {
             let fact = fact_of(r);
             let kind = match r.get("kind").and_then(Value::as_str) {
                 None | Some("call") => "call",
-                Some("bind") if fact.is_some_and(|x| !x.starts_with("new:") && !x.starts_with("export:")) => "value",
+                Some("bind") if fact.is_some_and(|x| !["new:", "export:", "in:", "q:", "php:"].iter().any(|p| x.starts_with(p))) => "value",
                 Some("extends") => "extends",
                 Some(_) => continue,
             };
             let (Some(name), Some(line)) = (r.get("name").and_then(Value::as_str), r.get("line").and_then(Value::as_i64)) else { continue };
             let recv = r.get("recv").and_then(Value::as_str);
             if kind == "value" {
-                if let Some((st, via, t)) = self.resolve_value(f, name, fact.unwrap_or(""), &by_from) {
+                let fact = fact.unwrap_or("");
+                let got = match &php {
+                    Some(p) if fact.starts_with('g') => p.value(name, fact),
+                    _ => self.resolve_value(f, name, fact, &by_from),
+                };
+                if let Some((st, via, t)) = got {
                     let caller = owners.of(f, line).map(sym_path);
                     groups.entry((kind, caller, format!("&{name}"), t, st, via, None)).or_default().push(line);
                 }
                 continue;
             }
             let (status, via, target, caller) = if kind == "extends" {
-                let (st, via, t) = self.resolve_type(f, name, recv);
+                let (st, via, t) = match &php {
+                    Some(p) => p.supertype(name, r.get("of").and_then(Value::as_str).unwrap_or("")),
+                    None => self.resolve_type(f, name, recv),
+                };
                 (st, via, t, r.get("of").and_then(Value::as_str).map(|of| subtype_path(f, of, line)))
             } else {
-                let (st, via, t) = self.resolve(f, name, line, recv, &binds, owners.of(f, line));
-                (st, via, t, owners.of(f, line).map(sym_path))
+                let owner = owners.of(f, line);
+                let ((st, via, t), known) = match &php {
+                    // `$g->m()`: the extractor's own proof
+                    Some(_) if recv.is_some_and(|r| r.starts_with('$') && r != "$this") => (self.resolve(f, name, line, recv, &binds, owner), None),
+                    Some(p) => p.call(name, recv, line),
+                    None => (self.resolve(f, name, line, recv, &binds, owner), None),
+                };
+                (st, via, t, known.or_else(|| owner.map(sym_path)))
             };
             groups.entry((kind, caller, name.to_string(), target, status, via, recv.map(String::from))).or_default().push(line);
         }
@@ -531,7 +546,7 @@ impl<'a> Ctx<'a> {
         let mut loose: indexmap::IndexMap<(&'static str, String, &'static str), Vec<Value>> = indexmap::IndexMap::new();
         let mut bound = Vec::new();
         for (k, lines) in groups {
-            if k.4 == "resolved" || k.0 == "value" {
+            if k.4 == "resolved" || k.4 == UNIQUE || k.0 == "value" {
                 bound.push((k, lines));
             } else {
                 let at = loose.entry((k.0, k.2.clone(), k.4)).or_default();
@@ -543,10 +558,12 @@ impl<'a> Ctx<'a> {
         // A name-only site whose name NOTHING in the workspace defines (a builtin, a library method:
         // `isinstance`, `assertEqual`, `console.log`) can never become a caller of anything here: not
         // stored. (When such a name gets a definition, the file defining it is "moved" and its name
-        // re-resolves the files that call it — see calls_sync.) Import-bound externals are kept.
+        // re-resolves the files that call it — see calls_sync.) Import-bound externals are kept, and PHP
+        // functions that are no builtin: a definition added later is found through the row.
+        let php_fn = |name: &str, at: &[Value]| php.is_some() && !name.starts_with('$') && !php_calls::is_builtin(&name.to_ascii_lowercase()) && at.iter().any(|x| x[2].is_null());
         let mut out: Vec<Value> = loose
             .into_iter()
-            .filter(|((kind, name, status), _)| *kind != "call" || *status != "ambiguous" || self.defined.map_or(true, |d| d(name)))
+            .filter(|((kind, name, status), at)| *kind != "call" || *status != "ambiguous" || php_fn(name, at) || self.defined.map_or(true, |d| d(name)))
             .map(|((kind, name, status), mut at)| {
                 at.sort_by_key(|x| x[0].as_i64().unwrap_or(0));
                 json!({ "kind": kind, "file": f.rel, "line": at[0][0], "name": name, "status": status, "at": at })
@@ -576,6 +593,9 @@ impl<'a> Ctx<'a> {
                 }
                 Value::Object(m)
             }));
+        if let Some(p) = &php {
+            out.extend(p.rows());
+        }
         out
     }
 }
@@ -789,76 +809,175 @@ pub(crate) struct Node {
     /// the definition it calls (`rel#path`)
     pub calls: String,
 }
+impl Node {
+    fn json(&self) -> Value {
+        json!({
+            "caller": self.caller.as_ref().map(|c| format!("{}#{c}", self.file)).unwrap_or_else(|| format!("{}#(top level)", self.file)),
+            "file": self.file, "line": self.line, "sites": self.sites, "depth": self.depth, "via": self.via, "calls": self.calls,
+        })
+    }
+}
 
-pub(crate) struct Walk {
-    /// caller key `rel#path` (or `rel#` at top level) → node, in discovery order (breadth first)
+/// One tier of callers: key `rel#path` (`rel#` at top level) → node, breadth first.
+#[derive(Default)]
+pub(crate) struct Tier {
     pub nodes: indexmap::IndexMap<String, Node>,
     pub capped: bool,
     /// call sites at depth 1
     pub sites: usize,
 }
-
-/// Breadth-first over the stored call graph from `seeds` ((`rel#path`, name)): resolved call sites
-/// only, unless `include_ambiguous` (then name-only sites too, past the first hop). At most `limit`
-/// distinct callers (then `capped`).
-pub(crate) fn walk_callers(store: &crate::store::Store, seeds: &[(String, String)], max_depth: usize, include_ambiguous: bool, limit: usize) -> Result<Walk> {
-    let mut nodes: indexmap::IndexMap<String, Node> = indexmap::IndexMap::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut queue: VecDeque<(String, String, usize)> = VecDeque::new();
-    for (k, name) in seeds {
-        seen.insert(k.clone());
-        queue.push_back((k.clone(), name.clone(), 1));
+impl Tier {
+    fn json(&self) -> Value {
+        json!({
+            "total": self.nodes.len(),
+            "direct": self.nodes.values().filter(|n| n.depth == 1).count(),
+            "sites": self.sites,
+            "capped": self.capped,
+            "atLeast": if self.capped { json!(self.nodes.len()) } else { Value::Null },
+            "callers": self.nodes.values().map(Node::json).collect::<Vec<_>>(),
+        })
     }
-    let o_depth = max_depth;
-    let mut capped = false;
-    let mut sites_total = 0usize;
-        while let Some((key, name, depth)) = queue.pop_front() {
-            if depth > o_depth {
-                continue;
+}
+
+/// The callers of some definitions, by how sure each chain of calls is. A caller is in the surest tier that
+/// reaches it, and only there: `sure` (every call resolved), `unique` (at least one call bound because the
+/// workspace has one definition of the name), `names` (at least one call bound by name alone; only on request).
+pub(crate) struct Walk {
+    pub sure: Tier,
+    pub unique: Tier,
+    pub names: Tier,
+}
+
+/// A call with no receiver cannot be a method's, nor one with a receiver a function's (PHP has no imports
+/// that would turn one into the other).
+fn php_mismatch(r: &Value, path: &str) -> bool {
+    r["file"].as_str().is_some_and(is_php) && r["recv"].is_null() == path.contains('.')
+}
+
+/// Breadth-first over the stored call graph from `seeds` ((`rel#path`, name)). Each tier is at most `limit`
+/// distinct callers; cycles end at a caller already in this or a surer tier.
+pub(crate) fn walk_callers(store: &crate::store::Store, seeds: &[(String, String)], max_depth: usize, include_ambiguous: bool, limit: usize) -> Result<Walk> {
+    let mut seen: HashSet<String> = seeds.iter().map(|s| s.0.clone()).collect();
+    let starts = seen.clone();
+    // what the next tier starts from: everything the surer ones reached, nearest first
+    let mut from: Vec<(String, String, usize)> = seeds.iter().map(|(k, n)| (k.clone(), n.clone(), 0)).collect();
+    let mut tiers: Vec<Tier> = Vec::new();
+    for tier in 0..3usize {
+        let mut t = Tier::default();
+        if tier < 2 || include_ambiguous {
+            // (key, name, depth, reached in this tier)
+            from.sort_by_key(|x| x.2);
+            let mut waves: Vec<Vec<(String, String, bool)>> = vec![Vec::new(); max_depth + 1];
+            for (k, n, d) in &from {
+                waves[(*d).min(max_depth)].push((k.clone(), n.clone(), false));
             }
-            let mut rows = expand_calls(store.calls_where("target", &key, None)?.0);
-            if depth > 1 && include_ambiguous {
-                rows.extend(expand_calls(store.calls_where("name", &name, Some(CANDIDATES_COUNT))?.0).into_iter().filter(|r| r.get("status").and_then(Value::as_str) == Some("ambiguous")));
-            }
-            for r in rows {
-                let n_sites = 1usize;
-                let file = r.get("file").and_then(Value::as_str).unwrap_or("").to_string();
-                let caller = r.get("caller").and_then(Value::as_str).map(String::from);
-                let ck = format!("{file}#{}", caller.as_deref().unwrap_or(""));
-                if depth == 1 {
-                    sites_total += n_sites;
-                }
-                if let Some(n) = nodes.get_mut(&ck) {
-                    if n.depth == depth {
-                        n.sites += n_sites;
+            for depth in 1..=max_depth {
+                let mut next: Vec<(String, String, bool)> = Vec::new();
+                for (key, name, own) in std::mem::take(&mut waves[depth - 1]) {
+                    let path = key.split_once('#').map_or("", |x| x.1).to_string();
+                    let mut rows = expand_calls(store.calls_where("target", &key, None)?.0);
+                    // a surer caller only brings what its own tier could not follow
+                    rows.retain(|r| match r["status"].as_str() {
+                        Some("resolved") => own || tier == 0,
+                        Some(UNIQUE) => tier == 1 || (tier == 2 && own),
+                        _ => false,
+                    });
+                    if tier == 2 {
+                        let (named, cut) = store.calls_where("name", &name, Some(CANDIDATES_COUNT))?;
+                        t.capped |= cut;
+                        rows.extend(expand_calls(named).into_iter().filter(|r| r["status"] == "ambiguous" && !php_mismatch(r, &path)).map(|mut r| {
+                            r["via"] = json!("name-only");
+                            r
+                        }));
                     }
-                    continue;
-                }
-                if nodes.len() >= limit {
-                    capped = true;
-                    continue;
-                }
-                nodes.insert(
-                    ck.clone(),
-                    Node {
-                        depth,
-                        file: file.clone(),
-                        caller: caller.clone(),
-                        line: r.get("line").and_then(Value::as_i64).unwrap_or(0),
-                        sites: n_sites,
-                        via: r.get("via").and_then(Value::as_str).unwrap_or("").to_string(),
-                        calls: key.clone(),
-                    },
-                );
-                if let Some(c) = &caller {
-                    if seen.insert(ck.clone()) {
-                        let cname = c.rsplit('.').next().unwrap_or(c).to_string();
-                        queue.push_back((ck, cname, depth + 1));
+                    for r in rows {
+                        let file = r["file"].as_str().unwrap_or("").to_string();
+                        let caller = r["caller"].as_str().map(String::from);
+                        let ck = format!("{file}#{}", caller.as_deref().unwrap_or(""));
+                        if depth == 1 {
+                            t.sites += 1;
+                        }
+                        if let Some(n) = t.nodes.get_mut(&ck) {
+                            if n.depth == depth {
+                                n.sites += 1;
+                            }
+                            continue;
+                        }
+                        // in a surer tier, or where the question started (recursion is a direct call of it)
+                        let start = starts.contains(&ck);
+                        if tiers.iter().any(|x: &Tier| x.nodes.contains_key(&ck)) || (start && tier > 0) {
+                            continue;
+                        }
+                        if t.nodes.len() >= limit {
+                            t.capped = true;
+                            continue;
+                        }
+                        let line = r["line"].as_i64().unwrap_or(0);
+                        t.nodes.insert(ck.clone(), Node { depth, file, caller: caller.clone(), line, sites: 1, via: r["via"].as_str().unwrap_or("").to_string(), calls: key.clone() });
+                        if let Some(c) = caller {
+                            if seen.insert(ck.clone()) {
+                                let cname = c.rsplit('.').next().unwrap_or(&c).to_string();
+                                next.push((ck, cname, true));
+                            }
+                        }
                     }
                 }
+                waves[depth].extend(next);
             }
         }
-    Ok(Walk { nodes, capped, sites: sites_total })
+        from.extend(t.nodes.iter().filter_map(|(k, n)| Some((k.clone(), n.caller.as_ref()?.rsplit('.').next()?.to_string(), n.depth))));
+        tiers.push(t);
+    }
+    let names = tiers.pop().unwrap_or_default();
+    let unique = tiers.pop().unwrap_or_default();
+    let sure = tiers.pop().unwrap_or_default();
+    Ok(Walk { sure, unique, names })
+}
+
+// ── a sync that survives being killed ────────────────────────────────────
+//
+// A relink writes many files' rows, one commit each, and each file's version says "these rows are current".
+// Killed half way, some files would claim to be current against definitions that were never recorded (or,
+// worse, were changed back since). So what is being relinked is written down FIRST, in one row no file can
+// have (`//sync`), and that row is what says the table can be trusted:
+//   `ok`        the last sync finished
+//   `p:[rels]`  these files were being resolved (`p:*`: all of them): they are resolved again
+//   no row      a first build that did not finish, or an okcode without this row wrote here (it drops the
+//               row as a file that is gone): everything is resolved again (from the store, no file is re-read)
+// One process at a time (a lock file beside the database, freed by the kernel when its holder dies).
+const SYNC_ROW: &str = "//sync";
+const PENDING_MAX: usize = 5000;
+
+fn sync_state(store: &crate::store::Store, state: &str) -> Result<()> {
+    store.calls_replace(&[(SYNC_ROW.to_string(), Vec::new(), (state.to_string(), String::new()))], &[], true)
+}
+
+/// Test hook: OKCODE_TEST_KILL_SYNC=n kills this process (SIGKILL) at the n-th step of its first sync that writes.
+fn kill_point(n: &mut usize) {
+    *n += 1;
+    if std::env::var("OKCODE_TEST_KILL_SYNC").ok().and_then(|v| v.parse::<usize>().ok()) == Some(*n) {
+        let _ = std::process::Command::new("kill").args(["-9", &std::process::id().to_string()]).status();
+        std::process::abort();
+    }
+}
+fn sync_chunk() -> usize {
+    std::env::var("OKCODE_TEST_SYNC_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(SYNC_CHUNK)
+}
+
+/// Held while the link table is written. None: no lock file can be made there (then only this process's own
+/// lock holds).
+fn sync_lock(store: &crate::store::Store) -> Result<Option<std::fs::File>> {
+    let path = store.db_path().join(format!("{}.links.lock", store.env_name));
+    let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path) else { return Ok(None) };
+    let t = std::time::Instant::now();
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(Some(f)),
+            Err(std::fs::TryLockError::WouldBlock) if t.elapsed().as_secs() < 600 => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(std::fs::TryLockError::WouldBlock) => return Err(Error::msg("another process has been resolving this workspace's calls for 10 minutes")),
+            Err(_) => return Ok(None),
+        }
+    }
 }
 
 /// The part of a file other files' resolution reads: its symbols' paths and kinds.
@@ -875,27 +994,46 @@ fn sig_of(f: &FileRecord) -> String {
 }
 
 impl Workspace {
+    /// Whether the link table needs work, the files to resolve and those gone, by what it says it holds.
+    fn sync_needed(&self, done: &HashMap<String, (String, String)>) -> (bool, Vec<String>, Vec<String>) {
+        let state = done.get(SYNC_ROW).map(|d| d.0.as_str());
+        let pending: Option<HashSet<String>> = match state {
+            Some("ok") => Some(HashSet::new()),
+            Some(s) => s.strip_prefix("p:").and_then(|l| serde_json::from_str(l).ok()),
+            None => None,
+        };
+        let ix = self.read_ix();
+        let stale = |f: &FileRecord| pending.as_ref().map_or(true, |p| p.contains(&f.rel)) || done.get(&f.rel).map_or(true, |d| d.0 != version_of(f));
+        let dirty: Vec<String> = ix.files.values().filter(|f| f.indexed && stale(f)).map(|f| f.rel.clone()).collect();
+        let removed: Vec<String> = done.keys().filter(|r| *r != SYNC_ROW && !ix.files.get(*r).is_some_and(|f| f.indexed)).cloned().collect();
+        (!dirty.is_empty() || !removed.is_empty() || (state != Some("ok") && !done.is_empty()), dirty, removed)
+    }
+
     /// Bring the `calls` rows up to date with the index (resolve what moved, see the module doc).
     pub fn calls_sync(&self) -> Result<Value> {
         let Some(store) = self.store.clone() else { return Ok(json!({ "resolved": 0 })) };
         let _one = self.calls.sync.lock().unwrap_or_else(|e| e.into_inner());
-        let done = store.callfiles()?;
+        if !self.sync_needed(&store.callfiles()?).0 {
+            return Ok(json!({ "resolved": 0 }));
+        }
+        let _all = sync_lock(&store)?;
+        let mut done = store.callfiles()?;
+        // what every PHP file being resolved declares (filled below, before any is resolved)
+        let mut php = php_calls::Defs::default();
         // What needs resolving is decided by VERSION alone (bytes, analyser, resolver): no symbols are
         // needed for that, and a store whose rows were written before its symbols were loaded is not
         // mistaken for a store whose every file moved.
-        let (mut dirty, removed): (Vec<String>, Vec<String>) = {
-            let ix = self.read_ix();
-            let dirty: Vec<String> = ix
-                .files
-                .values()
-                .filter(|f| f.indexed && done.get(&f.rel).map_or(true, |d| d.0 != version_of(f)))
-                .map(|f| f.rel.clone())
-                .collect();
-            let removed: Vec<String> = done.keys().filter(|r| !ix.files.get(*r).is_some_and(|f| f.indexed)).cloned().collect();
-            (dirty, removed)
-        };
-        if dirty.is_empty() && removed.is_empty() {
+        // (what an unfinished sync was resolving is dirty whatever its versions say)
+        let (needed, mut dirty, removed) = self.sync_needed(&done);
+        if !needed {
             return Ok(json!({ "resolved": 0 }));
+        }
+        let mut step = 0usize;
+        done.remove(SYNC_ROW);
+        // Until this says otherwise the table is not to be trusted at all, even by what follows here.
+        if dirty.len() >= PENDING_MAX || done.is_empty() {
+            sync_state(&store, "p:*")?;
+            kill_point(&mut step);
         }
         let trace = std::env::var("OKCODE_TRACE_SYNC").is_ok();
         let t0 = std::time::Instant::now();
@@ -922,6 +1060,31 @@ impl Workspace {
                 cur.insert(rel.clone(), (version_of(f), sig));
             }
         }
+        // What the PHP files being resolved declare: known before any call is bound (a later file may hold
+        // the second definition of a name an earlier one calls).
+        let php_dirty: Vec<String> = {
+            let ix = self.read_ix();
+            dirty.iter().filter(|r| ix.files.get(*r).is_some_and(|f| f.lang == "php")).cloned().collect()
+        };
+        let mut php_tables: Vec<(String, std::collections::BTreeMap<String, Vec<String>>)> = Vec::new();
+        for chunk in php_dirty.chunks(SYNC_CHUNK) {
+            let fresh: HashMap<String, Vec<Value>> = {
+                let ix = self.read_ix();
+                chunk.iter().filter_map(|r| match ix.files.get(r)?.extra_get("references") { Some(Value::Array(a)) => Some((r.clone(), a)), _ => None }).collect()
+            };
+            let need: Vec<String> = chunk.iter().filter(|r| !fresh.contains_key(*r)).cloned().collect();
+            let mut got = store.references_of(&need)?;
+            got.extend(fresh);
+            for rel in chunk {
+                let t = php_calls::Table::of(rel, got.get(rel).map(Vec::as_slice).unwrap_or(&[]));
+                php.add(&t);
+                if !done.is_empty() {
+                    php_tables.push((rel.clone(), t.content()));
+                }
+            }
+        }
+        php.fresh_files = php_dirty.iter().cloned().chain(removed.iter().cloned()).collect();
+        php.store = (!done.is_empty()).then_some(&*store);
         // Files whose resolution may read what moved, found through the link table's indexes (no edge
         // index is built): rows that resolved INTO it (target), rows that could not bind one of its
         // names before (name: a new definition makes them resolvable), docs linking to it.
@@ -971,6 +1134,21 @@ impl Workspace {
                     );
                 }
             }
+            // PHP names: the files whose answers depended on a definition that came, went or changed.
+            let gone: Vec<&String> = removed.iter().filter(|r| is_php(r)).collect();
+            let n_php = self.read_ix().files.values().filter(|f| f.lang == "php" && f.indexed).count();
+            if php_dirty.len() < n_php || !gone.is_empty() {
+                let mut changed: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> = Default::default();
+                for (rel, new) in &php_tables {
+                    let old = php_calls::stored_content(&store.calls_where("file", rel, None)?.0);
+                    php_calls::changed_names(&old, new, &mut changed);
+                }
+                for rel in gone {
+                    let old = php_calls::stored_content(&store.calls_where("file", rel, None)?.0);
+                    php_calls::changed_names(&old, &Default::default(), &mut changed);
+                }
+                extra.extend(php_calls::dependents(&store, &changed)?);
+            }
             let have: HashSet<String> = dirty.iter().cloned().collect();
             let extra: Vec<String> = extra.into_iter().filter(|r| !have.contains(r)).collect();
             self.ensure_file_symbols(&extra)?;
@@ -986,6 +1164,12 @@ impl Workspace {
             }
         }
         let total = dirty.len();
+        if total < PENDING_MAX && !done.is_empty() {
+            sync_state(&store, &format!("p:{}", json!(dirty)))?;
+            kill_point(&mut step);
+        } else if !done.is_empty() {
+            sync_state(&store, "p:*")?;
+        }
         ph.push(("plan", lap()));
         // The workspace's resolution context, once; edges are then resolved per chunk (never all held).
         // Edge resolution reads symbols only for Java/C# type indexes and okjs components: load just those.
@@ -1025,7 +1209,7 @@ impl Workspace {
         let mut exports: HashMap<String, HashMap<String, String>> = HashMap::new();
         let first_build = done.is_empty();
         let (mut t_refs, mut t_edges, mut t_rows, mut t_docs, mut t_write) = (0.0, 0.0, 0.0, 0.0, 0.0);
-        for chunk in dirty.chunks(SYNC_CHUNK) {
+        for chunk in dirty.chunks(sync_chunk()) {
             lap();
             // Call sites: a freshly parsed record carries its own; the rest are read from the store.
             let need: Vec<String> = {
@@ -1121,7 +1305,7 @@ impl Workspace {
                 }
                 self.ensure_file_symbols(&need)?;
                 let ix = self.read_ix();
-                let ctx = Ctx { files: &ix.files, edges: &edges, defined: Some(&defined), exports: &exports, index: Default::default() };
+                let ctx = Ctx { files: &ix.files, edges: &edges, defined: Some(&defined), exports: &exports, index: Default::default(), php: &php };
                 let out = chunk
                     .iter()
                     .filter(|rel| !is_doc(rel))
@@ -1143,8 +1327,11 @@ impl Workspace {
             t_docs += lap();
             store.calls_replace(&batch, &[], first_build)?;
             t_write += lap();
+            kill_point(&mut step);
         }
         store.calls_replace(&[], &removed, false)?;
+        kill_point(&mut step);
+        sync_state(&store, "ok")?;
         if trace {
             ph.extend([("refs", t_refs), ("edges", t_edges), ("rows", t_rows), ("docs", t_docs), ("write", t_write)]);
             eprintln!("calls_sync {} files in {:.1}s: {}", total, t0.elapsed().as_secs_f64(), ph.iter().map(|(k, v)| format!("{k}={v:.1}")).collect::<Vec<_>>().join(" "));
@@ -1198,7 +1385,7 @@ impl Workspace {
         }
         let seeds: Vec<(String, String)> = targets.iter().map(|(rel, path, name)| (format!("{rel}#{path}"), name.clone())).collect();
         let w = walk_callers(&store, &seeds, o.depth, o.include_ambiguous, o.limit)?;
-        let (nodes, capped, sites_total) = (w.nodes, w.capped, w.sites);
+        let (nodes, capped, sites_total) = (&w.sure.nodes, w.sure.capped, w.sure.sites);
         // Name-only call sites of the target's name that could not be bound: reported, never counted as callers.
         let mut ambiguous: Vec<Value> = Vec::new();
         let mut amb_total = 0usize;
@@ -1214,7 +1401,8 @@ impl Workspace {
         for n in &names {
             let (rows, cut) = store.calls_where("name", n, Some(CANDIDATES_COUNT))?;
             amb_cut |= cut;
-            for r in expand_calls(rows).into_iter().filter(|r| r.get("status").and_then(Value::as_str) == Some("ambiguous")) {
+            let paths: Vec<&str> = targets.iter().filter(|t| t.2 == *n).map(|t| t.1.as_str()).collect();
+            for r in expand_calls(rows).into_iter().filter(|r| r["status"] == "ambiguous" && !paths.iter().all(|p| php_mismatch(r, p))) {
                 amb_total += 1;
                 if ambiguous.len() < CANDIDATES_SHOWN {
                     ambiguous.push(json!({ "file": r["file"], "line": r["line"], "caller": r["caller"], "recv": r.get("recv").cloned().unwrap_or(Value::Null) }));
@@ -1228,20 +1416,7 @@ impl Workspace {
             }
         }
         let direct = nodes.values().filter(|n| n.depth == 1).count();
-        let list: Vec<Value> = nodes
-            .values()
-            .map(|n| {
-                json!({
-                    "caller": n.caller.as_ref().map(|c| format!("{}#{c}", n.file)).unwrap_or_else(|| format!("{}#(top level)", n.file)),
-                    "file": n.file,
-                    "line": n.line,
-                    "sites": n.sites,
-                    "depth": n.depth,
-                    "via": n.via,
-                    "calls": n.calls,
-                })
-            })
-            .collect();
+        let list: Vec<Value> = nodes.values().map(Node::json).collect();
         let mut out = json!({
             "ok": true,
             "targets": targets.iter().map(|(r, p, _)| format!("{r}#{p}")).collect::<Vec<_>>(),
@@ -1261,12 +1436,19 @@ impl Workspace {
                 "candidatesShown": candidates,
             },
         });
+        // Bound because the workspace has one definition of the name (PHP): its own group, never counted above.
+        out["uniqueName"] = w.unique.json();
+        if o.include_ambiguous {
+            out["nameOnly"] = w.names.json();
+        }
         // Where the target is passed as a value: not calls, not counted above, not followed.
-        let mut values: Vec<Value> = Vec::new();
-        let mut value_sites = 0usize;
+        let (mut values, mut unique_values): (Vec<Value>, Vec<Value>) = Default::default();
+        let mut sites_of = [0usize; 2];
         for (key, _) in &seeds {
             for row in store.calls_where("target", key, None)?.0.iter().filter(|r| is_kind(r, "value")) {
-                value_sites += row.get("lines").and_then(Value::as_array).map_or(1, Vec::len);
+                let unique = row["status"] == UNIQUE;
+                sites_of[usize::from(unique)] += row.get("lines").and_then(Value::as_array).map_or(1, Vec::len);
+                let values = if unique { &mut unique_values } else { &mut values };
                 let file = row["file"].as_str().unwrap_or("");
                 values.push(json!({
                     "kind": "value reference",
@@ -1279,10 +1461,16 @@ impl Workspace {
                 }));
             }
         }
-        values.sort_by(|a, b| (a["file"].as_str(), a["line"].as_i64()).cmp(&(b["file"].as_str(), b["line"].as_i64())));
-        let value_total = values.len();
-        values.truncate(o.limit);
-        out["valueReferences"] = json!({ "total": value_total, "sites": value_sites, "capped": values.len() < value_total, "list": values });
+        let group = |mut v: Vec<Value>, sites: usize| {
+            v.sort_by(|a, b| (a["file"].as_str(), a["line"].as_i64()).cmp(&(b["file"].as_str(), b["line"].as_i64())));
+            let total = v.len();
+            v.truncate(o.limit);
+            json!({ "total": total, "sites": sites, "capped": v.len() < total, "list": v })
+        };
+        out["valueReferences"] = group(values, sites_of[0]);
+        if !unique_values.is_empty() {
+            out["valueReferences"]["uniqueName"] = group(unique_values, sites_of[1]);
+        }
         // A method's overrides in subtypes: a call through the base type may land in any of them.
         if let Some(ov) = self.overrides_for(&store, query)? {
             out["overrides"] = json!(ov);
@@ -1357,6 +1545,7 @@ impl Workspace {
             "targets": targets.iter().map(|(r, p, _)| format!("{r}#{p}")).collect::<Vec<_>>(),
             "total": out.len(),
             "resolved": resolved,
+            "uniqueName": out.iter().filter(|v| v["status"] == UNIQUE).count(),
             "callees": out,
         }))
     }
@@ -1542,7 +1731,7 @@ impl Workspace {
                 }
             }
         }
-        let w = walk_callers(&store, &seeds, o.depth, false, o.limit)?;
+        let Walk { sure: w, unique, .. } = walk_callers(&store, &seeds, o.depth, false, o.limit)?;
         let mut tests: indexmap::IndexSet<String> = indexmap::IndexSet::new();
         for f in &files_out {
             if f["test"] == json!(true) {
@@ -1578,6 +1767,11 @@ impl Workspace {
             "changed": changed,
             "impacted": impacted,
             "tests": tests.into_iter().collect::<Vec<_>>(),
+            "uniqueName": {
+                "impacted": unique.nodes.values().map(|n| { let mut v = n.json(); v["test"] = json!(is_test_file(&n.file)); v }).collect::<Vec<_>>(),
+                "tests": unique.nodes.values().filter(|n| is_test_file(&n.file)).map(|n| n.file.clone()).collect::<indexmap::IndexSet<_>>().into_iter().collect::<Vec<_>>(),
+                "capped": unique.capped,
+            },
             "capped": w.capped,
             "atLeast": if w.capped { json!(w.nodes.len()) } else { Value::Null },
         }))
@@ -1602,6 +1796,9 @@ mod tests {
 
     /// The rows of one kind, as `file#caller → target|(status)`.
     fn rows_of_kind(files: &[(&str, &str)], kind: &str) -> Vec<String> {
+        rows_of_kind_with(files, kind, false)
+    }
+    fn rows_of_kind_with(files: &[(&str, &str)], kind: &str, via: bool) -> Vec<String> {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!("okcode-types-{}-{n}", std::process::id()));
@@ -1619,12 +1816,19 @@ mod tests {
         let rows: Vec<_> = ix.values().map(crate::workspace::graph::file_row).collect();
         edges.ensure(&rows, 1);
         let exports: HashMap<String, HashMap<String, String>> = ix.values().map(|f| (f.rel.clone(), exports_in(&refs_in(f)))).collect();
-        let ctx = Ctx { files: &ix, edges: &edges, defined: None, exports: &exports, index: Default::default() };
+        let mut php = php_calls::Defs::default();
+        for f in ix.values().filter(|f| f.lang == "php") {
+            php.add(&php_calls::Table::of(&f.rel, &refs_in(f)));
+        }
+        let ctx = Ctx { files: &ix, edges: &edges, defined: None, exports: &exports, index: Default::default(), php: &php };
         let mut out = Vec::new();
         for f in ix.values() {
             for r in expand_all(ctx.rows_of(f, refs_in(f))).into_iter().filter(|r| r["kind"] == kind) {
                 let to = r["target"].as_str().map_or_else(|| format!("({})", r["status"].as_str().unwrap_or("")), String::from);
-                out.push(format!("{}#{} → {to}", r["file"].as_str().unwrap(), r["caller"].as_str().unwrap_or("")));
+                let v = r["via"].as_str().unwrap_or("");
+                assert_eq!(r["status"] == UNIQUE, r["target"].is_string() && v.starts_with(UNIQUE), "{r}");
+                let say = if via { format!(" [{v}]") } else { String::new() };
+                out.push(format!("{}#{} → {to}{say}", r["file"].as_str().unwrap(), r["caller"].as_str().unwrap_or("")));
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -1677,6 +1881,186 @@ mod tests {
         rows_of_kind(files, kind).into_iter().filter(|r| !r.ends_with(')') && !r.contains("#=")).collect()
     }
 
+    /// Every bound row of `kind`, as `file#caller → target [via]`, after checking a tier never says `resolved`.
+    fn php_rows(files: &[(&str, &str)], kind: &str) -> Vec<String> {
+        rows_of_kind_with(files, kind, true).into_iter().filter(|r| !r.contains("→ (")).collect()
+    }
+
+    #[test]
+    fn php_global_functions() {
+        let one = |files: &[(&str, &str)]| php_rows(files, "call");
+        let call = ("b.php", "<?php\nfunction t() {\n  wp_uniq();\n}\n");
+        assert_eq!(one(&[("a.php", "<?php\nfunction wp_uniq() {}\n"), call]), ["b.php#t → a.php#wp_uniq [unique-name]"]);
+        // required by the caller itself
+        assert_eq!(one(&[("a.php", "<?php\nfunction wp_uniq() {}\n"), ("b.php", "<?php\nrequire __DIR__ . '/a.php';\nfunction t() {\n  wp_uniq();\n}\n")]), ["b.php#t → a.php#wp_uniq [require]"]);
+        // guarded: pluggable, function_exists, inside a function
+        for d in ["if (!function_exists('wp_uniq')) {\n  function wp_uniq() {}\n}", "if (!function_exists('wp_uniq')) :\n  function wp_uniq() {}\nendif;"] {
+            assert_eq!(one(&[("a.php", &format!("<?php\n{d}\n")), call]), ["b.php#t → a.php#wp_uniq [unique-name-guarded]"], "{d}");
+            assert_eq!(one(&[("a.php", &format!("<?php\n{d}\nfunction t() {{\n  wp_uniq();\n}}\n"))]), ["a.php#t → a.php#wp_uniq [unique-name-guarded]"], "same file: {d}");
+            assert_eq!(one(&[("a.php", &format!("<?php\n{d}\n")), ("c.php", "<?php\nfunction wp_uniq() {}\n"), call]), Vec::<String>::new(), "two");
+        }
+        assert_eq!(one(&[("a.php", "<?php\nfunction make() {\n  function wp_uniq() {}\n}\n"), call]), ["b.php#t → a.php#make.wp_uniq [unique-name-guarded]"]);
+        // two definitions, in any letter case, in any file
+        for other in ["function wp_uniq() {}", "function WP_UNIQ() {}", "if ($x) { function wp_uniq() {} }"] {
+            assert_eq!(one(&[("a.php", "<?php\nfunction wp_uniq() {}\n"), ("lib/copy.php", &format!("<?php\n{other}\n")), call]), Vec::<String>::new(), "{other}");
+        }
+        // ... but a file's own unconditional one is its own
+        assert_eq!(one(&[("a.php", "<?php\nfunction wp_uniq() {}\n"), ("b.php", "<?php\nfunction wp_uniq() {}\nfunction t() {\n  wp_uniq();\n}\n")]), ["b.php#t → b.php#wp_uniq [local]"]);
+        // not a function: a method, a class, a constant, another case, a builtin, a variable, a namespace's
+        for (def, body) in [
+            ("class C { function wp_uniq() {} }", "wp_uniq();"),
+            ("class wp_uniq {}", "wp_uniq();"),
+            ("define('wp_uniq', 1);", "wp_uniq();"),
+            ("function wp_uniq() {}", "WP_Uniq();"),
+            ("function strlen() {}", "strlen('x');"),
+            ("function wp_uniq() {}", "$wp_uniq();"),
+            ("namespace N;\nfunction wp_uniq() {}", "wp_uniq();"),
+            ("namespace N;\nfunction wp_uniq() {}", "\\wp_uniq();"),
+            ("function wp_uniq() {}", "N\\wp_uniq();"),
+            ("function wp_uniq() {}", "$x->wp_uniq(); X::wp_uniq(); $this->wp_uniq();"),
+            ("namespace A;\nfunction wp_uniq() {}\nnamespace B;\nfunction wp_uniq() {}", "wp_uniq();"),
+        ] {
+            assert_eq!(one(&[("a.php", &format!("<?php\n{def}\n")), ("b.php", &format!("<?php\nfunction t() {{\n  {body}\n}}\n"))]), Vec::<String>::new(), "{def} / {body}");
+        }
+        // namespaces
+        let ns = |defs: &[(&str, &str)], body: &str| {
+            let mut v: Vec<(&str, &str)> = defs.to_vec();
+            v.push(("b.php", body));
+            one(&v)
+        };
+        let g = ("a.php", "<?php\nfunction f() {}\n");
+        let n = ("n.php", "<?php\nnamespace N;\nfunction f() {}\n");
+        assert_eq!(ns(&[g], "<?php\nnamespace N;\nfunction t() {\n  f();\n}\n"), ["b.php#t → a.php#f [unique-name]"], "falls back");
+        assert_eq!(ns(&[g, n], "<?php\nnamespace N;\nfunction t() {\n  f();\n}\n"), ["b.php#t → n.php#f [unique-name]"]);
+        assert_eq!(ns(&[g, n], "<?php\nnamespace N;\nfunction t() {\n  \\f();\n}\n"), ["b.php#t → a.php#f [unique-name]"]);
+        assert_eq!(ns(&[g, n], "<?php\nnamespace M;\nuse function N\\f as q;\nfunction t() {\n  q();\n  \\N\\f();\n}\n"), ["b.php#t → n.php#f [unique-name]", "b.php#t → n.php#f [unique-name]"]);
+        assert_eq!(ns(&[g, ("n.php", "<?php\nnamespace N;\nif ($x) { function f() {} }\nfunction f() {}\n")], "<?php\nnamespace N;\nfunction t() {\n  f();\n}\n"), Vec::<String>::new(), "N has two: not the global one either");
+        assert_eq!(ns(&[g], "<?php\nnamespace A;\nfunction t() {\n  f();\n}\nnamespace B;\nfunction u() {\n  f();\n}\n"), Vec::<String>::new(), "several namespaces");
+        assert_eq!(ns(&[g], "<?php\nfunction t() {\n  f(); \\N\\f();\n}\n"), Vec::<String>::new(), "one line, two meanings");
+    }
+
+    #[test]
+    fn php_methods() {
+        let one = |files: &[(&str, &str)]| php_rows(files, "call");
+        let c = |head: &str, more: &str, body: &str| format!("<?php\n{head} {{\n  {more}\n  function t() {{\n    {body}\n  }}\n}}\n");
+        for (call, via) in [("$this->step()", "this"), ("self::step()", "self"), ("static::step()", "late-bound"), ("C::step()", "static"), ("\\C::step()", "static")] {
+            for vis in ["private", "public", "protected", "final public", "private static"] {
+                assert_eq!(one(&[("a.php", &c("class C", &format!("{vis} function step() {{}}"), &format!("{call};")))]), [format!("a.php#C.t → a.php#C.step [{}]", if via == "late-bound" && (vis.contains("private") || vis.contains("final")) { "static" } else { via })], "{call} {vis}");
+            }
+        }
+        // the whole class on one line: the caller is still the method
+        assert_eq!(one(&[("a.php", "<?php\nclass C { function t() { $this->step(); } function step() {} }\n")]), ["a.php#C.t → a.php#C.step [this]"]);
+        assert_eq!(one(&[("a.php", &c("enum C", "function step() {}", "$this->step();"))]), ["a.php#C.t → a.php#C.step [this]"]);
+        // a conditional class is still the class its body is in
+        assert_eq!(one(&[("a.php", "<?php\nif (!class_exists('C')) {\n  class C {\n    function t() {\n      $this->step();\n    }\n    function step() {}\n  }\n}\n"), ("b.php", "<?php\nclass C {\n  function step() {}\n}\n")]), ["a.php#C.t → a.php#C.step [this]"]);
+        // parents
+        let p = "<?php\nclass P {\n  function step() {}\n  private function own() {}\n}\n";
+        for call in ["$this->step()", "self::step()", "static::step()", "parent::step()", "P::step()"] {
+            let got = one(&[("p.php", p), ("a.php", &c("class C extends P", "", &format!("{call};")))]);
+            let via = if call.starts_with("static") { "unique-name-late-bound" } else { "unique-name" };
+            assert_eq!(got, [format!("a.php#C.t → p.php#P.step [{via}]")], "{call}");
+        }
+        assert_eq!(one(&[("a.php", &format!("{p}{}", &c("class C extends P", "", "parent::step();")[6..]))]), ["a.php#C.t → a.php#P.step [parent]"]);
+        assert_eq!(one(&[("p.php", p), ("a.php", &c("class C extends P", "", "$this->own(); parent::own(); P::own();"))]), Vec::<String>::new(), "a parent's private");
+        assert_eq!(one(&[("p.php", p), ("m.php", "<?php\nclass M extends P {}\n"), ("a.php", &c("class C extends M", "", "$this->step();"))]), ["a.php#C.t → p.php#P.step [unique-name]"]);
+        assert_eq!(one(&[("p.php", p), ("q.php", p), ("a.php", &c("class C extends P", "", "$this->step();"))]), Vec::<String>::new(), "two P");
+        assert_eq!(one(&[("p.php", p), ("q.php", "<?php\nclass_alias('Other', 'P');\n"), ("a.php", &c("class C extends P", "", "$this->step();"))]), Vec::<String>::new(), "aliased");
+        assert_eq!(one(&[("p.php", p), ("a.php", &c("class C extends Missing", "", "$this->step();"))]), Vec::<String>::new());
+        assert_eq!(one(&[("p.php", "<?php\nif (!class_exists('P')) {\n  class P {\n    function step() {}\n  }\n}\n"), ("a.php", &c("class C extends P", "", "parent::step();"))]), ["a.php#C.t → p.php#P.step [unique-name-guarded]"]);
+        // cyclic inheritance ends
+        assert_eq!(one(&[("a.php", "<?php\nclass A extends B {\n  function t() {\n    $this->x();\n  }\n}\nclass B extends A {\n}\n")]), Vec::<String>::new());
+        // traits
+        let t = "<?php\ntrait T {\n  function step() {}\n}\ntrait U {\n  function step() {}\n}\ntrait V {\n  use T;\n}\n";
+        assert_eq!(one(&[("t.php", t), ("a.php", &c("class C", "use T;", "$this->step();"))]), ["a.php#C.t → t.php#T.step [unique-name]"]);
+        assert_eq!(one(&[("t.php", t), ("a.php", &c("class C", "use V;", "$this->step();"))]), ["a.php#C.t → t.php#T.step [unique-name]"]);
+        assert_eq!(one(&[("t.php", t), ("a.php", &c("class C", "use T; function step() {}", "$this->step();"))]), ["a.php#C.t → a.php#C.step [this]"], "its own first");
+        for uses in ["use T, U;", "use T, U { T::step insteadof U; }", "use T { step as walk; }", "use Missing;", "use T, Missing;"] {
+            assert_eq!(one(&[("t.php", t), ("a.php", &c("class C", uses, "$this->step();"))]), Vec::<String>::new(), "{uses}");
+        }
+        for body in ["$this->step();", "self::step();", "static::step();"] {
+            assert_eq!(one(&[("a.php", &c("trait C", "function step() {}", body))]), Vec::<String>::new(), "inside a trait: {body}");
+        }
+        // not bound
+        for body in [
+            "$f = function () { $this->step(); };",
+            "$f = static function () { self::step(); };",
+            "$f = fn() => $this->step();",
+            "$x = new class { function t() { $this->step(); } };",
+            "$this->missing();",
+            "$this->STEP();",
+            "$this->$m();",
+            "$c::step();",
+            "static::$m();",
+            "$o->step();",
+            "$this->x->step();",
+            "$this->step(); $f = function () { $this->step(); };",
+        ] {
+            assert_eq!(one(&[("a.php", &c("class C", "function step() {}", body))]), Vec::<String>::new(), "{body}");
+        }
+        assert_eq!(one(&[("a.php", "<?php\nclass C {\n  function step() {}\n  static function t() {\n    $this->step();\n  }\n}\n")]), Vec::<String>::new());
+        assert_eq!(one(&[("a.php", "<?php\nclass C {\n  function __call($n, $a) {}\n  static function __callStatic($n, $a) {}\n  function t() {\n    $this->any();\n    self::any();\n  }\n}\n")]), Vec::<String>::new());
+        // a static call from elsewhere
+        let svc = "<?php\nclass Svc {\n  static function stat() {}\n  private static function hid() {}\n  protected static function prot() {}\n}\n";
+        assert_eq!(one(&[("s.php", svc), ("b.php", "<?php\nfunction t() {\n  Svc::stat();\n  Svc::hid();\n  Svc::prot();\n}\n")]), ["b.php#t → s.php#Svc.stat [unique-name]"]);
+        assert_eq!(one(&[("s.php", svc), ("b.php", "<?php\nnamespace N;\nfunction t() {\n  Svc::stat();\n}\n")]), Vec::<String>::new(), "N\\Svc");
+        assert_eq!(one(&[("s.php", svc), ("b.php", "<?php\nnamespace N;\nuse Svc as Z;\nfunction t() {\n  Z::stat();\n}\n")]), ["b.php#t → s.php#Svc.stat [unique-name]"]);
+        let app = "{\"autoload\":{\"psr-4\":{\"App\\\\\":\"src/\"}}}";
+        assert_eq!(one(&[("composer.json", app), ("src/Svc.php", "<?php\nnamespace App;\nclass Svc {\n  static function stat() {}\n}\n"), ("b.php", "<?php\nuse App\\Svc;\nfunction t() {\n  Svc::stat();\n}\n")]), ["b.php#t → src/Svc.php#Svc.stat [static]"], "PSR-4");
+        // whose class a hidden static call is written in: by its place, not its file
+        let hid = "class H {\n  private static function hid() {}\n  protected static function prot() {}\n  static function __callStatic($n, $a) {}\n  function t() {\n    BODY\n  }\n}\n";
+        let h = |body: &str, more: &str| one(&[("h.php", &format!("<?php\n{}{more}", hid.replace("BODY", body)))]);
+        assert_eq!(h("H::hid(); H::prot();", ""), ["h.php#H.t → h.php#H.hid [static]", "h.php#H.t → h.php#H.prot [static]"]);
+        for (body, more) in [
+            ("", "function out() {\n  H::hid();\n  H::prot();\n}\n"),
+            ("", "H::hid();\n"),
+            ("$f = function () {\n H::hid(); };", ""),
+            ("$f = fn() =>\n H::prot();", ""),
+            ("function inner() {\n H::hid(); }", ""),
+            ("$x = new class {\n function u() {\n H::hid(); } };", ""),
+            ("", "class Other {\n  function u() {\n    H::hid();\n    H::prot();\n  }\n}\n"),
+            ("H::hid(); $f = function () { H::hid(); };", ""),
+        ] {
+            assert_eq!(h(body, more), Vec::<String>::new(), "{body} / {more}");
+        }
+        assert_eq!(h("", "class Kid extends H {\n  function u() {\n    H::hid();\n    H::prot();\n  }\n}\n"), ["h.php#Kid.u → h.php#H.prot [static]"]);
+        assert_eq!(one(&[("base.php", "<?php\nclass ProtBase {\n  protected static function prot() {}\n}\n"), ("kid.php", "<?php\nclass ProtKid extends ProtBase {\n}\nfunction kid_outside() {\n  ProtBase::prot();\n}\n")]), Vec::<String>::new());
+        // an abstract trait method demands, it does not provide
+        let abs = "<?php\ntrait Needs {\n  abstract function step();\n}\ntrait Has {\n  function step() {}\n}\nclass SB {\n  function step() {}\n}\nclass Bare {\n}\n";
+        let at = |head: &str, uses: &str| one(&[("a.php", &format!("{abs}{}", &c(head, uses, "$this->step();")[6..]))]);
+        assert_eq!(at("class C extends SB", "use Needs;"), ["a.php#C.t → a.php#SB.step [this]"]);
+        assert_eq!(at("class C extends SB", "use Has;"), ["a.php#C.t → a.php#Has.step [this]"]);
+        assert_eq!(at("class C extends SB", "use Needs, Has;"), ["a.php#C.t → a.php#Has.step [this]"]);
+        assert_eq!(at("abstract class C", "use Needs;"), ["a.php#C.t → a.php#Needs.step [this]"]);
+        assert_eq!(at("class C extends Bare", "use Needs;"), Vec::<String>::new());
+        assert_eq!(at("class C extends Gone", "use Needs;"), Vec::<String>::new());
+        // a first-class callable is a value
+        let fc = c("class C", "function step() {} static function st() {}", "$f = $this->step(...); $g = self::st(...); $h = C::st(...); $i = $o->step(...);");
+        assert_eq!(one(&[("a.php", &fc)]), Vec::<String>::new());
+        assert_eq!(php_rows(&[("a.php", &fc)], "value"), ["a.php#C.t → a.php#C.st [callable]", "a.php#C.t → a.php#C.st [callable]", "a.php#C.t → a.php#C.step [callable]"]);
+        // a function's name never takes a method's, nor one class's method another's
+        for m in ["get", "run", "init"] {
+            let files = [
+                ("f.php", format!("<?php\nfunction {m}() {{}}\n")),
+                ("c.php", format!("<?php\nclass C {{\n  function {m}() {{}}\n}}\n")),
+                ("d.php", format!("<?php\nclass D {{\n  function {m}() {{}}\n  function t() {{\n    $this->{m}();\n  }}\n}}\n")),
+                ("u.php", format!("<?php\nfunction u($x) {{\n  {m}();\n  $x->{m}();\n  C::{m}();\n}}\n")),
+            ];
+            let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (*a, b.as_str())).collect();
+            assert_eq!(one(&files), [format!("d.php#D.t → d.php#D.{m} [this]"), format!("u.php#u → c.php#C.{m} [unique-name]"), format!("u.php#u → f.php#{m} [unique-name]")]);
+        }
+    }
+
+    #[test]
+    fn php_cross_file_values() {
+        let v = |files: &[(&str, &str)]| php_rows(files, "value");
+        let f = ("a.php", "<?php\nfunction cb() {}\nclass C {\n  static function m() {}\n  private function p() {}\n}\n");
+        assert_eq!(v(&[f, ("b.php", "<?php\nfunction t() {\n  add_action('init', 'cb');\n}\n")]), ["b.php#t → a.php#cb [unique-name]"]);
+        assert_eq!(v(&[f, ("b.php", "<?php\nfunction t() {\n  add_filter('x', 'C::m');\n  add_filter('x', ['C', 'm']);\n  add_filter('x', ['C', 'p']);\n}\n")]), ["b.php#t → a.php#C.m [unique-name]", "b.php#t → a.php#C.m [unique-name]"]);
+        assert_eq!(v(&[("a.php", "<?php\nif (!function_exists('cb')) {\n  function cb() {}\n}\nfunction t() {\n  array_map('cb', $x);\n}\n")]), ["a.php#t → a.php#cb [unique-name-guarded]"]);
+        assert_eq!(v(&[f, ("c.php", "<?php\nfunction cb() {}\n"), ("b.php", "<?php\nfunction t() {\n  add_action('init', 'cb');\n  add_action('init', 'strlen');\n  add_action('init', 'a b');\n}\n")]), Vec::<String>::new());
+        assert_eq!(v(&[f, ("b.php", "<?php\nclass D extends C {\n  function t() {\n    add_action('init', [$this, 'm']);\n    add_action('init', [$this, 'p']);\n  }\n}\n")]), ["b.php#D.t → a.php#C.m [unique-name]"]);
+    }
+
     const GUARD: &str = "class Guarded { private $f; function run() {} function stop() {} }\n";
 
     /// Calls of one PHP file whose first lines declare Guarded.
@@ -1698,7 +2082,7 @@ mod tests {
             assert_eq!(php_calls(body), ["a.php#t → a.php#Guarded.run"], "{body}");
         }
         assert_eq!(php_calls("$g = new Guarded();\n$g->run();"), ["a.php# → a.php#Guarded.run"]);
-        for body in ["$g = new Guarded(); /* c */ if ($x) { echo 'a' . $g->run(); }", "$g = new Guarded(); f($g->run());"] {
+        for body in ["$g = new Guarded(); /* c */ if ($x) { echo 'a' . $g->run(); }", "$g = new Guarded(); f($g->run());", "$g = new Guarded();;; $g->run();", "$g = new Guarded(); $x = \"{$g->run()} $o\";"] {
             assert!(php_calls(body).contains(&"a.php# → a.php#Guarded.run".to_string()), "{body}");
         }
         assert_eq!(php_calls("function t() { $g = new Guarded(); $g->run(); $g->stop(); }"), ["a.php#t → a.php#Guarded.run", "a.php#t → a.php#Guarded.stop"]);
@@ -1744,6 +2128,7 @@ mod tests {
             "$g = new Guarded(); rebind(); $g->run();",
             "$g = new Guarded(); require 'x.php'; $g->run();",
             "while (1) { $g->run(); $g = new Guarded(); }",
+            "$g = new Guarded(); \"$o {$g->run()}\";",
             "$g = new Guarded(); echo $o; $g->run();",
             "$g = new Guarded(); $x = \"a$o\"; $g->run();",
             "$g = new Guarded(); $o . 'x'; $g->run();",
@@ -1877,7 +2262,8 @@ mod tests {
 
     #[test]
     fn php_values() {
-        let v = |body: &str| bound(&[("a.php", &format!("<?php\n{body}"))], "value");
+        // the resolved ones (a guarded function is the unique-name tier's: php_cross_file_values)
+        let v = |body: &str| php_rows(&[("a.php", &format!("<?php\n{body}"))], "value").into_iter().filter(|r| !r.contains("[unique-name")).map(|r| r.split(" [").next().unwrap_or("").to_string()).collect::<Vec<_>>();
         for body in [
             "function cb() {}\nfunction t() { array_map('cb', $x); }",
             "function cb() {}\nfunction t() { usort($x, \"cb\"); }",
@@ -1898,7 +2284,7 @@ mod tests {
             assert_eq!(v(body), ["a.php#C.t → a.php#C.m"], "{body}");
         }
         for body in [
-            "function cb() {}\nfunction t() { echo_it('cb'); array_map($x, 'cb'); array_map('CB', $x); array_map(\"cb$x\", $y); }",
+            "function cb() {}\nfunction t() { echo_it('cb'); array_map($x, 'cb'); array_map(\"cb$x\", $y); }",
             "namespace N;\nfunction cb() {}\nfunction t() { array_map('cb', $x); }",
             "if (!function_exists('cb')) { function cb() {} }\nfunction t() { array_map('cb', $x); }",
             "namespace N;\nfunction array_map() {}\nfunction cb() {}\nfunction t() { array_map('N\\cb', $x); }",
@@ -1921,6 +2307,7 @@ mod tests {
         assert_eq!(v("from pkg.m import target\ndef t():\n    apply(target)\n"), ["a.py#t → pkg/m.py#target"]);
         assert_eq!(v("from pkg.m import target as q\ndef t():\n    apply(q)\n"), ["a.py#t → pkg/m.py#target"]);
         assert_eq!(v("import pkg.m as mm\ndef t():\n    apply(mm.target)\n"), ["a.py#t → pkg/m.py#target"]);
+        assert_eq!(v("def target(): pass\nvars(x)['target'] = 1\ndef t():\n    apply(target)\n"), ["a.py#t → a.py#target"]);
         // a class attribute or method of the name does not hide the module's function from a method body
         assert_eq!(v("def target(): pass\nclass C:\n    def target(self): pass\n    def t(self):\n        apply(target)\n"), ["a.py#C.t → a.py#target"]);
         for body in [
@@ -1992,6 +2379,41 @@ mod tests {
             }
             (FileRecord::from_value(rel, json!({ "lang": lang, "symbols": syms })), refs)
         };
+        // PHP lookups through the definitions: classes with long parent chains, bare and scoped calls
+        {
+            let time = |n: usize| {
+                let mut classes: Vec<Value> = Vec::new();
+                let mut refs: Vec<Value> = Vec::new();
+                for i in 0..n {
+                    classes.push(json!({ "n": format!("C{i}"), "k": "class", "flat": true, "final": false, "p": if i % 20 == 0 { Value::Null } else { json!(format!("C{}", i - 1)) }, "i": [], "t": [], "ad": false, "m": if i % 20 == 0 { json!([["run", 0]]) } else { json!([]) }, "path": format!("C{i}") }));
+                    refs.push(json!({ "kind": "call", "name": "run", "line": i + 1, "recv": "$this" }));
+                    refs.push(json!({ "kind": "bind", "name": "run", "line": i + 1, "of": format!("=in:$this:{i}:t") }));
+                    refs.push(json!({ "kind": "call", "name": "run", "line": i + 1, "recv": format!("C{i}") }));
+                    refs.push(json!({ "kind": "call", "name": format!("f{i}"), "line": i + 1 }));
+                }
+                let fns: Vec<Value> = (0..n).map(|i| json!([format!("f{i}"), 1, format!("f{i}")])).collect();
+                refs.push(json!({ "kind": "bind", "name": "php", "line": 1, "of": format!("=php:{}", json!({ "ns": "", "uf": [], "uc": [], "f": fns, "c": classes, "al": [] })) }));
+                let f = FileRecord::from_value("a.x", json!({ "lang": "php", "symbols": [] }));
+                let mut ix: indexmap::IndexMap<String, FileRecord> = indexmap::IndexMap::new();
+                ix.insert("a.x".into(), f);
+                let edges: HashMap<String, Vec<Edge>> = HashMap::new();
+                let exports = HashMap::new();
+                (0..4)
+                    .map(|_| {
+                        let mut php = php_calls::Defs::default();
+                        let r = refs.clone();
+                        let t = std::time::Instant::now();
+                        php.add(&php_calls::Table::of("a.x", &r));
+                        let ctx = Ctx { files: &ix, edges: &edges, defined: None, exports: &exports, index: Default::default(), php: &php };
+                        let rows = ctx.rows_of(&ix["a.x"], r);
+                        assert!(rows.iter().filter(|r| r["status"] == "resolved").count() >= 3 * n);
+                        t.elapsed().as_secs_f64()
+                    })
+                    .fold(f64::MAX, f64::min)
+            };
+            let ratio = (0..3).map(|_| time(10_000) / time(2500)).fold(f64::MAX, f64::min);
+            assert!(ratio < 8.0, "php definitions: x{ratio:.1} for 4x the input");
+        }
         for lang in ["php", "javascript", "python"] {
             let time = |n: usize| {
                 let (f, refs) = record("a.x", lang, n);
@@ -1999,9 +2421,10 @@ mod tests {
                 ix.insert("a.x".into(), f);
                 let edges: HashMap<String, Vec<Edge>> = HashMap::new();
                 let exports = HashMap::new();
+                let php = php_calls::Defs::default();
                 (0..5)
                     .map(|_| {
-                        let ctx = Ctx { files: &ix, edges: &edges, defined: None, exports: &exports, index: Default::default() };
+                        let ctx = Ctx { files: &ix, edges: &edges, defined: None, exports: &exports, index: Default::default(), php: &php };
                         let r = refs.clone();
                         let t = std::time::Instant::now();
                         ctx.rows_of(&ix["a.x"], r);

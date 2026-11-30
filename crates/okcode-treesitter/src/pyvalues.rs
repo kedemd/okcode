@@ -148,6 +148,15 @@ impl<'t, 's> Py<'t, 's> {
     }
 }
 
+/// A call that hands out the module's names, or runs code this file does not show (`vars(x)` is x's own).
+fn rebinds(p: &Py, i: usize) -> bool {
+    match p.t(i) {
+        "globals" | "locals" | "exec" | "eval" => true,
+        "vars" => p.a.field(p.a.p[i], "arguments").is_some_and(|l| p.a.children(l).iter().all(|&c| p.a.kind(c) == "comment")),
+        _ => false,
+    }
+}
+
 /// (byte, name, of)
 pub fn facts(root: Node, s: &[u8]) -> Vec<(usize, String, String)> {
     if root.has_error() {
@@ -162,7 +171,7 @@ pub fn facts(root: Node, s: &[u8]) -> Vec<(usize, String, String)> {
     for i in 0..a.n.len() {
         match a.kind(i) {
             // the module's names as data, or code this file does not show
-            "identifier" if matches!(p.t(i), "globals" | "locals" | "vars" | "exec" | "eval") && a.parent_kind(i) == "call" => return Vec::new(),
+            "identifier" if a.parent_kind(i) == "call" && rebinds(&p, i) => return Vec::new(),
             // setattr(mod, "x", …), setattr(sys.modules[__name__], …)
             "call" => {
                 let is_set = a.field(i, "function").is_some_and(|f| a.kind(f) == "identifier" && matches!(p.t(f), "setattr" | "delattr"));

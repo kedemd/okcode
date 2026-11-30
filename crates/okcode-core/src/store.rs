@@ -1777,6 +1777,11 @@ impl Store {
         Ok(out)
     }
 
+    /// The database's path (a lock file for the link table goes beside it).
+    pub(crate) fn db_path(&self) -> &std::path::Path {
+        self.db.path()
+    }
+
     // ── the caller index (see workspace/calls.rs) ─────────────────────────
 
     /// Every `callfiles` row: rel → (hash, symbol signature) the file's call rows were resolved from.

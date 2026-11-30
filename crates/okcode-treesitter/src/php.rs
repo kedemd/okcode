@@ -7,7 +7,11 @@
 //! class name does:
 //!   `=new:local:C` / `=new:use:C`  name `$g`, on the line of a `$g->…()` call: C is a class of this file / a `use` alias
 //!   `=fn`                          `name`, a function of this file, is passed as a value on `line`
-//!   `=fn:local:C` / `=fn:use:C`    the method `name` of C is passed as a value on `line`
+//!   `=gf:FQN`                      the global or namespaced function FQN is named by a callable string
+//!   `=gm:this:I` / `=gm:self:I` / `=gm:FQN`  the method `name` of class number I of this file / of class FQN is a callable
+//!   `=in:RECV:I:CALLER`            this `$this->name()` / `self::` / `static::` / `parent::` is in a method of class number I
+//!   `=q:FQN`                       this `\\a\\f()` call names FQN
+//!   `=php:JSON`                    (once per file) the file's namespace, imports, functions and classes: `Table`
 use crate::arena::{txt, Arena, NONE};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
@@ -22,6 +26,72 @@ pub struct Facts {
     pub not_calls: HashSet<(usize, usize)>,
     /// (byte, name, of)
     pub binds: Vec<(usize, String, String)>,
+    pub table: Table,
+}
+
+/// What a file declares and how its names are read.
+#[derive(Default)]
+pub struct Table {
+    /// None: several namespaces
+    pub ns: Option<String>,
+    /// (lowercase alias, fully qualified name)
+    pub use_fn: Vec<(String, String)>,
+    pub use_class: Vec<(String, String)>,
+    pub funcs: Vec<FnDef>,
+    pub classes: Vec<ClassDef>,
+    /// literal second arguments of class_alias
+    pub aliases: Vec<String>,
+}
+pub struct FnDef {
+    pub fqn: String,
+    /// declared unconditionally
+    pub flat: bool,
+    pub at: usize,
+}
+#[derive(Default)]
+pub struct ClassDef {
+    pub fqn: String,
+    /// class / trait / interface / enum
+    pub kind: &'static str,
+    pub flat: bool,
+    pub is_final: bool,
+    /// "?" when it cannot be read
+    pub parent: Option<String>,
+    pub ifaces: Vec<String>,
+    pub traits: Vec<String>,
+    /// `use A { … }`: renames or picks methods
+    pub adapts: bool,
+    /// (name, PRIVATE | PROTECTED | STATIC | FINAL | ABSTRACT)
+    pub methods: Vec<(String, u32)>,
+    pub at: usize,
+    node: usize,
+}
+pub const PRIVATE: u32 = 1;
+pub const PROTECTED: u32 = 2;
+pub const STATIC: u32 = 4;
+pub const FINAL: u32 = 8;
+pub const ABSTRACT: u32 = 16;
+
+impl Table {
+    pub fn is_empty(&self) -> bool {
+        self.ns.as_deref() == Some("") && self.use_fn.is_empty() && self.use_class.is_empty() && self.funcs.is_empty() && self.classes.is_empty() && self.aliases.is_empty()
+    }
+    /// `path_of(name, byte)`: the symbol path of the definition starting there.
+    pub fn json(&self, path_of: &dyn Fn(&str, usize) -> String) -> serde_json::Value {
+        use serde_json::json;
+        let base = |f: &str| f.rsplit('\\').next().unwrap_or(f).to_string();
+        json!({
+            "ns": self.ns,
+            "uf": self.use_fn,
+            "uc": self.use_class,
+            "f": self.funcs.iter().map(|f| json!([f.fqn, u8::from(f.flat), path_of(&base(&f.fqn), f.at)])).collect::<Vec<_>>(),
+            "c": self.classes.iter().map(|c| json!({
+                "n": c.fqn, "k": c.kind, "flat": c.flat, "final": c.is_final, "p": c.parent, "i": c.ifaces, "t": c.traits, "ad": c.adapts,
+                "m": c.methods, "path": path_of(&base(&c.fqn), c.at),
+            })).collect::<Vec<_>>(),
+            "al": self.aliases,
+        })
+    }
 }
 
 /// A path: literal text, or `ups` directories above this FILE's own path, then `rest` appended verbatim.
@@ -46,6 +116,9 @@ struct P<'t, 's> {
     /// unconditionally declared, once
     classes: HashSet<String>,
     funcs: HashSet<String>,
+    /// class-like node → its number in the table
+    number: HashMap<usize, usize>,
+    use_class: HashMap<String, String>,
 }
 
 /// Builtins and WordPress registrars → the position of their callable argument.
@@ -53,7 +126,8 @@ const CALLABLE_ARG: &[(&str, usize)] = &[
     ("array_map", 0), ("call_user_func", 0), ("call_user_func_array", 0), ("register_shutdown_function", 0),
     ("spl_autoload_register", 0), ("set_error_handler", 0), ("set_exception_handler", 0), ("usort", 1), ("uasort", 1),
     ("uksort", 1), ("array_filter", 1), ("array_walk", 1), ("array_reduce", 1), ("preg_replace_callback", 1),
-    ("add_action", 1), ("add_filter", 1), ("add_shortcode", 1), ("register_activation_hook", 1), ("register_deactivation_hook", 1),
+    ("add_action", 1), ("add_filter", 1), ("add_shortcode", 1), ("add_meta_box", 2), ("add_settings_section", 2), ("add_settings_field", 2),
+    ("wp_add_dashboard_widget", 2), ("add_menu_page", 4), ("add_submenu_page", 5), ("register_activation_hook", 1), ("register_deactivation_hook", 1),
 ];
 
 fn is_scope(k: &str) -> bool {
@@ -75,7 +149,7 @@ fn is_effect(k: &str) -> bool {
         k,
         "program" | "php_tag" | "comment" | "name" | "variable_name" | "string" | "string_content" | "escape_sequence" | "integer" | "float" | "boolean" | "null"
             | "parenthesized_expression" | "expression_statement" | "compound_statement" | "colon_block" | "if_statement" | "function_definition" | "namespace_definition"
-            | "namespace_name" | "case_statement" | "default_statement" | "switch_block"
+            | "namespace_name" | "case_statement" | "default_statement" | "switch_block" | "empty_statement"
     )
 }
 
@@ -246,24 +320,6 @@ impl<'t, 's> P<'t, 's> {
         let (n, base) = fqn.rsplit_once('\\').unwrap_or(("", fqn));
         (n == ns && self.classes.contains(base)).then(|| format!("local:{base}"))
     }
-    /// The class whose method a closure-free position is in, when it is a plain class of this file.
-    fn enclosing_class(&self, i: usize, need_this: bool) -> Option<String> {
-        let f = Some(self.scope[i]).filter(|&f| f != NONE)?;
-        if self.a.kind(f) != "method_declaration" {
-            return None;
-        }
-        if need_this && self.a.children(f).iter().any(|&c| self.a.kind(c) == "static_modifier") {
-            return None;
-        }
-        let c = Some(self.class[f]).filter(|&c| c != NONE)?;
-        if self.a.kind(c) != "class_declaration" {
-            return None;
-        }
-        let name = self.t(self.a.field(c, "name")?);
-        self.ns.as_ref()?;
-        self.classes.contains(name).then(|| format!("local:{name}"))
-    }
-
     /// A callable expression as (name, of).
     fn callable(&self, i: usize) -> Option<(String, String)> {
         let ns = self.ns.as_deref()?;
@@ -293,10 +349,10 @@ impl<'t, 's> P<'t, 's> {
                     return None;
                 }
                 let class = match self.a.kind(who) {
-                    "variable_name" if self.t(who) == "$this" => self.enclosing_class(who, true)?,
+                    "variable_name" if self.t(who) == "$this" => format!("this:{}", self.enclosing(who, true)?),
                     "string" | "encapsed_string" => {
                         let s = self.lit(who)?;
-                        self.class_fqn(s.strip_prefix('\\').unwrap_or(&s), ns)?
+                        s.strip_prefix('\\').unwrap_or(&s).to_string()
                     }
                     "class_constant_access_expression" => {
                         let k = self.a.children(who);
@@ -307,23 +363,64 @@ impl<'t, 's> P<'t, 's> {
                         if !self.t(n).eq_ignore_ascii_case("class") {
                             return None;
                         }
-                        if self.t(c).eq_ignore_ascii_case("self") { self.enclosing_class(who, false)? } else { self.class_key(c)? }
+                        if self.t(c).eq_ignore_ascii_case("self") { format!("self:{}", self.enclosing(who, false)?) } else { self.class_name(c)? }
                     }
-                    "name" if self.t(who) == "__CLASS__" => self.enclosing_class(who, false)?,
+                    "name" if self.t(who) == "__CLASS__" => format!("self:{}", self.enclosing(who, false)?),
                     _ => return None,
                 };
-                Some((m, format!("=fn:{class}")))
+                Some((m, format!("=gm:{class}")))
             }
             _ => None,
         }
     }
     fn callable_text(&self, s: &str, ns: &str) -> Option<(String, String)> {
         let s = s.strip_prefix('\\').unwrap_or(s);
+        if !s.chars().all(|c| c.is_alphanumeric() || "_\\:".contains(c)) || s.is_empty() {
+            return None;
+        }
         if let Some((c, m)) = s.split_once("::") {
-            return Some((m.to_string(), format!("=fn:{}", self.class_fqn(c, ns)?))).filter(|x| !x.0.contains(':'));
+            return Some((m.to_string(), format!("=gm:{c}"))).filter(|x| !x.0.contains(':') && !x.0.is_empty());
         }
         let (n, base) = s.rsplit_once('\\').unwrap_or(("", s));
-        (n == ns && self.funcs.contains(base)).then(|| (base.to_string(), "=fn".to_string()))
+        Some((base.to_string(), if n == ns && self.funcs.contains(base) { "=fn".to_string() } else { format!("=gf:{s}") }))
+    }
+    /// The fully qualified name a class written here has, or None (`self`, dynamic, several namespaces).
+    fn class_name(&self, i: usize) -> Option<String> {
+        let ns = self.ns.as_deref()?;
+        let t = match self.a.kind(i) {
+            "name" | "qualified_name" => self.t(i),
+            _ => return None,
+        };
+        if let Some(f) = t.strip_prefix('\\') {
+            return Some(f.to_string());
+        }
+        let (head, rest) = t.split_once('\\').map_or((t, None), |(h, r)| (h, Some(r)));
+        let low = head.to_ascii_lowercase();
+        if rest.is_none() && matches!(low.as_str(), "self" | "static" | "parent") {
+            return None;
+        }
+        let full = match (self.use_class.get(&low), rest) {
+            (Some(f), None) => f.clone(),
+            (Some(f), Some(r)) => format!("{f}\\{r}"),
+            (None, _) if ns.is_empty() => t.to_string(),
+            (None, _) => format!("{ns}\\{t}"),
+        };
+        Some(full)
+    }
+    /// The class (its number) whose method body holds this, with no closure in between.
+    fn enclosing(&self, i: usize, need_this: bool) -> Option<usize> {
+        let f = Some(self.scope[i]).filter(|&f| f != NONE)?;
+        if self.a.kind(f) != "method_declaration" {
+            return None;
+        }
+        if need_this && self.a.children(f).iter().any(|&c| self.a.kind(c) == "static_modifier") {
+            return None;
+        }
+        let c = Some(self.class[f]).filter(|&c| c != NONE)?;
+        if !matches!(self.a.kind(c), "class_declaration" | "enum_declaration") {
+            return None;
+        }
+        self.number.get(&c).copied()
     }
 
     /// Every `$v->m()` call whose variable certainly holds `new C()`: (call, variable, class key).
@@ -350,6 +447,8 @@ impl<'t, 's> P<'t, 's> {
         let mut base = vec![NONE; len];
         let mut head = vec![0u8; len];
         let mut forced = vec![false; len];
+        // the parameter a node is (in)
+        let mut param = vec![NONE; len];
         // proper ancestors that are effects / loops; loops by how many contain them
         let mut eff_depth = vec![0u32; len];
         let mut loop_depth = vec![0u32; len];
@@ -369,6 +468,7 @@ impl<'t, 's> P<'t, 's> {
                     _ if opens => 0,
                     _ => head[p],
                 };
+                param[i] = if pk == "formal_parameters" { i } else { param[p] };
                 forced[i] = anon_args || (forced[p] && !opens);
                 eff_depth[i] = eff_depth[p] + u32::from(is_effect(pk));
                 loop_depth[i] = loop_depth[p] + u32::from(is_loop(pk));
@@ -389,11 +489,8 @@ impl<'t, 's> P<'t, 's> {
                     match head[i] {
                         // a parameter; its default cannot read variables
                         1 => {
-                            let mut x = i;
-                            while a.parent_kind(x) != "formal_parameters" && a.p[x] != h {
-                                x = a.p[x];
-                            }
-                            if a.children(x).iter().any(|&c| matches!(a.kind(c), "reference_modifier" | "by_ref")) {
+                            let x = param[i];
+                            if x != NONE && a.children(x).iter().any(|&c| matches!(a.kind(c), "reference_modifier" | "by_ref")) {
                                 scopes.entry(h).or_default().by_ref.insert(v);
                             }
                         }
@@ -423,7 +520,9 @@ impl<'t, 's> P<'t, 's> {
             if writes_any {
                 scopes.entry(h).or_default().poison.push(i);
             }
-            if a.kind(h) == "program" && is_effect(k) {
+            // a variable in an interpolated string is converted to one as it is reached
+            let converted = k == "variable_name" && matches!(a.parent_kind(i), "encapsed_string" | "heredoc_body" | "shell_command_expression");
+            if a.kind(h) == "program" && (is_effect(k) || converted) {
                 scopes.entry(h).or_default().effects.push(i);
             }
         }
@@ -493,7 +592,7 @@ impl<'t, 's> P<'t, 's> {
 }
 
 pub fn facts(root: Node, s: &[u8]) -> Facts {
-    let mut p = P { a: Arena::new(root), s, scope: vec![], class: vec![], ns: Some(String::new()), shadow: HashSet::new(), uses: HashSet::new(), classes: HashSet::new(), funcs: HashSet::new() };
+    let mut p = P { a: Arena::new(root), s, scope: vec![], class: vec![], ns: Some(String::new()), shadow: HashSet::new(), uses: HashSet::new(), classes: HashSet::new(), funcs: HashSet::new(), number: HashMap::new(), use_class: HashMap::new() };
     let mut out = Facts::default();
     let len = p.a.n.len();
     (p.scope, p.class) = (vec![NONE; len], vec![NONE; len]);
@@ -506,12 +605,21 @@ pub fn facts(root: Node, s: &[u8]) -> Facts {
     }
     // names
     let mut n_ns = 0;
+    // the namespace at the point reached: `namespace X;` until the next one, `namespace X { }` inside it
+    let mut here = String::new();
+    let mut block_end = NONE;
+    let mut heads: Vec<(usize, String, bool)> = Vec::new();
     let mut count: HashMap<(bool, String), (usize, bool)> = HashMap::new();
     for i in 0..len {
+        if i >= block_end {
+            (here, block_end) = (String::new(), NONE);
+        }
         match p.a.kind(i) {
             "namespace_definition" => {
                 n_ns += 1;
                 let name = p.a.field(i, "name").map(|x| p.t(x).to_string()).unwrap_or_default();
+                block_end = if p.a.field(i, "body").is_some() { p.a.z[i] } else { NONE };
+                here = name.clone();
                 p.ns = (n_ns == 1).then_some(name);
             }
             k @ ("class_declaration" | "function_definition" | "interface_declaration" | "trait_declaration" | "enum_declaration") => {
@@ -520,6 +628,12 @@ pub fn facts(root: Node, s: &[u8]) -> Facts {
                 let parent = p.a.p[i];
                 let flat = p.a.kind(parent) == "program" || (p.a.kind(parent) == "compound_statement" && p.a.parent_kind(parent) == "namespace_definition");
                 let is_fn = k == "function_definition";
+                let fqn = if here.is_empty() { name.clone() } else { format!("{here}\\{name}") };
+                if is_fn {
+                    out.table.funcs.push(FnDef { fqn, flat, at: p.a.n[i].start_byte() });
+                } else {
+                    heads.push((i, fqn, flat));
+                }
                 if is_fn {
                     p.shadow.insert(name.to_ascii_lowercase());
                 }
@@ -544,6 +658,17 @@ pub fn facts(root: Node, s: &[u8]) -> Facts {
                 };
                 let decl = p.a.up(i, |k| k == "namespace_use_declaration");
                 let typed = p.a.n[i].child_by_field_name("type").is_some() || decl.is_some_and(|d| p.a.n[d].child_by_field_name("type").is_some());
+                // the full name: the group's prefix, then the clause's own path
+                let own = p.a.children(i).first().map_or("", |&x| p.t(x)).trim_start_matches('\\');
+                let group = decl.filter(|&d| p.a.p[i] != d).and_then(|d| p.a.children(d).into_iter().find(|&x| p.a.kind(x) == "namespace_name"));
+                let full = group.map_or(own.to_string(), |g| format!("{}\\{own}", p.t(g)));
+                let is_fn = p.a.n[i].child_by_field_name("type").or_else(|| decl.and_then(|d| p.a.n[d].child_by_field_name("type"))).is_some_and(|t| txt(t, s).eq_ignore_ascii_case("function"));
+                if typed && is_fn {
+                    out.table.use_fn.push((name.to_ascii_lowercase(), full));
+                } else if !typed {
+                    p.use_class.insert(name.to_ascii_lowercase(), full.clone());
+                    out.table.use_class.push((name.to_ascii_lowercase(), full));
+                }
                 if typed {
                     p.shadow.insert(name.to_ascii_lowercase());
                 } else {
@@ -552,6 +677,60 @@ pub fn facts(root: Node, s: &[u8]) -> Facts {
             }
             _ => {}
         }
+    }
+    out.table.ns = p.ns.clone();
+    for (n, (i, fqn, flat)) in heads.into_iter().enumerate() {
+        let mut d = ClassDef { fqn, flat, at: p.a.n[i].start_byte(), node: i, ..Default::default() };
+        d.kind = match p.a.kind(i) {
+            "class_declaration" => "class",
+            "trait_declaration" => "trait",
+            "enum_declaration" => "enum",
+            _ => "interface",
+        };
+        let named = |c: usize| p.class_name(c).unwrap_or_else(|| "?".into());
+        let is_name = |c: &usize| matches!(p.a.kind(*c), "name" | "qualified_name" | "relative_name");
+        for c in p.a.children(i) {
+            match p.a.kind(c) {
+                "final_modifier" => d.is_final = true,
+                "base_clause" if d.kind == "interface" => d.ifaces.extend(p.a.children(c).into_iter().filter(is_name).map(named)),
+                "base_clause" => d.parent = p.a.children(c).into_iter().find(is_name).map(named),
+                "class_interface_clause" => d.ifaces.extend(p.a.children(c).into_iter().filter(is_name).map(named)),
+                "declaration_list" | "enum_declaration_list" => {
+                    for m in p.a.children(c) {
+                        match p.a.kind(m) {
+                            "use_declaration" => {
+                                for x in p.a.children(m) {
+                                    if is_name(&x) {
+                                        d.traits.push(named(x));
+                                    } else if p.a.kind(x) == "use_list" {
+                                        d.adapts |= !p.a.children(x).is_empty();
+                                    }
+                                }
+                            }
+                            "method_declaration" => {
+                                let Some(name) = p.a.field(m, "name") else { continue };
+                                let mut f = 0;
+                                for x in p.a.children(m) {
+                                    f |= match p.a.kind(x) {
+                                        "visibility_modifier" if p.t(x).eq_ignore_ascii_case("private") => PRIVATE,
+                                        "visibility_modifier" if p.t(x).eq_ignore_ascii_case("protected") => PROTECTED,
+                                        "static_modifier" => STATIC,
+                                        "final_modifier" => FINAL,
+                                        "abstract_modifier" => ABSTRACT,
+                                        _ => 0,
+                                    };
+                                }
+                                d.methods.push((p.t(name).to_string(), f));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        p.number.insert(d.node, n);
+        out.table.classes.push(d);
     }
     let solid = |is_fn: bool, n: &String| count.get(&(is_fn, n.to_ascii_lowercase())) == Some(&(1, true));
     p.classes = std::mem::take(&mut p.classes).into_iter().filter(|n| solid(false, n)).collect();
@@ -575,8 +754,34 @@ pub fn facts(root: Node, s: &[u8]) -> Facts {
                 _ => {}
             }
         } else if matches!(k, "member_call_expression" | "scoped_call_expression") {
-            let obj = p.a.field(i, "object").filter(|&o| p.a.kind(o) == "variable_name");
-            out.recv.insert(range, obj.map_or("?".to_string(), |o| p.t(o).to_string()));
+            let plain = |o: &usize| matches!(p.a.kind(*o), "variable_name" | "name" | "qualified_name" | "relative_scope");
+            let obj = p.a.field(i, "object").filter(|&o| p.a.kind(o) == "variable_name").or_else(|| p.a.field(i, "scope").filter(plain));
+            // `$class::m()`: whose method is unknown
+            let text = obj.map_or("?", |o| if k == "scoped_call_expression" && p.a.kind(o) == "variable_name" { "?" } else { p.t(o) });
+            let low = text.to_ascii_lowercase();
+            let text = if matches!(low.as_str(), "self" | "static" | "parent") { low } else { text.to_string() };
+            let args = p.a.field(i, "arguments");
+            let first_class = args.is_some_and(|l| p.a.children(l).iter().any(|&c| p.a.kind(c) == "variadic_placeholder"));
+            if first_class {
+                // `$this->m(...)`: a value, not a call
+                out.not_calls.insert(range);
+                let who = match text.as_str() {
+                    "$this" | "static" => p.enclosing(i, text == "$this").map(|c| format!("this:{c}")),
+                    "self" => p.enclosing(i, false).map(|c| format!("self:{c}")),
+                    _ if k == "scoped_call_expression" => obj.and_then(|o| p.class_name(o)),
+                    _ => None,
+                };
+                if let (Some(n), Some(w)) = (p.a.field(i, "name").filter(|&n| p.a.kind(n) == "name"), who) {
+                    out.binds.push((range.0, p.t(n).to_string(), format!("=gm:{w}")));
+                }
+            } else if text != "?" && (text == "$this" || !text.starts_with('$')) {
+                let name = p.a.field(i, "name").filter(|&n| p.a.kind(n) == "name");
+                if let (Some(n), Some(c)) = (name, p.enclosing(i, text == "$this")) {
+                    let m = p.a.field(p.scope[i], "name").map_or("", |x| p.t(x));
+                    out.binds.push((range.0, p.t(n).to_string(), format!("=in:{text}:{c}:{m}")));
+                }
+            }
+            out.recv.insert(range, text);
         } else if k == "function_call_expression" {
             let f = p.a.field(i, "function");
             let placeholder = p.a.field(i, "arguments").is_some_and(|l| p.a.children(l).iter().any(|&c| p.a.kind(c) == "variadic_placeholder"));
@@ -585,7 +790,27 @@ pub fn facts(root: Node, s: &[u8]) -> Facts {
                 if let Some(f) = f.filter(|&f| p.a.kind(f) == "name" && p.ns.is_some() && p.funcs.contains(p.t(f))) {
                     out.binds.push((range.0, p.t(f).to_string(), "=fn".into()));
                 }
-            } else if let Some(n) = p.global_fn(i, false) {
+                continue;
+            }
+            // `\a\f()`, `a\f()`, `namespace\f()`: the name is the path's, not a bare `f`
+            if let Some(f) = f.filter(|&f| matches!(p.a.kind(f), "qualified_name" | "relative_name")) {
+                let t = p.t(f);
+                let full = match t.strip_prefix('\\') {
+                    Some(x) => x.to_string(),
+                    None if p.a.kind(f) == "qualified_name" => p.class_name(f).unwrap_or_else(|| "?".into()),
+                    None => "?".to_string(),
+                };
+                out.binds.push((range.0, t.rsplit('\\').next().unwrap_or("").to_string(), format!("=q:{full}")));
+            }
+            if let Some(n) = p.global_fn(i, false) {
+                if n == "class_alias" {
+                    if let Some(a) = p.args(i).and_then(|v| v.get(1).copied()) {
+                        // an alias whose name is not written here could be any class: nothing to record
+                        if let Some(t) = p.lit(p.expr_of_parens(a)) {
+                            out.table.aliases.push(t.trim_start_matches('\\').to_string());
+                        }
+                    }
+                }
                 if let Some(&(_, pos)) = CALLABLE_ARG.iter().find(|x| x.0 == n) {
                     if let Some((name, of)) = p.args(i).and_then(|v| v.get(pos).copied()).and_then(|x| p.callable(x)) {
                         out.binds.push((range.0, name, of));
@@ -683,6 +908,12 @@ pub(crate) mod tests {
             ("call chain", Box::new(|n| format!("<?php\n$x = f{};", "()".repeat(n)))),
             ("many callables", Box::new(move |n| format!("<?php\n{}{}", each(n, &|i| format!("function f{i}() {{}}\n")), each(n, &|i| format!("add_action('i', 'f{i}');\n"))))),
             ("many parameters", Box::new(move |n| format!("<?php\nfunction t({}) {{}}", each(n, &|i| format!("&$a{i}, "))))),
+            ("methods and $this calls", Box::new(move |n| format!("<?php\nclass K {{ {} }}", each(n, &|i| format!("function m{i}() {{ $this->m{i}(); self::m{i}(); }}\n"))))),
+            ("classes", Box::new(move |n| format!("<?php\n{}", each(n, &|i| format!("class K{i} extends K0 {{ use T; function t() {{ parent::t(); K{i}::t(); \\a\\f{i}(); }} }}\n"))))),
+            ("imports", Box::new(move |n| format!("<?php\nnamespace N;\n{}", each(n, &|i| format!("use A\\B{i};\nB{i}::m();\n"))))),
+            ("deep parameter default", Box::new(move |n| format!("<?php\nfunction t($a = {}1{}) {{}}", "[$x, ".repeat(n), "]".repeat(n)))),
+            ("hidden static calls", Box::new(move |n| format!("<?php\nclass K {{ private static function h() {{}} function t() {{ {} }} }}", "K::h();\n".repeat(n)))),
+            ("first-class callables", Box::new(move |n| format!("<?php\nclass K {{ function t() {{ {} }} }}", "$f = $this->t(...);\n".repeat(n)))),
             ("calls on one line", Box::new(move |n| format!("{g}function t() {{ $g = new G(); {} }}", "$g->run();".repeat(n)))),
         ];
         for (what, text) in cases {

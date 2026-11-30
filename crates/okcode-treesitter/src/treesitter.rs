@@ -77,7 +77,7 @@ static LANGUAGES: &[Cfg] = &[
         id: "php",
         exts: &[".php", ".phtml"],
         tsx_exts: &[],
-        query_version: 6,
+        query_version: 7,
         import_query_version: 2,
         comment: C_STYLE,
         widen: None,
@@ -1078,6 +1078,15 @@ fn read_tree(id: &str, cfg: &Cfg, src: &Src, root: Node, g: &Grammar) -> (Vec<Va
             }));
             imports.sort_by_key(|x| x.0);
             binds = f.binds;
+            if !f.table.is_empty() {
+                let paths: HashMap<(&str, u64), &str> = symbols
+                    .iter()
+                    .filter(|x| x["kind"] != "constant")
+                    .filter_map(|x| Some(((x["name"].as_str()?, x["start"].as_u64()?), x["path"].as_str()?)))
+                    .collect();
+                let path_of = |n: &str, at: usize| paths.get(&(n, src.u(at) as u64)).map_or(n, |p| *p).to_string();
+                binds.push((0, "php".into(), format!("=php:{}", f.table.json(&path_of))));
+            }
         }
         "python" => binds = crate::pyvalues::facts(root, src.b),
         _ => {}

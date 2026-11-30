@@ -38,6 +38,8 @@ struct Found {
     via: String,
     /// the `rel#path` it was reached from
     from: String,
+    /// reached through a supertype known only by its unique name (PHP): listed apart
+    unique: bool,
 }
 
 /// The extends rows of `rel` declared by the subtype `path` (its supertypes).
@@ -53,9 +55,9 @@ fn walk(store: &Store, seeds: &[String], up: bool, max_depth: usize, limit: usiz
     // supertypes that did not resolve (a builtin, a library, a name nothing defines): reported apart
     let mut loose: Vec<Value> = Vec::new();
     let mut seen: HashSet<String> = seeds.iter().cloned().collect();
-    let mut queue: VecDeque<(String, usize)> = seeds.iter().map(|k| (k.clone(), 1)).collect();
+    let mut queue: VecDeque<(String, usize, bool)> = seeds.iter().map(|k| (k.clone(), 1, false)).collect();
     let mut capped = false;
-    while let Some((key, depth)) = queue.pop_front() {
+    while let Some((key, depth, unique)) = queue.pop_front() {
         if depth > max_depth {
             continue;
         }
@@ -92,8 +94,9 @@ fn walk(store: &Store, seeds: &[String], up: bool, max_depth: usize, limit: usiz
                 line: r.get("line").and_then(Value::as_i64).unwrap_or(0),
                 via: r.get("via").and_then(Value::as_str).unwrap_or("").to_string(),
                 from: key.clone(),
+                unique: unique || r["status"] == super::php_calls::UNIQUE,
             });
-            queue.push_back((next, depth + 1));
+            queue.push_back((next, depth + 1, unique || r["status"] == super::php_calls::UNIQUE));
         }
     }
     Ok((found, loose, capped))
@@ -159,9 +162,10 @@ impl Workspace {
             Some(m) => Self::overrides(&store, &found, m)?,
             None => vec![None; found.len()],
         };
-        let list: Vec<Value> = found
+        let of = |unique: bool| -> Vec<Value> { found
             .iter()
             .zip(&over)
+            .filter(|(n, _)| n.unique == unique)
             .map(|(n, ov)| {
                 let mut v = json!({ "type": n.key, "file": n.file, "line": n.line, "depth": n.depth, "via": n.via, "extends": n.from });
                 if member.is_some() {
@@ -169,17 +173,21 @@ impl Workspace {
                 }
                 v
             })
-            .collect();
+            .collect() };
+        let (list, unique) = (of(false), of(true));
         let mut out = json!({
             "ok": true,
             "targets": keys,
             "depth": o.depth,
             "total": list.len(),
-            "direct": found.iter().filter(|n| n.depth == 1).count(),
+            "direct": found.iter().filter(|n| n.depth == 1 && !n.unique).count(),
             "capped": capped,
             "atLeast": if capped { json!(list.len()) } else { Value::Null },
             "subtypes": list,
         });
+        if !unique.is_empty() {
+            out["uniqueName"] = json!(unique);
+        }
         if let Some(m) = member {
             out["member"] = json!(m);
             out["overrides"] = json!(over.into_iter().flatten().collect::<Vec<_>>());
@@ -197,8 +205,9 @@ impl Workspace {
         }
         let keys: Vec<String> = seeds.iter().map(|s| s.0.clone()).collect();
         let (found, loose, capped) = walk(&store, &keys, true, o.depth, o.limit)?;
-        let list: Vec<Value> = found.iter().map(|n| json!({ "type": n.key, "file": n.file, "line": n.line, "depth": n.depth, "via": n.via, "of": n.from })).collect();
-        Ok(json!({
+        let of = |unique: bool| -> Vec<Value> { found.iter().filter(|n| n.unique == unique).map(|n| json!({ "type": n.key, "file": n.file, "line": n.line, "depth": n.depth, "via": n.via, "of": n.from })).collect() };
+        let (list, unique) = (of(false), of(true));
+        let mut out = json!({
             "ok": true,
             "targets": keys,
             "depth": o.depth,
@@ -207,7 +216,11 @@ impl Workspace {
             "atLeast": if capped { json!(list.len()) } else { Value::Null },
             "supertypes": list,
             "unresolved": loose,
-        }))
+        });
+        if !unique.is_empty() {
+            out["uniqueName"] = json!(unique);
+        }
+        Ok(out)
     }
 
     /// For `callers`: when the query names a method, the members of the same name its class's

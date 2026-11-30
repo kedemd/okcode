@@ -33,6 +33,7 @@ pub mod lookup;
 pub mod scan;
 pub mod state;
 pub mod needles;
+pub mod php_calls;
 
 use crate::error::{Error, Result};
 use crate::store::Store;

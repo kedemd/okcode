@@ -15,7 +15,8 @@
         "docs/UPGRADING.md",
         "docs/NATIVE.md",
         "README.md",
-        "CHANGELOG.md"
+        "CHANGELOG.md",
+        "THIRD_PARTY_NOTICES.md"
     ],
     "scripts": {
         "test": "node --test --test-force-exit test/*.test.js",

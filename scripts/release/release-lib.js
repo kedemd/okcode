@@ -36,7 +36,7 @@ const CACHE = path.join(os.homedir(), '.cache/okcode-release');
 const SCRATCH = path.join(CACHE, VERSION);
 
 // What the package ships, and nothing else (paths relative to the package root).
-const SHIP = ['bin', 'lib', 'native', 'docs/ACCESS.md', 'docs/DESIGN.md', 'docs/UPGRADING.md', 'docs/NATIVE.md', 'README.md', 'CHANGELOG.md', 'LICENSE'];
+const SHIP = ['bin', 'lib', 'native', 'docs/ACCESS.md', 'docs/DESIGN.md', 'docs/UPGRADING.md', 'docs/NATIVE.md', 'README.md', 'CHANGELOG.md', 'THIRD_PARTY_NOTICES.md', 'LICENSE'];
 // The shipped package.json keeps these fields only (dev scripts, devDependencies, repo-internal keys are dropped).
 const MANIFEST_FIELDS = ['name', 'version', 'description', 'keywords', 'homepage', 'bugs', 'repository', 'license', 'author', 'main', 'bin', 'files', 'engines', 'dependencies', 'publishConfig'];
 // The scan patterns are built from split fragments (j(...)) so that these sources never match their own scans.

@@ -10,7 +10,8 @@ changes the shape of `callers`, and the CLI is the native binary (some error tex
 - **Close okcode before your okdb.** A host that passes its own okdb (`open({ db })`, `openStore`) awaits `ws.close()` /
   `oc.close()` before `db.close()`.
 - **Close and reset wait for calls in flight**, so they may wait up to 120 s behind an `ask` whose embedder is slow,
-  and up to 600 s behind a call-graph query that waits for another process's relink of the same store.
+  A call-graph question that waits for another process's relink of the same store waits at most 10 s, and a close
+  ends that wait, and its own relink, at the next chunk.
 - **Never await a close from a callback of the same workspace.** `ws.close()`, `oc.removeWorkspace(id)`,
   `oc.reset(id)` or `oc.close()` awaited inside that workspace's own access-facade method rejects with
   `OKCODE_CLOSE_IN_CALLBACK`; inside an embedder callback it hangs. Close after the callback returned.
@@ -25,7 +26,10 @@ changes the shape of `callers`, and the CLI is the native binary (some error tex
   one sharing a store re-parse again on each switch; answers stay correct.
 - **The first call-graph query after the upgrade relinks everything** (callers, callees, impact, subtypes, …): the
   link table now records whether its last sync finished, and a store written by an older okcode has no such record.
-  On vscode under load that took about 143 s; later queries relink only what changed.
+  On vscode under load that took about 143 s; later queries relink only what changed, and a refresh or an edit relinks
+  in the background once a call-graph question was asked.
+- **`OKCODE_BUSY`**: a call-graph question (callers, callees, impact, importers, refs, …) while another process relinks
+  the same store waits up to 10 s, then rejects with `OKCODE_BUSY` (naming that process). Retry it.
 - **grep's trigram index** needs an okdb whose builds park (`capabilities().buildParks`; 3.3.1 does not: grep works as
   before). With one it is built once in the background after the first open; see the CHANGELOG for its time cost.
 - **`includeAmbiguous`** (callers) lists name-only callers as their own group (`nameOnly`) instead of mixing them into

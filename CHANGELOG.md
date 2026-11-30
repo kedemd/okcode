@@ -47,6 +47,14 @@ created outside okcode are seen without a sync, and the first call-graph query a
   (`valueReferences`) are listed apart too, never counted. `complete` / `reasons` / `scope` say what may be missing
   (name-only sites, depth, limit, base members it overrides, unparsed files, value references), and the text always
   ends with it. The change form is unchanged.
+- The call graph follows files that appear, go or change what they define: a file's importers, the files calling
+  into it, the docs naming it and one re-export hop are relinked, and so are the files whose imports could resolve to a
+  file that appears or goes, by the paths the resolver probed (JS/TS, Python, PHP, C/C++, Go, Rust, Java, C#; project
+  configs such as `tsconfig.json`, `go.mod` and `composer.json` only when what the resolver reads of them changed).
+  Before, only the changed file itself was relinked. Once a process has answered a call-graph question, a refresh, an
+  edit or a freshness check relinks in the background, in steps; a question finishes whatever is still outstanding
+  first. One process relinks at a time: another that needs it waits up to 10 s, then fails with `OKCODE_BUSY` (naming
+  the holder; retryable). The link rows are resolved anew once after the upgrade (resolver version `r14`).
 - PHP calls across files: PHP has no imports, so a call to another file's function is bound as `unique-name` when the
   workspace has exactly one definition of the name (`unique-name-guarded` when that one is conditional). `callers`,
   `impact`, `callees`, `subtypes` and `supertypes` keep these in their own group (`uniqueName`), never counted with the
@@ -92,8 +100,9 @@ created outside okcode are seen without a sync, and the first call-graph query a
 
 - Awaiting a workspace's `close()` (or `oc.removeWorkspace(id)`, `oc.reset(id)`, `oc.close()`) from inside that
   workspace's own access-facade method rejects with `OKCODE_CLOSE_IN_CALLBACK`; from an embedder callback it hangs.
-- `close()` / `reset()` wait for calls in flight, so they may wait up to 120 s behind an `ask` whose embedder is slow,
-  and up to 600 s behind a call-graph query that waits for another process's relink of the same store.
+- `close()` / `reset()` wait for calls in flight, so they may wait up to 120 s behind an `ask` whose embedder is slow.
+  A call-graph question waiting for another process's relink gives up after 10 s (`OKCODE_BUSY`), and a close ends
+  that wait, and a relink of its own, at once.
 
 ## [1.1.0] - 2026-11-27
 

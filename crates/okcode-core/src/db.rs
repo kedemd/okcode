@@ -505,7 +505,7 @@ pub fn parked<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-fn parked_sleep(d: Duration) {
+pub(crate) fn parked_sleep(d: Duration) {
     parked(|| std::thread::sleep(d))
 }
 

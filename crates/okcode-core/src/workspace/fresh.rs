@@ -236,6 +236,9 @@ impl Workspace {
         // What it found is searchable in the store before the verb looks there.
         if self.read_ix().generation != before && self.store.is_some() {
             let _ = self.flush();
+            // what it took in reaches the call graph in the background, as after a refresh (the next question
+            // settles the rest)
+            self.relink_soon();
         }
         ok
     }

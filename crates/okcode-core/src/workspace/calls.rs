@@ -38,12 +38,15 @@ use crate::workspace::graph::EdgeAccess;
 use okcode_analysis::edges::edges::{Edge, EdgeIndex, EdgeResolver, FileRow};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub struct CallsState {
     /// serialises `calls_sync`
     sync: std::sync::Mutex<()>,
+    /// the workspace itself, for the background sync
+    pub(crate) me: std::sync::OnceLock<std::sync::Weak<Workspace>>,
+    pub(crate) bg: Background,
 }
 
 /// Files resolved and written per round (bounds the rows alive at once).
@@ -556,10 +559,10 @@ impl<'a> Ctx<'a> {
             }
         }
         // A name-only site whose name NOTHING in the workspace defines (a builtin, a library method:
-        // `isinstance`, `assertEqual`, `console.log`) can never become a caller of anything here: not
-        // stored. (When such a name gets a definition, the file defining it is "moved" and its name
-        // re-resolves the files that call it — see calls_sync.) Import-bound externals are kept, and PHP
-        // functions that are no builtin: a definition added later is found through the row.
+        // `isinstance`, `assertEqual`, `console.log`) is not stored, and is not stored later either when
+        // such a name gets its first definition, until the calling file is resolved again (a known gap: the
+        // name-only list of `callers` misses it). Import-bound externals are kept, and PHP functions that are
+        // no builtin: a definition added later is found through the row.
         let php_fn = |name: &str, at: &[Value]| php.is_some() && !name.starts_with('$') && !php_calls::is_builtin(&name.to_ascii_lowercase()) && at.iter().any(|x| x[2].is_null());
         let mut out: Vec<Value> = loose
             .into_iter()
@@ -686,6 +689,176 @@ fn import_rows(rel: &str, edges: &[Edge]) -> Vec<Value> {
         .collect()
 }
 
+// ── what a file's imports could name ─────────────────────────────────────
+//
+// An import is resolved against the files there are; when one appears or goes, the importers whose
+// resolution could pick it must be found without reading every file. The edge resolver records every path
+// a file's resolution probes, found or not (`EdgeResolver::resolve_probed`): those are the only files whose
+// coming or going can change that file's edges (configs apart, see `config_of`). Each is stored as a `want`
+// row (`name` = `\\w:KEY`), KEY = `key_of_path`: the path without a source extension and without a last
+// `index` / `__init__` / `mod` (so the several spellings one specifier probes are one row), or `d:DIR` for a
+// Go package directory. A file is found by the same key of its own path.
+
+// A Java / C# import probes the type, package or namespace it names (`ty:`), an okjs tag its component (`tag:`).
+
+const JS_EXT: &[&str] = &[".d.ts", ".d.mts", ".d.cts", ".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", ".jsx"];
+
+fn norm_rel(dir: &str, spec: &str) -> String {
+    let joined = match spec.strip_prefix('/') {
+        Some(s) => s.to_string(),
+        None if dir.is_empty() => spec.to_string(),
+        None => format!("{dir}/{spec}"),
+    };
+    let mut out: Vec<&str> = Vec::new();
+    for seg in joined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            x => out.push(x),
+        }
+    }
+    out.join("/")
+}
+
+fn key_of_path(p: &str) -> String {
+    if let Some(d) = p.strip_prefix("dir:") {
+        return format!("d:{d}");
+    }
+    if p.starts_with("ty:") || p.starts_with("tag:") || p.starts_with("seg:") {
+        return p.to_string();
+    }
+    let mut s = p;
+    for e in JS_EXT.iter().chain(&[".py", ".php", ".phtml", ".rs"]) {
+        if let Some(x) = s.strip_suffix(e) {
+            s = x;
+            break;
+        }
+    }
+    for last in ["index", "__init__", "mod"] {
+        if s == last {
+            s = "";
+        } else if let Some(x) = s.strip_suffix(&format!("/{last}")) {
+            s = x;
+        }
+    }
+    format!("p:{s}")
+}
+
+fn want_rows(rel: &str, probes: &[String]) -> Vec<Value> {
+    let keys: std::collections::BTreeSet<String> = probes.iter().map(|p| key_of_path(p)).collect();
+    keys.into_iter().map(|k| json!({ "kind": "want", "file": rel, "line": 0, "name": format!("\\w:{k}") })).collect()
+}
+
+/// The keys under which the files whose resolution probed `rel` are found.
+fn keys_of_file(rel: &str) -> Vec<String> {
+    let mut out = vec![key_of_path(rel)];
+    if rel.ends_with(".go") {
+        out.push(format!("d:{}", rel.rsplit_once('/').map_or(".", |x| x.0)));
+    }
+    out
+}
+
+/// Languages whose resolution has no `want` rows: a name added to a file is looked for among their calls.
+const NAMED: &[&str] = &["go", "rust", "java", "csharp", "c", "cpp"];
+
+/// A project config, by its file name: (the languages whose resolution reads it, whether only the files
+/// under its own directory do).
+fn config_of(rel: &str) -> Option<(&'static [&'static str], bool)> {
+    match rel.rsplit('/').next().unwrap_or(rel) {
+        "tsconfig.json" => Some((&["javascript", "typescript"], true)),
+        "pyproject.toml" | "setup.py" => Some((&["python"], false)),
+        "composer.json" => Some((&["php"], false)),
+        _ => None,
+    }
+}
+
+fn tsconfig(text: &str) -> Option<Value> {
+    serde_json::from_str(&okcode_analysis::edges::edges::strip_jsonc(text)).ok()
+}
+
+/// What the resolver reads of a config file (an edit to anything else changes nothing).
+fn config_digest(rel: &str, text: &str) -> String {
+    match rel.rsplit('/').next().unwrap_or(rel) {
+        "tsconfig.json" => tsconfig(text).map_or_else(String::new, |v| json!([v["compilerOptions"]["baseUrl"], v["compilerOptions"]["paths"], v["extends"]]).to_string()),
+        "pyproject.toml" => String::from(if okcode_analysis::edges::edges::has_project_table(text) { "project" } else { "-" }),
+        "composer.json" => serde_json::from_str::<Value>(text).map_or_else(|_| String::new(), |v| json!([v["autoload"]["psr-4"], v["autoload-dev"]["psr-4"]]).to_string()),
+        _ => "present".to_string(),
+    }
+}
+
+/// A Rust file's `mod x;` lines, as they are kept in its `names` row.
+fn rust_mods(f: &FileRecord) -> std::collections::BTreeSet<String> {
+    let row = super::graph::file_row(f);
+    row.imports.iter().filter(|i| i.kind.as_deref() == Some("modpath")).flat_map(|i| i.names.iter().flatten()).filter_map(|n| n.local.as_ref()).map(|n| format!("mod {n}")).collect()
+}
+
+/// The sync's own row: what the link table can be trusted for.
+#[derive(Default)]
+struct State {
+    /// `ok`: nothing is pending
+    ok: bool,
+    /// `p:*`: nothing can be trusted
+    all: bool,
+    /// `p:[…]`: resolved again before anything is answered
+    now: HashSet<String>,
+    /// `q:{p}`: resolved in the background, or by the next question that reads link rows
+    later: Vec<String>,
+}
+impl State {
+    fn of(done: &HashMap<String, (String, String)>) -> State {
+        let s = done.get(SYNC_ROW).map(|d| d.0.as_str());
+        match s {
+            Some("ok") => State { ok: true, ..Default::default() },
+            Some(x) if x.starts_with("q:") => {
+                let v: Value = serde_json::from_str(&x[2..]).unwrap_or(Value::Null);
+                let list = |k: &str| v[k].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>();
+                State { later: list("p"), ..Default::default() }
+            }
+            Some(x) => match x.strip_prefix("p:").and_then(|l| serde_json::from_str::<HashSet<String>>(l).ok()) {
+                Some(now) => State { now, ..Default::default() },
+                None => State { all: true, ..Default::default() },
+            },
+            // an unfinished first build, or an older okcode wrote here
+            None => State { all: !done.is_empty(), ..Default::default() },
+        }
+    }
+    fn write(later: &[String]) -> String {
+        if later.is_empty() { "ok".into() } else { format!("q:{}", json!({ "p": later })) }
+    }
+}
+
+/// How many files one step of the background relink resolves (a question waits for one step at most
+/// before it takes the rest over).
+fn sync_budget() -> usize {
+    std::env::var("OKCODE_TEST_SYNC_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(500)
+}
+
+/// How much of the work one sync does.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// everything, pending work included: what a question that reads link rows needs
+    All,
+    /// at most this many files (a step of the background relink); the rest stays pending
+    Step(usize),
+}
+
+/// The background relink: one thread at a time, stopped at a step boundary by `close`.
+#[derive(Default)]
+pub(crate) struct Background {
+    st: std::sync::Mutex<BgState>,
+}
+#[derive(Default)]
+struct BgState {
+    handle: Option<std::thread::JoinHandle<()>>,
+    /// a change came while it ran: look again before stopping
+    again: bool,
+    stopped: bool,
+    /// this process has answered a question that reads link rows: only then is the table kept up to date
+    asked: bool,
+}
+
 /// An `import` row back as the edge it was written from.
 pub(crate) fn edge_of_row(r: &Value) -> Edge {
     let s = |k: &str| r.get(k).and_then(Value::as_str).map(String::from);
@@ -760,7 +933,7 @@ impl Workspace {
 
 /// What a file's rows were resolved FROM: its bytes and the analyser that read them (an analyser
 /// upgrade re-parses without changing the hash, and must re-resolve), plus this resolver's version.
-const RESOLVER_VERSION: &str = "r12";
+const RESOLVER_VERSION: &str = "r14";
 
 /// A doc → code row (docs_links.rs), kept in the same table as the call rows.
 pub(crate) fn is_mention(r: &Value) -> bool {
@@ -950,6 +1123,15 @@ pub(crate) fn walk_callers(store: &crate::store::Store, seeds: &[(String, String
 const SYNC_ROW: &str = "//sync";
 const PENDING_MAX: usize = 5000;
 
+// The `go.mod` files the rows were resolved with: they are not indexed (no row of their own), but the
+// resolver reads their module lines. `{ path: [file hash, module] }`, in a row no file can have either.
+const MODS_ROW: &str = "//mods";
+type Mods = std::collections::BTreeMap<String, (String, String)>;
+
+fn mods_of(done: &HashMap<String, (String, String)>) -> Mods {
+    done.get(MODS_ROW).and_then(|d| serde_json::from_str(&d.0).ok()).unwrap_or_default()
+}
+
 fn sync_state(store: &crate::store::Store, state: &str) -> Result<()> {
     store.calls_replace(&[(SYNC_ROW.to_string(), Vec::new(), (state.to_string(), String::new()))], &[], true)
 }
@@ -968,15 +1150,28 @@ fn sync_chunk() -> usize {
 
 /// Held while the link table is written. None: no lock file can be made there (then only this process's own
 /// lock holds).
-fn sync_lock(store: &crate::store::Store) -> Result<Option<std::fs::File>> {
+fn sync_lock(store: &crate::store::Store, what: &str, closing: &dyn Fn() -> bool) -> Result<Option<std::fs::File>> {
+    use std::io::{Read, Seek, Write};
     let path = store.db_path().join(format!("{}.links.lock", store.env_name));
-    let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path) else { return Ok(None) };
+    let Ok(mut f) = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path) else { return Ok(None) };
+    let max = std::env::var("OKCODE_TEST_LOCK_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000u128);
     let t = std::time::Instant::now();
     loop {
         match f.try_lock() {
-            Ok(()) => return Ok(Some(f)),
-            Err(std::fs::TryLockError::WouldBlock) if t.elapsed().as_secs() < 600 => std::thread::sleep(std::time::Duration::from_millis(20)),
-            Err(std::fs::TryLockError::WouldBlock) => return Err(Error::msg("another process has been resolving this workspace's calls for 10 minutes")),
+            Ok(()) => {
+                // who holds it and for what, for the one that waits (best effort)
+                let _ = f.set_len(0).and_then(|_| f.rewind()).and_then(|_| f.write_all(format!("process {}: {what}", std::process::id()).as_bytes()));
+                return Ok(Some(f));
+            }
+            Err(std::fs::TryLockError::WouldBlock) if closing() => return Err(Error::code("OKCODE_CLOSED", "the workspace was closed while it waited for another process to finish its call graph")),
+            // a wait on another process, not work: counted as parked on okcode's worker threads
+            Err(std::fs::TryLockError::WouldBlock) if t.elapsed().as_millis() < max => crate::db::parked_sleep(std::time::Duration::from_millis(20)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let mut who = String::new();
+                let _ = f.rewind().and_then(|_| f.read_to_string(&mut who));
+                let who = if who.is_empty() { "another process".to_string() } else { who };
+                return Err(Error::code("OKCODE_BUSY", format!("the call graph of this workspace is being brought up to date by another process ({who}); waited {:.0} s for it, try again", max as f64 / 1000.0)));
+            }
             Err(_) => return Ok(None),
         }
     }
@@ -986,6 +1181,19 @@ fn sync_lock(store: &crate::store::Store) -> Result<Option<std::fs::File>> {
 fn sig_of(f: &FileRecord) -> String {
     use sha1::{Digest, Sha1};
     let mut h = Sha1::new();
+    // what it re-exports is part of what it offers
+    for i in f.imports.list().iter().filter(|i| i.get("reexport").and_then(Value::as_bool) == Some(true)) {
+        h.update(i.get("from").and_then(Value::as_str).unwrap_or("").as_bytes());
+        h.update([2]);
+        h.update(i.get("names").map(Value::to_string).unwrap_or_default().as_bytes());
+        h.update([3]);
+    }
+    if f.lang == "rust" {
+        for m in rust_mods(f) {
+            h.update(m.as_bytes());
+            h.update([4]);
+        }
+    }
     for s in f.symbols.iter() {
         h.update(sym_path(s).as_bytes());
         h.update([0]);
@@ -996,42 +1204,181 @@ fn sig_of(f: &FileRecord) -> String {
 }
 
 impl Workspace {
-    /// Whether the link table needs work, the files to resolve and those gone, by what it says it holds.
-    fn sync_needed(&self, done: &HashMap<String, (String, String)>) -> (bool, Vec<String>, Vec<String>) {
-        let state = done.get(SYNC_ROW).map(|d| d.0.as_str());
-        let pending: Option<HashSet<String>> = match state {
-            Some("ok") => Some(HashSet::new()),
-            Some(s) => s.strip_prefix("p:").and_then(|l| serde_json::from_str(l).ok()),
-            None => None,
-        };
+    /// The `go.mod` files there are, and the hash of each as last scanned.
+    fn go_mods(&self) -> std::collections::BTreeMap<String, String> {
         let ix = self.read_ix();
-        let stale = |f: &FileRecord| pending.as_ref().map_or(true, |p| p.contains(&f.rel)) || done.get(&f.rel).map_or(true, |d| d.0 != version_of(f));
-        let dirty: Vec<String> = ix.files.values().filter(|f| f.indexed && stale(f)).map(|f| f.rel.clone()).collect();
-        let removed: Vec<String> = done.keys().filter(|r| *r != SYNC_ROW && !ix.files.get(*r).is_some_and(|f| f.indexed)).cloned().collect();
-        (!dirty.is_empty() || !removed.is_empty() || (state != Some("ok") && !done.is_empty()), dirty, removed)
+        ix.files
+            .values()
+            .filter(|f| f.rel == "go.mod" || f.rel.ends_with("/go.mod"))
+            .map(|f| (f.rel.clone(), f.hash.clone().unwrap_or_else(|| format!("{}:{:?}", f.size, f.mtime))))
+            .collect()
     }
 
-    /// Bring the `calls` rows up to date with the index (resolve what moved, see the module doc).
+    /// The files to resolve and those gone, by what the link table says it holds (`later` ones apart).
+    fn sync_needed(&self, done: &HashMap<String, (String, String)>, st: &State) -> (bool, Vec<String>, Vec<String>) {
+        let ix = self.read_ix();
+        let stale = |f: &FileRecord| st.all || st.now.contains(&f.rel) || done.get(&f.rel).map_or(true, |d| d.0 != version_of(f));
+        let dirty: Vec<String> = ix.files.values().filter(|f| f.indexed && stale(f)).map(|f| f.rel.clone()).collect();
+        let removed: Vec<String> = done.keys().filter(|r| *r != SYNC_ROW && *r != MODS_ROW && !ix.files.get(*r).is_some_and(|f| f.indexed)).cloned().collect();
+        drop(ix);
+        let mods = mods_of(done);
+        let mods_moved = !mods.iter().map(|(r, m)| (r, &m.0)).eq(self.go_mods().iter());
+        (!dirty.is_empty() || !removed.is_empty() || (mods_moved && !done.is_empty()) || (!st.ok && st.later.is_empty() && !done.is_empty()), dirty, removed)
+    }
+
+    /// Bring the link table fully up to date, work left pending by a background step or by another
+    /// process included: every question that reads link rows calls this first. A background step running
+    /// now finishes its step; this then takes the rest over.
     pub fn calls_sync(&self) -> Result<Value> {
-        let Some(store) = self.store.clone() else { return Ok(json!({ "resolved": 0 })) };
-        let _one = self.calls.sync.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.sync_needed(&store.callfiles()?).0 {
-            return Ok(json!({ "resolved": 0 }));
+        let r = self.sync_inner(Mode::All)?;
+        self.calls.bg.st.lock().unwrap_or_else(|e| e.into_inner()).asked = true;
+        Ok(r)
+    }
+
+    /// A background step runs only while it holds a guard of the close gate (None once closing); `close`
+    /// waits for it, and `stop_relink` runs in `close_now`, after the gate has let the running step finish.
+    fn admit(&self) -> Option<super::GateGuard<'_>> {
+        if self.closing() {
+            return None;
         }
-        let _all = sync_lock(&store)?;
+        self.gate.enter()
+    }
+
+    /// `close()` has begun (a sync stops at its next chunk): set by `halt_relink` before the gate waits for
+    /// the calls in flight, so a question settling the call graph ends within a chunk.
+    fn closing(&self) -> bool {
+        self.calls.bg.st.lock().unwrap_or_else(|e| e.into_inner()).stopped || self.gate.is_closed()
+    }
+
+    /// `close()`'s first act: no new background step, and a sync running stops at its next chunk.
+    pub(crate) fn halt_relink(&self) {
+        self.calls.bg.st.lock().unwrap_or_else(|e| e.into_inner()).stopped = true;
+    }
+
+    /// Relink what a change reaches, in steps, on a thread of its own (one at a time). Called after a
+    /// refresh or an edit, once this process has answered a question that reads link rows (before that,
+    /// and for a table that cannot be trusted or is not built, the first such question does the work).
+    pub(crate) fn relink_soon(&self) {
+        if self.store.is_none() || std::env::var("OKCODE_TEST_NO_BACKGROUND").is_ok() {
+            return;
+        }
+        // test hook: exactly this many steps, here and now, leaving the rest pending
+        if !self.calls.bg.st.lock().unwrap_or_else(|e| e.into_inner()).asked {
+            return;
+        }
+        if let Some(k) = std::env::var("OKCODE_TEST_SYNC_STEPS").ok().and_then(|v| v.parse::<usize>().ok()) {
+            for _ in 0..k {
+                let _ = self.sync_inner(Mode::Step(sync_budget()));
+            }
+            return;
+        }
+        let Some(me) = self.calls.me.get().cloned() else { return };
+        let mut g = self.calls.bg.st.lock().unwrap_or_else(|e| e.into_inner());
+        if g.stopped || !g.asked {
+            return;
+        }
+        if g.handle.as_ref().is_some_and(|h| !h.is_finished()) {
+            g.again = true;
+            return;
+        }
+        if let Some(h) = g.handle.take() {
+            let _ = h.join();
+        }
+        g.again = false;
+        let h = std::thread::Builder::new().name("okcode-relink".into()).spawn(move || loop {
+            let Some(ws) = me.upgrade() else { return };
+            let Some(_in) = ws.admit() else { return };
+            let fresh = ws.store.as_ref().map_or(true, |st| st.callfiles().map_or(true, |d| d.is_empty()));
+            // a step that resolved nothing ends it (what is left stays pending for the next question)
+            let more = !fresh && ws.sync_inner(Mode::Step(sync_budget())).map_or(false, |r| r["resolved"].as_u64().unwrap_or(0) > 0);
+            if !more {
+                let mut g = ws.calls.bg.st.lock().unwrap_or_else(|e| e.into_inner());
+                if !std::mem::take(&mut g.again) {
+                    return;
+                }
+            }
+        });
+        g.handle = h.ok();
+    }
+
+    /// Stop the background relink at its next step boundary and wait for it (`close`). What it had not
+    /// done stays pending in the link table's own row, for the next question or the next process.
+    pub(crate) fn stop_relink(&self) {
+        let h = {
+            let mut g = self.calls.bg.st.lock().unwrap_or_else(|e| e.into_inner());
+            g.stopped = true;
+            g.handle.take()
+        };
+        if let Some(h) = h {
+            let _ = h.join();
+        }
+    }
+
+    /// One sync, of everything or of one step.
+    fn sync_inner(&self, mode: Mode) -> Result<Value> {
+        let later = mode == Mode::All;
+        let Some(store) = self.store.clone() else { return Ok(json!({ "resolved": 0 })) };
+        // (another thread's sync, which waits on the db: parked while waiting for it)
+        let _one = crate::db::parked(|| self.calls.sync.lock().unwrap_or_else(|e| e.into_inner()));
+        {
+            let done = store.callfiles()?;
+            let st = State::of(&done);
+            // (a step also takes pending work over; nothing else is pending-only work)
+            if !self.sync_needed(&done, &st).0 && st.later.is_empty() {
+                return Ok(json!({ "resolved": 0, "pending": 0 }));
+            }
+        }
+        let what = if store.callfiles()?.is_empty() { "first build of the call graph" } else { "updating the call graph" };
+        let _all = sync_lock(&store, what, &|| self.closing())?;
         let mut done = store.callfiles()?;
+        let st = State::of(&done);
         // what every PHP file being resolved declares (filled below, before any is resolved)
         let mut php = php_calls::Defs::default();
         // What needs resolving is decided by VERSION alone (bytes, analyser, resolver): no symbols are
         // needed for that, and a store whose rows were written before its symbols were loaded is not
         // mistaken for a store whose every file moved.
         // (what an unfinished sync was resolving is dirty whatever its versions say)
-        let (needed, mut dirty, removed) = self.sync_needed(&done);
-        if !needed {
-            return Ok(json!({ "resolved": 0 }));
+        let (mut needed, mut dirty, removed) = self.sync_needed(&done, &st);
+        let mut pending: Vec<String> = st.later.clone();
+        // A step takes a share of what changed (the rest is still out of date by its version, found
+        // again by the next step), and of what is pending. One that cannot be trusted at all is done whole.
+        let mut cap = usize::MAX;
+        if let Mode::Step(n) = mode {
+            // A table that cannot be trusted at all (no row of its own, `p:*`), a first build, or a change
+            // too large to list: not for the background. The first question that needs it does it whole.
+            if st.all || done.is_empty() || dirty.len() >= PENDING_MAX {
+                return Ok(json!({ "resolved": 0, "pending": st.later.len() }));
+            }
+            {
+                cap = n.max(1);
+                dirty.truncate(cap);
+                if dirty.is_empty() && removed.is_empty() && !pending.is_empty() {
+                    let take = pending.len().min(cap);
+                    let ix = self.read_ix();
+                    let now: Vec<String> = pending.drain(..take).filter(|r| ix.files.get(r).is_some_and(|f| f.indexed)).collect();
+                    drop(ix);
+                    dirty.extend(now);
+                    needed = true;
+                }
+            }
+        }
+        if !needed && (!later || st.later.is_empty()) {
+            return Ok(json!({ "resolved": 0, "pending": st.later.len() }));
         }
         let mut step = 0usize;
         done.remove(SYNC_ROW);
+        // the module lines as they are now (read only when a go.mod changed)
+        let mods_was = mods_of(&done);
+        done.remove(MODS_ROW);
+        let mods_seen = self.go_mods();
+        let mods_moved = !mods_was.iter().map(|(r, m)| (r, &m.0)).eq(mods_seen.iter());
+        let mods_now: Mods = if mods_moved {
+            use okcode_analysis::edges::packages::Access as _;
+            let got = EdgeAccess(self.access.clone()).read(&mods_seen.keys().cloned().collect::<Vec<_>>());
+            mods_seen.iter().map(|(r, h)| (r.clone(), (h.clone(), got.get(r).and_then(|b| okcode_analysis::edges::edges::go_module_name(&String::from_utf8_lossy(b))).unwrap_or_default()))).collect()
+        } else {
+            mods_was.clone()
+        };
         // Until this says otherwise the table is not to be trusted at all, even by what follows here.
         if dirty.len() >= PENDING_MAX || done.is_empty() {
             sync_state(&store, "p:*")?;
@@ -1041,8 +1388,9 @@ impl Workspace {
         let t0 = std::time::Instant::now();
         let mut ph: Vec<(&str, f64)> = Vec::new();
         let mut lap = { let mut last = std::time::Instant::now(); move || { let d = last.elapsed().as_secs_f64(); last = std::time::Instant::now(); d } };
-        // The files being resolved need their symbols (signatures, definitions): just theirs.
+        // The files being resolved need their symbols (signatures, definitions) and imports: just theirs.
         self.ensure_file_symbols(&dirty)?;
+        self.ensure_file_deps(&dirty)?;
         ph.push(("symbols", lap()));
         // The signature of each file being resolved, now that its symbols are here. A file "moved" when
         // its symbols differ from what its rows were resolved against (new files too; an unknown stored
@@ -1087,24 +1435,13 @@ impl Workspace {
         }
         php.fresh_files = php_dirty.iter().cloned().chain(removed.iter().cloned()).collect();
         php.store = (!done.is_empty()).then_some(&*store);
-        // Files whose resolution may read what moved, found through the link table's indexes (no edge
-        // index is built): rows that resolved INTO it (target), rows that could not bind one of its
-        // names before (name: a new definition makes them resolvable), docs linking to it.
-        if !done.is_empty() {
-            let mut extra: HashSet<String> = HashSet::new();
-            let names_of: HashMap<String, Vec<String>> = {
-                let ix = self.read_ix();
-                moved
-                    .iter()
-                    .filter_map(|r| {
-                        let f = ix.files.get(r)?;
-                        let mut n: Vec<String> = f.symbols.iter().filter_map(|s| s.name().map(String::from)).collect();
-                        n.sort();
-                        n.dedup();
-                        n.truncate(500);
-                        Some((r.clone(), n))
-                    })
-                    .collect()
+        // Files whose resolution may read what changed, found through the link table's indexes (no edge
+        // index is built). Not when everything is being resolved anyway (a first build, an upgrade).
+        let n_indexed = self.read_ix().files.values().filter(|f| f.indexed).count();
+        if !done.is_empty() && dirty.len() < n_indexed {
+            let mut extra: indexmap::IndexSet<String> = indexmap::IndexSet::new();
+            let files_of = |rows: &[Value], kind: Option<&str>| -> Vec<String> {
+                rows.iter().filter(|r| kind.map_or(true, |k| is_kind(r, k))).filter_map(|r| r["file"].as_str().map(String::from)).collect()
             };
             // A file can stop (or start) proving an export while its symbols stay the same: files holding a
             // value reference into a file whose bytes changed resolve again. (An analyser upgrade brings
@@ -1118,22 +1455,192 @@ impl Workspace {
                 .collect();
             for rel in edited {
                 let (rows, _) = store.calls_where_prefix("target", &format!("{rel}#"))?;
-                extra.extend(rows.iter().filter(|r| is_kind(r, "value")).filter_map(|r| r.get("file").and_then(Value::as_str).map(String::from)));
+                extra.extend(files_of(&rows, Some("value")));
             }
+            // Files that appeared or went: the importers whose specifiers could name them, resolved or not.
+            let came: Vec<&String> = moved.iter().filter(|r| !done.contains_key(*r)).chain(removed.iter()).collect();
+            let ts_files: Vec<String> = self.read_ix().files.keys().filter(|r| r.rsplit('/').next() == Some("tsconfig.json")).cloned().collect();
+            let mut texts: HashMap<String, String> = HashMap::new();
+            let text = |rels: &[String], texts: &mut HashMap<String, String>| {
+                let want: Vec<String> = rels.iter().filter(|r| !texts.contains_key(*r)).cloned().collect();
+                if !want.is_empty() {
+                    use okcode_analysis::edges::packages::Access as _;
+                    for (k, v) in EdgeAccess(self.access.clone()).read(&want) {
+                        texts.insert(k, String::from_utf8_lossy(&v).into_owned());
+                    }
+                }
+            };
+            let mut reached: indexmap::IndexSet<String> = indexmap::IndexSet::new();
+            let mut keys: std::collections::BTreeSet<String> = came.iter().flat_map(|r| keys_of_file(r)).collect();
+            {
+                let ix = self.read_ix();
+                // types, packages, namespaces and components a file offers now (what it offered before is
+                // found through the rows targeting it)
+                for f in moved.iter().filter_map(|r| ix.files.get(r)) {
+                    keys.extend(okcode_analysis::edges::edges::symbol_probes(&super::graph::file_row(f)).iter().map(|p| key_of_path(p)));
+                }
+            }
+            // a Rust file whose `mod` lines changed: what hangs under it moved in or out of its crate
+            for rel in moved.iter().filter(|r| r.ends_with(".rs")) {
+                let old: Option<std::collections::BTreeSet<String>> = store
+                    .calls_where("name", &format!("\\n:{rel}"), None)?
+                    .0
+                    .iter()
+                    .find(|r| is_kind(r, "names"))
+                    .map(|r| r["d"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).filter(|n| n.starts_with("mod ")).map(String::from).collect());
+                let new = self.read_ix().files.get(rel).map(rust_mods).unwrap_or_default();
+                if old.map_or(true, |o| o != new) {
+                    keys.extend(keys_of_file(rel));
+                }
+            }
+            // the names new Python files put directly under a root (a superset of the roots: every directory
+            // that holds a project file or is a package root)
+            if came.iter().any(|r| r.ends_with(".py")) {
+                let ix = self.read_ix();
+                let rels: Vec<&str> = ix.files.keys().map(String::as_str).collect();
+                let mut roots: HashSet<String> = okcode_analysis::edges::edges::set_roots(&rels).0.into_iter().collect();
+                roots.insert(String::new());
+                roots.extend(rels.iter().filter(|r| matches!(r.rsplit('/').next(), Some("pyproject.toml" | "setup.py"))).map(|r| r.rsplit_once('/').map_or(String::new(), |x| x.0.to_string())));
+                for r in &came {
+                    keys.extend(okcode_analysis::edges::edges::py_first_names(r, &|d| roots.contains(d)).into_iter().map(|n| format!("seg:{n}")));
+                }
+            }
+            // A module line that came, went, changed or moved: the Go files importing under that module.
+            if mods_now != mods_was {
+                let pairs = |m: &Mods| m.iter().map(|(r, x)| (r.clone(), x.1.clone())).collect::<std::collections::BTreeSet<_>>();
+                let (a, b) = (pairs(&mods_was), pairs(&mods_now));
+                let names: HashSet<String> = a.symmetric_difference(&b).map(|x| x.1.clone()).filter(|n| !n.is_empty()).collect();
+                if !names.is_empty() {
+                    let go: Vec<String> = self.read_ix().files.values().filter(|f| f.lang == "go" && f.indexed).map(|f| f.rel.clone()).collect();
+                    self.ensure_file_deps(&go)?;
+                    let ix = self.read_ix();
+                    let under = |from: &str| names.iter().any(|n| from == n || from.strip_prefix(n.as_str()).is_some_and(|x| x.starts_with('/')));
+                    reached.extend(go.into_iter().filter(|r| ix.files.get(r).is_some_and(|f| f.imports.list().iter().any(|i| i.get("from").and_then(Value::as_str).is_some_and(under)))));
+                }
+            }
+            for k in keys {
+                let (rows, _) = store.calls_where("name", &format!("\\w:{k}"), None)?;
+                reached.extend(files_of(&rows, Some("want")));
+            }
+            extra.extend(reached.iter().cloned());
+            // A file re-resolved because its imports may name another file now, or one that changed: if it
+            // re-exports, what it hands on may have changed, so its importers relink too.
+            {
+                let mut look: Vec<String> = reached.iter().cloned().collect();
+                look.extend(dirty.iter().cloned());
+                self.ensure_file_deps(&look)?;
+                let reexports: Vec<String> = {
+                    let ix = self.read_ix();
+                    look.into_iter().filter(|r| ix.files.get(r).is_some_and(|f| f.imports.list().iter().any(|i| i.get("reexport").and_then(Value::as_bool) == Some(true)))).collect()
+                };
+                for r in reexports {
+                    let (rows, _) = store.calls_where("target", &r, None)?;
+                    extra.extend(files_of(&rows, Some("import")));
+                }
+            }
+            // Project configs: only an edit to what the resolver reads, and only over what it governs.
+            let mut scopes: Vec<(&'static [&'static str], Option<String>)> = Vec::new();
+            let configs: Vec<&String> = dirty.iter().chain(removed.iter()).filter(|r| config_of(r).is_some()).collect();
+            if !configs.is_empty() {
+                let present: Vec<String> = configs.iter().filter(|r| !removed.contains(r)).map(|r| r.to_string()).collect();
+                text(&present, &mut texts);
+            }
+            for rel in configs {
+                let (langs, under) = config_of(rel).unwrap_or((&[], false));
+                let old = store.calls_where("name", &format!("\\c:{rel}"), None)?.0.iter().find(|r| is_kind(r, "cfg")).and_then(|r| r["d"].as_str().map(String::from));
+                let new = texts.get(rel.as_str()).map(|t| config_digest(rel, t));
+                if old == new {
+                    continue;
+                }
+                let dir = rel.rsplit_once('/').map_or(String::new(), |x| x.0.to_string());
+                if under {
+                    scopes.push((langs, Some(dir.clone())));
+                    // the tsconfigs that extend it, at any depth
+                    text(&ts_files, &mut texts);
+                    let parent_of = |t: &String| -> Option<String> {
+                        let tdir = t.rsplit_once('/').map_or("", |x| x.0);
+                        let e = texts.get(t).and_then(|x| tsconfig(x)).and_then(|v| v["extends"].as_str().map(String::from)).filter(|e| e.starts_with('.'))?;
+                        Some(norm_rel(tdir, &if e.ends_with(".json") { e } else { format!("{e}.json") }))
+                    };
+                    let mut reach: HashSet<String> = HashSet::from([rel.to_string()]);
+                    loop {
+                        let more: Vec<&String> = ts_files.iter().filter(|t| !reach.contains(*t) && parent_of(t).is_some_and(|p| reach.contains(&p))).collect();
+                        if more.is_empty() {
+                            break;
+                        }
+                        for t in more {
+                            scopes.push((langs, Some(t.rsplit_once('/').map_or(String::new(), |x| x.0.to_string()))));
+                            reach.insert(t.clone());
+                        }
+                    }
+                } else {
+                    scopes.push((langs, None));
+                }
+            }
+            // What resolution reads of the set of files: Python source roots, C include directories.
+            if !came.is_empty() {
+                let ix = self.read_ix();
+                let new: HashSet<&str> = came.iter().map(|r| r.as_str()).collect();
+                let now: Vec<&str> = ix.files.keys().map(String::as_str).collect();
+                let mut was: Vec<&str> = now.iter().copied().filter(|r| !new.contains(r)).chain(removed.iter().map(String::as_str)).collect();
+                // (index order is path order but for what this process added: compare in path order)
+                let mut now = now;
+                now.sort_unstable();
+                was.sort_unstable();
+                was.dedup();
+                let (a, b) = (okcode_analysis::edges::edges::set_roots(&was), okcode_analysis::edges::edges::set_roots(&now));
+                if a.0 != b.0 {
+                    scopes.push((&["python"], None));
+                }
+                if a.1 != b.1 {
+                    scopes.push((&["c", "cpp"], None));
+                }
+            }
+            if !scopes.is_empty() {
+                let ix = self.read_ix();
+                for f in ix.files.values().filter(|f| f.indexed) {
+                    let hit = scopes.iter().any(|(langs, dir)| langs.contains(&f.lang.as_str()) && dir.as_ref().map_or(true, |d| d.is_empty() || f.rel.starts_with(&format!("{d}/"))));
+                    if hit {
+                        extra.insert(f.rel.clone());
+                    }
+                }
+            }
+            // A file whose symbols or re-exports changed, or that came or went: whoever imports it, whoever
+            // calls into it, the docs naming it; and one re-export hop (a file re-exporting it, and its
+            // importers: `export *` hands on what changed).
             for rel in moved.iter().chain(removed.iter()) {
+                let (rows, _) = store.calls_where("target", rel, None)?;
+                let imports: Vec<&Value> = rows.iter().filter(|r| is_kind(r, "import")).collect();
+                for r in &imports {
+                    let Some(file) = r["file"].as_str() else { continue };
+                    extra.insert(file.to_string());
+                    if r["reexport"] == true {
+                        let (rows, _) = store.calls_where("target", file, None)?;
+                        extra.extend(files_of(&rows, Some("import")));
+                    }
+                }
                 let (rows, _) = store.calls_where_prefix("target", &format!("{rel}#"))?;
-                extra.extend(rows.iter().filter_map(|r| r.get("file").and_then(Value::as_str).map(String::from)));
+                extra.extend(files_of(&rows, None));
                 for field in ["target", "name"] {
                     let (rows, _) = store.calls_where(field, rel, None)?;
-                    extra.extend(rows.iter().filter(|r| is_mention(r)).filter_map(|r| r.get("file").and_then(Value::as_str).map(String::from)));
+                    extra.extend(rows.iter().filter(|r| is_mention(r)).filter_map(|r| r["file"].as_str().map(String::from)));
                 }
-                for n in names_of.get(rel).into_iter().flatten() {
+            }
+            // Languages without `want` rows: a name a file now defines (and did not), among their calls bound
+            // through an import, a module or a class receiver that did not resolve.
+            let named: Vec<&String> = {
+                let ix = self.read_ix();
+                moved.iter().filter(|r| ix.files.get(*r).is_some_and(|f| NAMED.contains(&f.lang.as_str()))).collect()
+            };
+            for rel in named {
+                let old: HashSet<String> = store.calls_where("name", &format!("\\n:{rel}"), None)?.0.iter().filter(|r| is_kind(r, "names")).flat_map(|r| r["d"].as_array().cloned().unwrap_or_default()).filter_map(|v| v.as_str().map(String::from)).collect();
+                let new: Vec<String> = self.read_ix().files.get(rel).map(|f| f.symbols.iter().filter_map(|s| s.name().map(String::from)).collect()).unwrap_or_default();
+                for n in new.iter().filter(|n| !old.contains(*n)).collect::<HashSet<_>>() {
                     let (rows, _) = store.calls_where("name", n, None)?;
-                    extra.extend(
-                        rows.iter()
-                            .filter(|r| r.get("status").and_then(Value::as_str) != Some("resolved"))
-                            .filter_map(|r| r.get("file").and_then(Value::as_str).map(String::from)),
-                    );
+                    let through = |r: &&Value| {
+                        is_kind(r, "call") && r["status"] != "resolved" && r["at"].as_array().is_some_and(|at| at.iter().any(|x| matches!(x[3].as_str(), Some("import" | "module" | "static"))))
+                    };
+                    extra.extend(rows.iter().filter(through).filter_map(|r| r["file"].as_str().map(String::from)));
                 }
             }
             // PHP names: the files whose answers depended on a definition that came, went or changed.
@@ -1152,25 +1659,62 @@ impl Workspace {
                 extra.extend(php_calls::dependents(&store, &changed)?);
             }
             let have: HashSet<String> = dirty.iter().cloned().collect();
-            let extra: Vec<String> = extra.into_iter().filter(|r| !have.contains(r)).collect();
+            let mut extra: Vec<String> = extra.into_iter().filter(|r| !have.contains(r)).collect();
+            {
+                let ix = self.read_ix();
+                extra.retain(|r| ix.files.get(r).is_some_and(|f| f.indexed));
+            }
+            // within the step; the rest is pending
+            let room = cap.saturating_sub(dirty.len());
+            if extra.len() > room {
+                pending.extend(extra.split_off(room));
+            }
             self.ensure_file_symbols(&extra)?;
+            self.ensure_file_deps(&extra)?;
             let ix = self.read_ix();
             for r in extra {
-                if have.contains(&r) {
-                    continue;
-                }
-                if let Some(f) = ix.files.get(&r).filter(|f| f.indexed) {
+                if let Some(f) = ix.files.get(&r) {
                     cur.insert(r.clone(), (version_of(f), sig_of(f)));
                     dirty.push(r);
                 }
             }
         }
+        // the pending files, when asked for them now
+        if later {
+            let ix = self.read_ix();
+            let have: HashSet<String> = dirty.iter().cloned().collect();
+            let now: Vec<String> = std::mem::take(&mut pending).into_iter().filter(|r| !have.contains(r) && ix.files.get(r).is_some_and(|f| f.indexed)).collect();
+            drop(ix);
+            self.ensure_file_symbols(&now)?;
+            self.ensure_file_deps(&now)?;
+            let ix = self.read_ix();
+            for r in now {
+                if let Some(f) = ix.files.get(&r) {
+                    cur.insert(r.clone(), (version_of(f), sig_of(f)));
+                    dirty.push(r);
+                }
+            }
+        }
+        {
+            let have: HashSet<&String> = dirty.iter().collect();
+            pending.retain(|r| !have.contains(r));
+            pending.sort();
+            pending.dedup();
+        }
         let total = dirty.len();
         if total < PENDING_MAX && !done.is_empty() {
-            sync_state(&store, &format!("p:{}", json!(dirty)))?;
+            // what is being resolved, and what stays pending, until both are done
+            let mut all: Vec<String> = dirty.clone();
+            all.extend(pending.iter().cloned());
+            sync_state(&store, &State::write(&all))?;
             kill_point(&mut step);
         } else if !done.is_empty() {
             sync_state(&store, "p:*")?;
+        }
+        // (what the new module lines reach is listed above: from here they are the ones resolved with)
+        if mods_moved {
+            store.calls_replace(&[(MODS_ROW.to_string(), Vec::new(), (json!(mods_now).to_string(), String::new()))], &[], true)?;
+            kill_point(&mut step);
         }
         ph.push(("plan", lap()));
         // The workspace's resolution context, once; edges are then resolved per chunk (never all held).
@@ -1186,7 +1730,10 @@ impl Workspace {
         // The resolver's context keeps Rust files' imports (their `mod` lines map modules): load just those.
         let rust: Vec<String> = self.read_ix().files.values().filter(|f| f.lang == "rust").map(|f| f.rel.clone()).collect();
         self.ensure_file_deps(&rust)?;
-        let lite: Vec<FileRow> = self.read_ix().files.values().map(super::graph::file_row_lite).collect();
+        // In path order: where the order of files decides (Python roots, a type defined twice), a file this
+        // process just added must count as it will in the next one.
+        let mut lite: Vec<FileRow> = self.read_ix().files.values().map(super::graph::file_row_lite).collect();
+        lite.sort_by(|a, b| a.rel.cmp(&b.rel));
         let resolver = EdgeResolver::new(&lite, &EdgeAccess(self.access.clone()));
         ph.push(("resolver", lap()));
         // "Does anything here define this name?" — the store's symbol-name index, each name asked once.
@@ -1207,11 +1754,33 @@ impl Workspace {
         };
         // Resolved edges, kept across chunks (hub files are imported by nearly every chunk), bounded.
         let mut edge_cache: HashMap<String, Vec<Edge>> = HashMap::new();
+        // what each of those resolutions probed (its `want` rows)
+        let mut probe_cache: HashMap<String, Vec<String>> = HashMap::new();
         // What each file certainly exports as a function (read once per file that a value comes from).
         let mut exports: HashMap<String, HashMap<String, String>> = HashMap::new();
         let first_build = done.is_empty();
         let (mut t_refs, mut t_edges, mut t_rows, mut t_docs, mut t_write) = (0.0, 0.0, 0.0, 0.0, 0.0);
-        for chunk in dirty.chunks(sync_chunk()) {
+        let listed = total < PENDING_MAX && !done.is_empty();
+        for (ci, chunk) in dirty.chunks(sync_chunk()).enumerate() {
+            // `close()`: stop here; what this sync had not reached stays pending (or, a table that cannot be
+            // trusted at all, keeps saying so). A question gets a clear error; the next one does the rest.
+            if ci > 0 && self.closing() {
+                if listed {
+                    let mut rest: Vec<String> = dirty[ci * sync_chunk()..].to_vec();
+                    rest.extend(pending.iter().cloned());
+                    sync_state(&store, &State::write(&rest))?;
+                }
+                if trace {
+                    eprintln!("calls_sync {} files, stopped by close", ci * sync_chunk());
+                }
+                return match mode {
+                    Mode::Step(_) => Ok(json!({ "resolved": 0, "pending": total - ci * sync_chunk() + pending.len(), "stopped": true })),
+                    Mode::All => Err(Error::code("OKCODE_CLOSED", format!("workspace \"{}\" was closed while its call graph was being brought up to date; the next question does the rest", self.id))),
+                };
+            }
+            if let Some(ms) = std::env::var("OKCODE_TEST_CHUNK_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
             lap();
             // Call sites: a freshly parsed record carries its own; the rest are read from the store.
             let need: Vec<String> = {
@@ -1226,6 +1795,7 @@ impl Workspace {
                 // (each chunk file resolved once, here; the pass below reads it from the cache)
                 if edge_cache.len() > 8192 {
                     edge_cache.clear();
+                    probe_cache.clear();
                 }
                 let mut hop: Vec<String> = Vec::new();
                 {
@@ -1237,9 +1807,10 @@ impl Workspace {
                             continue;
                         }
                         if let Some(f) = ix.files.get(r) {
-                            let e = resolver.resolve(&super::graph::file_row(f), &lite);
+                            let (e, probes) = resolver.resolve_probed(&super::graph::file_row(f), &lite);
                             hop.extend(e.iter().map(|x| x.to.clone()).filter(|t| !t.is_empty()));
                             edge_cache.insert(r.clone(), e);
+                            probe_cache.insert(r.clone(), probes);
                         }
                     }
                 }
@@ -1248,6 +1819,11 @@ impl Workspace {
                 hop.dedup();
                 self.ensure_file_deps(&hop)?;
             }
+            let cfg_texts: HashMap<String, String> = {
+                let want: Vec<String> = chunk.iter().filter(|r| config_of(r).is_some()).cloned().collect();
+                use okcode_analysis::edges::packages::Access as _;
+                if want.is_empty() { HashMap::new() } else { EdgeAccess(self.access.clone()).read(&want).into_iter().map(|(k, v)| (k, String::from_utf8_lossy(&v).into_owned())).collect() }
+            };
             t_refs += lap();
             let mut batch: Vec<(String, Vec<Value>, (String, String))> = {
                 let ix = self.read_ix();
@@ -1260,8 +1836,9 @@ impl Workspace {
                     if let Some(e) = edge_cache.get(rel) {
                         edges.insert(rel.to_string(), e.clone());
                     } else if let Some(f) = ix.files.get(rel) {
-                        let e = resolver.resolve(&super::graph::file_row(f), &lite);
+                        let (e, probes) = resolver.resolve_probed(&super::graph::file_row(f), &lite);
                         edge_cache.insert(rel.to_string(), e.clone());
+                        probe_cache.insert(rel.to_string(), probes);
                         edges.insert(rel.to_string(), e);
                     }
                 };
@@ -1319,6 +1896,17 @@ impl Workspace {
                         };
                         let mut rows = ctx.rows_of(f, refs);
                         rows.extend(import_rows(rel, edges.get(rel).map(Vec::as_slice).unwrap_or(&[])));
+                        rows.extend(want_rows(rel, probe_cache.get(rel).map(Vec::as_slice).unwrap_or(&[])));
+                        if let Some(t) = cfg_texts.get(rel.as_str()) {
+                            rows.push(json!({ "kind": "cfg", "file": rel, "line": 0, "name": format!("\\c:{rel}"), "d": config_digest(rel, t) }));
+                        }
+                        if NAMED.contains(&f.lang.as_str()) {
+                            let mods = rust_mods(f);
+                            let mut n: Vec<&str> = f.symbols.iter().filter_map(|s| s.name()).chain(mods.iter().map(String::as_str)).collect();
+                            n.sort();
+                            n.dedup();
+                            rows.push(json!({ "kind": "names", "file": rel, "line": 0, "name": format!("\\n:{rel}"), "d": n }));
+                        }
                         Some((rel.clone(), rows, cur.get(rel).cloned().unwrap_or_default()))
                     })
                     .collect();
@@ -1333,12 +1921,12 @@ impl Workspace {
         }
         store.calls_replace(&[], &removed, false)?;
         kill_point(&mut step);
-        sync_state(&store, "ok")?;
+        sync_state(&store, &State::write(&pending))?;
         if trace {
             ph.extend([("refs", t_refs), ("edges", t_edges), ("rows", t_rows), ("docs", t_docs), ("write", t_write)]);
             eprintln!("calls_sync {} files in {:.1}s: {}", total, t0.elapsed().as_secs_f64(), ph.iter().map(|(k, v)| format!("{k}={v:.1}")).collect::<Vec<_>>().join(" "));
         }
-        Ok(json!({ "resolved": total, "removed": removed.len() }))
+        Ok(json!({ "resolved": total, "removed": removed.len(), "pending": pending.len() }))
     }
 
     /// The definitions a query names: `file#path`, a path, a `Class.member` suffix, or a bare name —
@@ -1615,7 +2203,8 @@ impl Workspace {
             ambiguous.extend(rows.iter().filter(|r| is_mention(r) && r["status"] == "ambiguous").take(CANDIDATES_SHOWN).map(mention_out));
         }
         let files: indexmap::IndexSet<&str> = list.iter().filter_map(|r| r["file"].as_str()).collect();
-        Ok(json!({ "ok": true, "targets": keys, "file": false, "total": list.len(), "files": files.len(), "docs": list, "ambiguous": ambiguous }))
+        let out = json!({ "ok": true, "targets": keys, "file": false, "total": list.len(), "files": files.len(), "docs": list, "ambiguous": ambiguous });
+        Ok(out)
     }
 }
 

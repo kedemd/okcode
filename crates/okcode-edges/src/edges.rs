@@ -157,16 +157,105 @@ const JS_INDEXES: [&str; 9] = [
     "index.ts", "index.tsx", "index.d.ts", "index.mts", "index.cts", "index.js", "index.mjs", "index.cjs", "index.jsx",
 ];
 
+// ── what a resolution looked at ─────────────────────────────────────────
+//
+// Every path a file's resolution probes (found or not) is recorded while `resolve_probed` runs: a file
+// appearing at one of them can change that file's edges, and nothing else can (configs apart).
+thread_local! {
+    static PROBES: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+fn probe(c: &str) {
+    PROBES.with(|p| {
+        if let Some(v) = p.borrow_mut().as_mut() {
+            v.push(c.to_string());
+        }
+    });
+}
+/// What a file's symbols answer to, in the form probes have (`ty:` a Java type or package, a C# type or
+/// namespace; `tag:` an okjs component).
+pub fn symbol_probes(f: &FileRow) -> Vec<String> {
+    let mut out: Vec<String> = f.symbols.iter().filter(|s| s.kind == "component" && no_parent(s)).map(|s| format!("tag:{}", s.name)).collect();
+    match f.lang.as_deref() {
+        Some("java") => {
+            let pkg = f.symbols.iter().find(|s| s.kind == "module" && no_parent(s)).map(|p| p.name.clone()).unwrap_or_default();
+            for s in f.symbols.iter().filter(|s| no_parent(s) && is_type_kind(&s.kind)) {
+                out.push(if pkg.is_empty() { format!("ty:{}", s.name) } else { format!("ty:{pkg}.{}", s.name) });
+            }
+            if !pkg.is_empty() {
+                out.push(format!("ty:{pkg}"));
+            }
+        }
+        Some("csharp") => {
+            for s in &f.symbols {
+                if s.kind == "module" {
+                    out.push(format!("ty:{}", s.name));
+                } else if is_type_kind(&s.kind) {
+                    out.push(match s.parent.as_deref().filter(|p| !p.is_empty()) {
+                        Some(p) => format!("ty:{p}.{}", s.name),
+                        None => format!("ty:{}", s.name),
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// What resolution reads of the SET of files, apart from single paths: the Python source roots, in the order
+/// they are tried, and the C include directories.
+pub fn set_roots(rels: &[&str]) -> (Vec<String>, Vec<String>) {
+    let mut py: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut add = |d: String| {
+        if seen.insert(d.clone()) {
+            py.push(d);
+        }
+    };
+    // a project directory's src/, when anything is in it
+    let srcs: HashSet<String> = rels.iter().flat_map(|r| r.match_indices("src/").filter(|(i, _)| *i == 0 || r.as_bytes()[i - 1] == b'/').map(|(i, _)| r[..i].trim_end_matches('/').to_string())).collect();
+    for r in rels.iter().filter(|r| matches!(basename(r), "pyproject.toml" | "setup.py")) {
+        let d = dir_or_root(r);
+        if srcs.contains(&d) {
+            add(format!("{d}/src"));
+        }
+    }
+    let mut inits: Vec<String> = Vec::new();
+    let mut init_set: HashSet<String> = HashSet::new();
+    for r in rels.iter().filter(|r| basename(r) == "__init__.py") {
+        // (the resolver's own spelling: the root's marker is in ".")
+        let d = dirname(r);
+        if init_set.insert(d.clone()) {
+            inits.push(d);
+        }
+    }
+    for d in &inits {
+        let mut d = d.clone();
+        while !d.is_empty() && init_set.contains(&dir_or_root(&d)) {
+            d = dir_or_root(&d);
+        }
+        add(dir_or_root(&d));
+    }
+    let inc: std::collections::BTreeSet<String> = rels.iter().map(|r| dirname(r)).filter(|d| basename(d) == "include").collect();
+    (py, inc.into_iter().collect())
+}
+
+/// `index.contains(c)`, recorded.
+fn has(index: &HashSet<String>, c: &str) -> bool {
+    probe(c);
+    index.contains(c)
+}
+
 fn resolve_js_path(norm: &str, index: &HashSet<String>) -> Option<String> {
     for ext in JS_EXTS {
         let c = format!("{norm}{ext}");
-        if index.contains(&c) {
+        if has(index, &c) {
             return Some(c);
         }
     }
     for f in JS_INDEXES {
         let cand = if norm.is_empty() { f.to_string() } else { format!("{norm}/{f}") };
-        if index.contains(&cand) {
+        if has(index, &cand) {
             return Some(cand);
         }
     }
@@ -175,7 +264,7 @@ fn resolve_js_path(norm: &str, index: &HashSet<String>) -> Option<String> {
         if let Some(stem) = norm.strip_suffix(js) {
             for t in ts {
                 let c = format!("{stem}{t}");
-                if index.contains(&c) {
+                if has(index, &c) {
                     return Some(c);
                 }
             }
@@ -338,10 +427,10 @@ fn resolve_ts_paths(spec: &str, file_dir: &str, ts: &HashMap<String, Tsconfig>, 
 
 const CONFIG_BASENAMES: [&str; 6] = ["tsconfig.json", "go.mod", "Cargo.toml", "pyproject.toml", "setup.py", "composer.json"];
 
-fn go_module_name(text: &str) -> Option<String> {
+pub fn go_module_name(text: &str) -> Option<String> {
     re!(r"(?m)^\s*module\s+(\S+)").captures(text).map(|m| m[1].to_string())
 }
-fn has_project_table(text: &str) -> bool {
+pub fn has_project_table(text: &str) -> bool {
     re!(r"(?m)^\s*\[(project|tool\.poetry|build-system)\]").is_match(text)
 }
 
@@ -381,10 +470,32 @@ fn push_unique(v: &mut Vec<String>, s: String) {
     }
 }
 
+/// The names a Python file puts directly under a root, for each root above it.
+pub fn py_first_names(rel: &str, is_root: &dyn Fn(&str) -> bool) -> Vec<String> {
+    if !rel.ends_with(".py") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (start, dir) in std::iter::once((0, "")).chain(rel.match_indices('/').map(|(i, _)| (i + 1, &rel[..i]))) {
+        if is_root(dir) {
+            let name = rel[start..].split('/').next().unwrap_or("");
+            out.push(name.strip_suffix(".py").unwrap_or(name).to_string());
+        }
+    }
+    out
+}
+fn py_first(files: &[FileRow], roots: &[String]) -> HashSet<String> {
+    let roots: HashSet<&str> = roots.iter().map(String::as_str).collect();
+    files.iter().flat_map(|f| py_first_names(&f.rel, &|d| roots.contains(d))).collect()
+}
+
 struct Configs {
     tsconfigs: HashMap<String, Tsconfig>,
     go_modules: Vec<GoModule>,
     py_roots: Vec<String>,
+    /// the names directly under a Python root (modules, package directories): an absolute import whose first
+    /// name is none of them resolves nowhere
+    py_first: HashSet<String>,
     php_roots: Vec<PhpRoot>,
     java: JavaIndex,
     csharp: CsharpIndex,
@@ -461,11 +572,11 @@ fn py_dotted_to_path(root: &str, parts: &[String]) -> String {
 fn resolve_py_module(root: &str, parts: &[String], index: &HashSet<String>) -> Option<String> {
     if parts.is_empty() {
         let c = if root.is_empty() { "__init__.py".to_string() } else { format!("{root}/__init__.py") };
-        return index.contains(&c).then_some(c);
+        return has(index, &c).then_some(c);
     }
     let base = py_dotted_to_path(root, parts);
     for c in [format!("{base}.py"), format!("{base}/__init__.py")] {
-        if index.contains(&c) {
+        if has(index, &c) {
             return Some(c);
         }
     }
@@ -550,6 +661,7 @@ fn resolve_go_import(spec: &str, mods: &[GoModule], files: &[FileRow]) -> Vec<St
         format!("{}/{rest}", best.dir)
     };
     let want = if dir.is_empty() { ".".to_string() } else { dir };
+    probe(&format!("dir:{want}"));
     let mut seen = HashSet::new();
     files
         .iter()
@@ -614,6 +726,59 @@ fn build_rust_module_tree(crate_: &RustCrate, by_rel: &HashMap<&str, &FileRow>, 
     RustTree { file_to_path, path_to_file }
 }
 
+fn is_rust_root(rel: &str) -> bool {
+    matches!(rel, "src/main.rs" | "src/lib.rs") || rel.ends_with("/src/main.rs") || rel.ends_with("/src/lib.rs")
+}
+
+/// What a Rust file's resolution looks at. A module `a::b` of a crate rooted in R is R/a/b.rs or R/a/b/mod.rs,
+/// reached through the `mod` lines of every module above it: so the files its own `mod` lines may be, every
+/// file that may hold it in a crate, and, for a `use`, the modules along the path.
+fn probe_rust(f: &FileRow, tree: Option<&RustTree>) {
+    if PROBES.with(|p| p.borrow().is_none()) {
+        return;
+    }
+    let module = |p: &str| {
+        probe(&format!("{p}.rs"));
+        probe(&format!("{p}/mod.rs"));
+    };
+    let under = |d: &str, n: &str| if d.is_empty() { n.to_string() } else { format!("{d}/{n}") };
+    let dir = dir_or_root(&f.rel);
+    let base = basename(&f.rel).trim_end_matches(".rs").to_string();
+    let child_dir = if base == "mod" || is_rust_root(&f.rel) { dir.clone() } else { under(&dir, &base) };
+    for name in f.imports.iter().filter(|i| i.kind.as_deref() == Some("modpath")).flat_map(|i| i.names.iter().flatten()).filter_map(|n| n.local.as_deref()) {
+        module(&under(&child_dir, name));
+    }
+    // (its own other spelling too: a.rs / a/mod.rs)
+    module(&under(&dir, &base));
+    let mut at = dir.clone();
+    let mut root: Option<String> = None;
+    while !at.is_empty() {
+        module(&at);
+        if basename(&at) == "src" {
+            probe(&format!("{at}/lib.rs"));
+            probe(&format!("{at}/main.rs"));
+            root.get_or_insert(at.clone());
+        }
+        at = dir_or_root(&at);
+    }
+    let Some(root) = root else { return };
+    let own: Vec<String> = tree.and_then(|t| t.file_to_path.get(&f.rel)).cloned().unwrap_or_default();
+    for from in f.imports.iter().filter_map(|i| i.from.as_deref()) {
+        let segs: Vec<&str> = from.split("::").filter(|s| !s.is_empty()).collect();
+        let base: &[String] = match segs.first() {
+            Some(&"crate") => &[],
+            Some(&"self") => &own,
+            Some(&"super") => &own[..own.len().saturating_sub(1)],
+            _ => continue,
+        };
+        let mut p = root.clone();
+        for s in base.iter().map(String::as_str).chain(segs[1..].iter().copied()) {
+            p = under(&p, s);
+            module(&p);
+        }
+    }
+}
+
 fn resolve_rust_path(from_file: &str, text: &str, tree: &RustTree) -> Option<(String, Option<String>)> {
     let segs: Vec<&str> = text.split("::").filter(|s| !s.is_empty()).collect();
     let head = *segs.first()?;
@@ -653,7 +818,7 @@ fn resolve_php_fqn(fqn: &str, roots: &[PhpRoot], index: &HashSet<String>) -> Opt
     }
     let rel = rest.split('\\').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/");
     let cand = if best.dir.is_empty() { format!("{rel}.php") } else { format!("{}/{rel}.php", best.dir) };
-    index.contains(&cand).then_some(cand)
+    has(index, &cand).then_some(cand)
 }
 
 /// `a/../b` made plain; None when it leaves the workspace.
@@ -680,19 +845,19 @@ fn resolve_php_require(from_file: &str, spec: &str, index: &HashSet<String>) -> 
         return None;
     }
     let norm = inside(&format!("{}/{spec}", dir_or_root(from_file)))?;
-    let has = |n: &str| index.contains(n) || (!n.ends_with(".php") && index.contains(&format!("{n}.php")));
+    let here = |n: &str| has(index, n) || (!n.ends_with(".php") && has(index, &format!("{n}.php")));
     let mut dir = dir_or_root(from_file);
     while !dir.is_empty() {
         dir = dir_or_root(&dir);
-        if inside(&format!("{dir}/{spec}")).is_some_and(|n| n != norm && has(&n)) {
+        if inside(&format!("{dir}/{spec}")).is_some_and(|n| n != norm && here(&n)) {
             return None;
         }
     }
-    if index.contains(&norm) {
+    if has(index, &norm) {
         return Some(norm);
     }
     let with = format!("{norm}.php");
-    (!norm.ends_with(".php") && index.contains(&with)).then_some(with)
+    (!norm.ends_with(".php") && has(index, &with)).then_some(with)
 }
 
 /// A path anchored at the including file (php.rs: `__DIR__/x`, `dirname(__DIR__, 2)/x`, `__FILE__x`), the
@@ -713,7 +878,7 @@ fn resolve_php_anchored(from_file: &str, spec: &str, index: &HashSet<String>) ->
         return None;
     }
     let p = inside(&format!("{}{rest}", segs[..keep].join("/")))?;
-    (!rest.ends_with('/') && index.contains(&p)).then_some(p)
+    (!rest.ends_with('/') && has(index, &p)).then_some(p)
 }
 
 // ── Java / C# ───────────────────────────────────────────────────────────
@@ -757,6 +922,12 @@ fn build_java_index(files: &[FileRow]) -> JavaIndex {
 }
 
 fn resolve_java_import(imp: &Import, from: &str, ix: &JavaIndex) -> Vec<(String, Option<String>)> {
+    probe(&format!("ty:{from}"));
+    if imp.kind.as_deref() == Some("staticimport") {
+        for (i, _) in from.match_indices('.') {
+            probe(&format!("ty:{}", &from[..i]));
+        }
+    }
     match imp.kind.as_deref() {
         Some("importstar") => ix.by_package.get(from).into_iter().flatten().map(|t| (t.clone(), None)).collect(),
         Some("staticimport") => {
@@ -797,6 +968,7 @@ fn build_csharp_index(files: &[FileRow]) -> CsharpIndex {
 }
 
 fn resolve_csharp_import(imp: &Import, from: &str, ix: &CsharpIndex) -> Vec<(String, Option<String>)> {
+    probe(&format!("ty:{from}"));
     if imp.kind.as_deref() == Some("alias") {
         let alias = imp.names.as_ref().and_then(|n| n.first()).and_then(|n| n.local.clone());
         return ix.by_fqcn.get(from).map(|f| vec![(f.clone(), alias)]).unwrap_or_default();
@@ -837,21 +1009,21 @@ fn compute_c_include_roots(files: &[FileRow], index: &HashSet<String>) -> CRoots
 
 fn resolve_c_include(from_file: &str, spec: &str, c: &CRoots, index: &HashSet<String>) -> Option<String> {
     let own = norm_join(&dir_or_root(from_file), spec);
-    if index.contains(&own) {
+    if has(index, &own) {
         return Some(own);
     }
-    if index.contains(spec) {
+    if has(index, spec) {
         return Some(spec.to_string());
     }
     let mut roots: Vec<&String> = c.proven_roots.iter().collect();
     roots.sort();
-    roots.into_iter().map(|r| norm_join(r, spec)).find(|c| index.contains(c))
+    roots.into_iter().map(|r| norm_join(r, spec)).find(|c| has(index, c))
 }
 
 fn resolve_c_sys_include(spec: &str, c: &CRoots, index: &HashSet<String>) -> Option<String> {
     let bare = spec.strip_prefix('<').unwrap_or(spec);
     let bare = bare.strip_suffix('>').unwrap_or(bare);
-    c.include_dirs.iter().map(|d| norm_join(d, bare)).find(|c| index.contains(c))
+    c.include_dirs.iter().map(|d| norm_join(d, bare)).find(|c| has(index, c))
 }
 
 // ── per-file resolution ─────────────────────────────────────────────────
@@ -883,6 +1055,7 @@ fn resolve_file(
         };
         // okjs component tag: `from` is a tag, resolved against component symbols, before language dispatch.
         if matches!(imp.kind.as_deref(), Some("component") | Some("component-tag")) {
+            probe(&format!("tag:{from}"));
             if let Some(owner) = tags.get(from) {
                 push(Some(owner.clone()), Some(from.to_string()));
             }
@@ -909,10 +1082,18 @@ fn resolve_file(
             Some("python") => {
                 if imp.kind.as_deref() == Some("modimport") {
                     let parts = split_dots(from);
-                    if let Some(found) = cfg.py_roots.iter().find_map(|r| resolve_py_module(r, &parts, index)) {
+                    if parts.first().is_some_and(|p| !cfg.py_first.contains(p)) {
+                        probe(&format!("seg:{}", parts[0]));
+                    } else if let Some(found) = cfg.py_roots.iter().find_map(|r| resolve_py_module(r, &parts, index)) {
                         push(Some(found), None);
                     }
                 } else {
+                    // an absolute import whose first name is under no root: one thing can change that
+                    let first = from.split('.').next().unwrap_or("");
+                    if !first.is_empty() && !cfg.py_first.contains(first) {
+                        probe(&format!("seg:{first}"));
+                        continue;
+                    }
                     for (to, name) in resolve_py_from_import(&f.rel, from, &imp.names, &cfg.py_roots, index) {
                         push(Some(to), name);
                     }
@@ -964,11 +1145,14 @@ fn resolve_file(
             _ => {
                 if is_relative_specifier(from) {
                     let n = norm_join(&fdir, from);
-                    let found = resolve_js_path(&n, index).or_else(|| index.contains(&n).then(|| n.clone()));
+                    let found = resolve_js_path(&n, index).or_else(|| has(index, &n).then(|| n.clone()));
                     push(found, None);
                 }
             }
         }
+    }
+    if lang == Some("rust") {
+        probe_rust(f, rust_trees.get(&f.rel).map(|t| t.as_ref()));
     }
     // Rust `mod foo;` declarations resolve structurally via the crate's module tree.
     if let Some(tree) = rust_trees.get(&f.rel) {
@@ -1044,6 +1228,7 @@ impl EdgeResolver {
         let cfg = Configs {
             tsconfigs,
             go_modules,
+            py_first: py_first(files, &py_roots),
             py_roots,
             php_roots,
             java: build_java_index(files),
@@ -1051,6 +1236,16 @@ impl EdgeResolver {
             c_roots: compute_c_include_roots(files, &index),
         };
         EdgeResolver { index, cfg, tags, rust_trees }
+    }
+
+    /// `resolve`, and every path the resolution probed (`dir:D` for a Go package directory).
+    pub fn resolve_probed(&self, f: &FileRow, files: &[FileRow]) -> (Vec<Edge>, Vec<String>) {
+        PROBES.with(|p| *p.borrow_mut() = Some(Vec::new()));
+        let edges = resolve_file(f, &self.index, &self.cfg, files, &self.tags, &self.rust_trees);
+        let mut probes = PROBES.with(|p| p.borrow_mut().take()).unwrap_or_default();
+        probes.sort();
+        probes.dedup();
+        (edges, probes)
     }
 
     /// One file's forward edges (`f` with its full imports; `files` = the rows the resolver was built from).
@@ -1144,6 +1339,7 @@ impl<A: Access> EdgeIndex<A> {
         let cfg = Configs {
             tsconfigs,
             go_modules,
+            py_first: py_first(files, &py_roots),
             py_roots,
             php_roots,
             java: build_java_index(files),

@@ -1274,7 +1274,11 @@ impl Workspace {
             f.opened = true;
             f.scanning = true;
         }
-        self.refresh_claimed(o)
+        let r = self.refresh_claimed(o)?;
+        if r["reparsed"].as_u64().unwrap_or(0) > 0 || r["removed"].as_u64().unwrap_or(0) > 0 {
+            self.relink_soon();
+        }
+        Ok(r)
     }
 
     /// The walk of a caller that already holds the `scanning` claim.
@@ -1355,10 +1359,15 @@ impl Workspace {
     /// background walk, the last flush and the flusher thread end. A host closes its okdb only after
     /// this resolved. A second close waits for the first.
     pub fn close(&self) -> Result<Value> {
+        // Before the gate waits for the calls in flight: a question settling the call graph (or the background
+        // relink step holding a gate guard) stops at its next chunk instead of running to the end.
+        self.halt_relink();
         self.gate.close(|| self.close_now()).unwrap_or(Ok(Value::Null))
     }
 
     fn close_now(&self) -> Result<Value> {
+        // The background relink has left the gate; its thread is joined. What it had not done stays pending.
+        self.stop_relink();
         // A walk a grep or glob started in the background finishes before the store is let go.
         {
             let mut f = self.scan.flags.lock().unwrap_or_else(|e| e.into_inner());

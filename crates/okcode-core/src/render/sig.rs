@@ -37,6 +37,8 @@ fn lang_of(file: &str) -> Lang {
 
 const KEYWORDS: &[&str] = &["def", "function", "function*", "func", "fn"];
 const TYPE_KINDS: &[&str] = &["class", "interface", "struct", "enum", "trait", "type", "record", "module", "namespace", "protocol", "union"];
+/// The words that declare a type (or a module): the kinds, and `mod` (Rust), `package` (Java).
+const TYPE_WORDS: &[&str] = &["class", "interface", "struct", "enum", "trait", "type", "record", "module", "namespace", "protocol", "union", "mod", "package"];
 
 /// Words the compact form leaves out: visibility that is the default, and JS/TS export forms.
 fn dropped(w: &str, lang: Lang) -> bool {
@@ -50,6 +52,11 @@ fn is_ident(c: char) -> bool {
 /// The end (byte after) of the bracket group opening at `open` (`(`, `[`, `{` or `<`), skipping string literals;
 /// None when it does not close.
 fn close_group(s: &str, open: usize) -> Option<usize> {
+    close_group_in(s, open, false)
+}
+
+/// `close_group` where a `'` opens a string only as a char literal (`'a'`, `'\n'`): Rust, where `'a` is a lifetime.
+fn close_group_in(s: &str, open: usize, rust: bool) -> Option<usize> {
     let b = s.as_bytes();
     let (o, c) = match b[open] {
         b'(' => (b'(', b')'),
@@ -62,7 +69,8 @@ fn close_group(s: &str, open: usize) -> Option<usize> {
     let mut i = open;
     while i < b.len() {
         let ch = b[i];
-        if ch == b'"' || ch == b'\'' || ch == b'`' {
+        let lifetime = rust && ch == b'\'' && !(b.get(i + 2) == Some(&b'\'') || (b.get(i + 1) == Some(&b'\\') && b[i + 2..].iter().take(8).any(|c| *c == b'\'')));
+        if (ch == b'"' || ch == b'\'' || ch == b'`') && !lifetime {
             // a string literal: to its unescaped end
             let q = ch;
             i += 1;
@@ -134,7 +142,7 @@ fn strip_attributes(mut s: &str) -> &str {
 
 /// Where `name` stands as a function's name: a whole word directly followed by its parameters, or by generics
 /// whose closing bracket is directly followed by them. The first such occurrence.
-fn fn_name_at(s: &str, name: &str) -> Option<usize> {
+fn fn_name_at(s: &str, name: &str, rust: bool) -> Option<usize> {
     let mut i = 0;
     while let Some(off) = s.get(i..)?.find(name) {
         let p = i + off;
@@ -150,7 +158,7 @@ fn fn_name_at(s: &str, name: &str) -> Option<usize> {
             return Some(p);
         }
         if t.starts_with('<') || t.starts_with('[') {
-            if let Some(e) = close_group(s, at) {
+            if let Some(e) = close_group_in(s, at, rust) {
                 if s[e..].starts_with('(') {
                     return Some(p);
                 }
@@ -169,7 +177,7 @@ fn type_name_at(s: &str, name: &str) -> Option<usize> {
         if s[..p].chars().next_back().is_some_and(is_ident) || s[i..].chars().next().is_some_and(is_ident) {
             continue;
         }
-        if s[..p].split_whitespace().next_back().is_some_and(|w| TYPE_KINDS.contains(&w)) {
+        if s[..p].split_whitespace().next_back().is_some_and(|w| TYPE_WORDS.contains(&w)) {
             return Some(p);
         }
     }
@@ -226,6 +234,62 @@ fn tail(rest: &str, lang: Lang) -> String {
     r.to_string()
 }
 
+/// A JS/TS arrow function bound to the name — `[export] const name = [async] [<T>](params)[: ret] => body`,
+/// `name: (params) =>`, `name = x =>` — as `[async] fn name<T>(params): ret` (the body goes). None when the text is
+/// not exactly that shape (a typed binding `const f: T = …` included): the caller then reads it as usual.
+fn arrow(sig: &str, name: &str, qualified: &str, member: bool) -> Option<String> {
+    let mut i = 0;
+    let p = loop {
+        let off = sig.get(i..)?.find(name)?;
+        let p = i + off;
+        i = p + name.len();
+        if !sig[..p].chars().next_back().is_some_and(is_ident) && !sig[i..].chars().next().is_some_and(is_ident) {
+            break p;
+        }
+    };
+    let prefix = words(&sig[..p]);
+    if !prefix.iter().all(|w| matches!(w.as_str(), "export" | "default" | "const" | "let" | "var" | "static" | "readonly" | "public" | "private" | "protected")) {
+        return None;
+    }
+    let after = sig[p + name.len()..].trim_start();
+    let after = if let Some(a) = after.strip_prefix('=').filter(|a| !a.starts_with('=') && !a.starts_with('>')) {
+        a
+    } else {
+        after.strip_prefix(':')?
+    }
+    .trim_start();
+    let (is_async, after) = match after.strip_prefix("async") {
+        Some(a) if a.starts_with(|c: char| c.is_whitespace() || c == '(' || c == '<') => (true, a.trim_start()),
+        _ => (false, after),
+    };
+    let (generics, after) = if after.starts_with('<') {
+        let e = close_group(after, 0)?;
+        (&after[..e], after[e..].trim_start())
+    } else {
+        ("", after)
+    };
+    let (params, after) = if after.starts_with('(') {
+        let e = close_group(after, 0)?;
+        (after[..e].to_string(), &after[e..])
+    } else {
+        // one bare parameter: `x => …`
+        let n = after.find(|c: char| !is_ident(c)).unwrap_or(after.len());
+        if n == 0 || !generics.is_empty() {
+            return None;
+        }
+        (format!("({})", &after[..n]), &after[n..])
+    };
+    let at = after.find("=>")?;
+    let between = after[..at].trim();
+    let ret = match between.strip_prefix(':') {
+        Some(r) if !r.trim().is_empty() => format!(": {}", r.trim()),
+        None if between.is_empty() => String::new(),
+        _ => return None,
+    };
+    let mods = prefix.iter().filter(|w| matches!(w.as_str(), "static" | "readonly" | "private" | "protected")).map(|w| format!("{w} ")).collect::<String>();
+    Some(format!("{mods}{}{}{qualified}{generics}{params}{ret}", if is_async { "async " } else { "" }, if member { "" } else { "fn " }))
+}
+
 /// The compact form of one definition: `fn path(params)`, `class Path(Base)`, the raw signature for others.
 /// `qualified` = the definition's path (`Class.method`), printed as given.
 pub fn clean(kind: &str, name: &str, qualified: &str, signature: &str, file: &str) -> String {
@@ -261,7 +325,18 @@ fn clean_as(kind: &str, name: &str, qualified: &str, signature: &str, file: &str
         return format!("{k} {qualified}  {raw}");
     }
     let sig = strip_attributes(raw);
-    let found = if is_fn { fn_name_at(sig, name) } else { type_name_at(sig, name) };
+    if is_type && lang == Lang::Go {
+        // Go stores `Command struct`, `PositionalArgs func(cmd *Command, args []string) error`: name first
+        if let Some(rest) = sig.strip_prefix(name).filter(|r| r.starts_with(char::is_whitespace) || r.starts_with('[')) {
+            return format!("type {qualified}{}", tail(rest, lang));
+        }
+    }
+    if is_fn && lang == Lang::Js {
+        if let Some(a) = arrow(sig, name, qualified, member) {
+            return a;
+        }
+    }
+    let found = if is_fn { fn_name_at(sig, name, lang == Lang::Rust) } else { type_name_at(sig, name) };
     let Some(at) = found else { return fallback() };
     let mut prefix = &sig[..at];
     let rest = &sig[at + name.len()..];
@@ -278,7 +353,7 @@ fn clean_as(kind: &str, name: &str, qualified: &str, signature: &str, file: &str
         // `func (r *T) M(x int) error`: the receiver is in the qualified name
         return format!("{}{qualified}{}", if member { "" } else { "fn " }, tail(rest, lang));
     }
-    let keyword = ws.iter().any(|w| if is_fn { KEYWORDS.contains(&w.as_str()) } else { TYPE_KINDS.contains(&w.as_str()) });
+    let keyword = ws.iter().any(|w| if is_fn { KEYWORDS.contains(&w.as_str()) } else { TYPE_WORDS.contains(&w.as_str()) });
     let kept: Vec<&String> = ws.iter().filter(|w| !dropped(w, lang)).collect();
     if is_fn && !keyword {
         if lang == Lang::CFamily {
@@ -357,6 +432,15 @@ mod tests {
         assert_eq!(clean("method", "get", "A.get", "get get()", "a.ts"), "get fn A.get()");
         assert_eq!(clean("method", "gen", "A.gen", "async *gen(x)", "a.ts"), "async fn* A.gen(x)");
         assert_eq!(clean("function", "gen", "gen", "export function* gen(x)", "a.js"), "fn* gen(x)");
+        // arrow functions: the body goes
+        assert_eq!(clean("function", "fetcher", "fetcher", "const fetcher = async (k: string) => createResponse(k)", "a.ts"), "async fn fetcher(k: string)");
+        assert_eq!(clean("function", "rAF", "rAF", "export const rAF = (f: (...a: any[]) => void): number => f()", "a.ts"), "fn rAF(f: (...a: any[]) => void): number");
+        assert_eq!(clean("function", "provider", "o.provider", "provider: () =>", "a.tsx"), "fn o.provider()");
+        assert_eq!(clean("function", "fetcher", "fetcher", "const fetcher = k => createResponse(k, { delay: 50 })", "a.ts"), "fn fetcher(k)");
+        assert_eq!(clean("function", "initCache", "initCache", "export const initCache = <Data = any>(provider: Cache<Data>): [Cache<Data>] => { …", "a.ts"), "fn initCache<Data = any>(provider: Cache<Data>): [Cache<Data>]");
+        assert_eq!(clean_member("function", "go", "go = async () => 1", "a.ts"), "async go()");
+        // a typed binding is not read as an arrow
+        assert_eq!(clean("function", "m", "m", "const m: Middleware = next => (k) => next(k)", "a.ts"), "function m  const m: Middleware = next => (k) => next(k)");
     }
 
     #[test]
@@ -369,6 +453,11 @@ mod tests {
         assert_eq!(clean("function", "Run", "Run", "func Run(x int) error {", "a.go"), "fn Run(x int) error");
         assert_eq!(clean("method", "Close", "Close.Close", "func (c *Close) Close() error", "a.go"), "fn Close.Close() error");
         assert_eq!(clean("method", "Set", "Set.Set", "func (s Set[T]) Set(v T) bool", "a.go"), "fn Set.Set(v T) bool");
+        assert_eq!(clean("function", "target_at", "target_at", "fn target_at<'a>(targets: &'a [T], offset: i64) -> Option<&'a T>", "a.rs"), "fn target_at<'a>(targets: &'a [T], offset: i64) -> Option<&'a T>");
+        assert_eq!(clean("function", "f", "f", "fn f(c: char) -> bool { c == ')' }", "a.rs"), "fn f(c: char) -> bool { c == ')' }");
+        assert_eq!(clean("module", "common", "common", "pub mod common;", "lib.rs"), "mod common");
+        assert_eq!(clean("type", "Command", "Command", "Command struct", "c.go"), "type Command struct");
+        assert_eq!(clean("type", "PositionalArgs", "PositionalArgs", "PositionalArgs func(cmd *Command, args []string) error", "c.go"), "type PositionalArgs func(cmd *Command, args []string) error");
     }
 
     #[test]
@@ -376,6 +465,7 @@ mod tests {
         assert_eq!(clean("method", "add", "Calc.add", "public static int add(int a, int b)", "Calc.java"), "static int Calc.add(int a, int b)");
         assert_eq!(clean("function", "add", "add", "static int add(int a, int b)", "a.c"), "static int add(int a, int b)");
         assert_eq!(clean("class", "Calc", "Calc", "public final class Calc implements Op", "Calc.java"), "final class Calc implements Op");
+        assert_eq!(clean("module", "com.google.gson", "com.google.gson", "package com.google.gson;", "A.java"), "package com.google.gson");
         assert_eq!(clean("method", "add", "Calc.add", "int Calc::add(int a)", "a.cpp"), "int Calc.add(int a)");
         assert_eq!(clean("method", "List", "C.List", "public List<Foo> List(int a)", "C.cs"), "List<Foo> C.List(int a)");
         assert_eq!(clean("method", "run", "R.run", "default void run()", "R.java"), "default void R.run()");
@@ -390,7 +480,7 @@ mod tests {
         // the name is not where the language puts it: kind, qualified name, raw signature
         assert_eq!(clean("function", "f", "m.f", "const g = (a) => a", "m.js"), "function m.f  const g = (a) => a");
         assert_eq!(clean("function", "f", "f", "", "m.js"), "function f");
-        assert_eq!(clean("method", "get", "A.get", "get = () => 1", "a.ts"), "method A.get  get = () => 1");
+        assert_eq!(clean("method", "get", "A.get", "get = () => 1", "a.ts"), "fn A.get()");
         assert_eq!(clean("method", "x", "Q.x", "Weird x(", "a.ts"), "method Q.x  Weird x(");
         // the qualified name is printed as given, whatever it holds
         assert_eq!(clean("function", "f", "a.b$c.f", "def f(x)", "m.py"), "fn a.b$c.f(x)");
@@ -408,4 +498,92 @@ mod tests {
         assert_eq!(clean_member("method", "go", "go = fn () => 1", "a.ts"), "method go  go = fn () => 1");
         assert_eq!(clean_member("method", "gen", "async *gen(x)", "a.ts"), "async *gen(x)");
     }
+
+    /// Differential over real code (opt-in; corpora are not committed): OKCODE_SIG_CORPUS=a.jsonl:b.jsonl, lines
+    /// { file, kind, name, path, signature } as scripts/dump-signatures.js writes them. Every symbol's compact
+    /// form must (i) hold its qualified name, (ii) hold the raw parameter text, or be the fallback holding the
+    /// whole raw signature, (iii) never show `:: `, `) fn ` or `fn fn`. Prints the fallback rate per language.
+    ///   OKCODE_SIG_CORPUS=… cargo test --release -p okcode-core --lib render::sig::tests::corpus -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn corpus() {
+        let Ok(list) = std::env::var("OKCODE_SIG_CORPUS") else { return };
+        let mut per: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
+        let mut bad: Vec<String> = Vec::new();
+        let mut bad_n = 0usize;
+        for f in list.split(':').filter(|f| !f.is_empty()) {
+            let text = std::fs::read_to_string(f).unwrap_or_else(|e| panic!("{f}: {e}"));
+            for line in text.lines() {
+                let v: serde_json::Value = serde_json::from_str(line).expect("json line");
+                let g = |k: &str| v[k].as_str().unwrap_or("").to_string();
+                let (file, kind, name, path, sig) = (g("file"), g("kind"), g("name"), g("path"), g("signature"));
+                let out = clean(&kind, &name, &path, &sig, &file);
+                let ext = file.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+                let is_code = matches!(kind.as_str(), "function" | "method" | "constructor" | "getter" | "setter") || TYPE_KINDS.contains(&kind.as_str());
+                let raw = sig.trim();
+                let fallback = out == format!("{kind} {path}  {raw}");
+                // OKCODE_SIG_SHOW=<ext> prints that language's fallbacks; <ext>:all every compact form
+                let show = std::env::var("OKCODE_SIG_SHOW").unwrap_or_default();
+                if is_code && fallback && show == ext {
+                    println!("FALLBACK {file} {kind} {name}: {raw:?}");
+                }
+                if show == format!("{ext}:all") {
+                    println!("SHOW {kind} {raw:?} -> {out:?}");
+                }
+                if is_code {
+                    let e = per.entry(ext).or_default();
+                    e.0 += 1;
+                    e.1 += usize::from(fallback);
+                }
+                let mut why: Vec<&str> = Vec::new();
+                if (is_code || path != name) && !out.contains(&path) {
+                    why.push("qualified name missing");
+                }
+                if is_code && !fallback {
+                    let s = strip_attributes(raw);
+                    let at = if TYPE_KINDS.contains(&kind.as_str()) { type_name_at(s, &name) } else { fn_name_at(s, &name, lang_of(&file) == Lang::Rust) };
+                    let at = if lang_of(&file) == Lang::Js && arrow(s, &name, &path, false).is_some() { None } else { at };
+                    if at.is_none() {
+                        // read another way (an arrow): its parameter group, as printed, is in the raw text
+                        let t = out.splitn(2, path.as_str()).nth(1).unwrap_or("");
+                        let t = t.trim_start_matches(|c: char| c == '<').trim_start();
+                        let g = t.find('(').and_then(|o| close_group(t, o).map(|e| &t[o..e])).unwrap_or("");
+                        if !g.is_empty() && !raw.contains(g) && !raw.contains(g.trim_start_matches('(').trim_end_matches(')')) {
+                            why.push("parameters changed");
+                        }
+                    }
+                    if let Some(at) = at {
+                        let rest = s[at + name.len()..].trim_start();
+                        // the parameters: right after the name, or after its generics
+                        let o = if rest.starts_with('<') || rest.starts_with('[') { close_group(rest, 0).filter(|e| rest[*e..].starts_with('(')) } else { Some(0).filter(|_| rest.starts_with('(')) };
+                        let params = o.and_then(|o| close_group(rest, o).map(|e| &rest[o..e]));
+                        if let Some(p) = params {
+                            if !out.contains(p) {
+                                why.push("parameters changed");
+                            }
+                        }
+                    }
+                }
+                for pat in [":: ", ") fn ", "fn fn "] {
+                    if out.contains(pat) && !raw.contains(pat) {
+                        why.push("mangled");
+                    }
+                }
+                if !why.is_empty() {
+                    bad_n += 1;
+                    if bad.len() < 40 {
+                        bad.push(format!("{}: {file} {kind} {path}: {raw:?} -> {out:?}", why.join(", ")));
+                    }
+                }
+            }
+        }
+        for (ext, (n, fb)) in &per {
+            println!("{ext:6} {n:7} code symbols, {fb:6} fallbacks ({:.1}%)", 100.0 * *fb as f64 / (*n).max(1) as f64);
+        }
+        for b in &bad {
+            println!("BAD {b}");
+        }
+        assert_eq!(bad_n, 0, "{bad_n} signatures break a rule");
+    }
 }
+

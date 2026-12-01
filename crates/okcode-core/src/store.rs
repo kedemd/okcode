@@ -1707,8 +1707,10 @@ impl Store {
         if self.ids.read().map_or(true, |g| g.loaded) {
             return;
         }
-        // one reader loads them; threads asking meanwhile (a parallel scan's) wait for it rather than read them too
-        let _one = self.ids_loading.lock().unwrap_or_else(|e| e.into_inner());
+        // one reader loads them; threads asking meanwhile (a parallel scan's) wait for it rather than read them too.
+        // Never the host's JS thread: the loader's own reads may need that very thread (attached okdb), so it
+        // reads them itself, as before.
+        let _one = (!self.db.on_js_thread()).then(|| self.ids_loading.lock().unwrap_or_else(|e| e.into_inner()));
         if self.ids.read().map_or(true, |g| g.loaded) {
             return;
         }

@@ -93,6 +93,8 @@ describe('content indexes of a fresh local store: built after the initial scan',
             // meanwhile (the readiness sampled AFTER each answer: it only ever turns true)
             const st = await a.fts();
             assert.equal(st.mode, 'full');
+            const symReady = () => a.db.fts.list('symbols', a.ws.store.envName).some((x) => x.name === 'text' && x.status === 'ready');
+            if (!symReady()) assert.equal(st.symbols.status, 'building', JSON.stringify(st));
             if (!ready(a.entry('text'))) assert.equal(st.files.status, 'building', JSON.stringify(st));
             if (!ready(a.entry('tri'))) assert.equal(st.trigram.status, 'building', JSON.stringify(st));
             const f = await a.ws.find('payload_3');
@@ -104,7 +106,12 @@ describe('content indexes of a fresh local store: built after the initial scan',
             await a.ws.sync();
             assert.ok(ready(a.entry('text')) && ready(a.entry('tri')), JSON.stringify(a.list()));
             const st2 = await a.fts();
-            assert.deepEqual([st2.files.status, st2.trigram.status], ['ready', 'ready']);
+            assert.deepEqual([st2.symbols.status, st2.files.status, st2.trigram.status], ['ready', 'ready', 'ready']);
+            // the symbol index answers (a prose word only its doc/signature holds)
+            assert.ok(symReady());
+            // (a file of this corpus parses only with at most one `filler` line: i % 30 <= 1)
+            const fh = await a.ws.find('handler_31');
+            assert.ok(fh.some((h) => h.file === 'd31/f31.js' && h.name === 'handler_31' && h.via === 'fts'), JSON.stringify(fh.slice(0, 4).map((h) => [h.file, h.name, h.via, h.score])));
             assert.ok(a.ws.store.contentTri);
             assert.ok(a.ws.store.contentCandidates('edited_token').has('d3/f3.js'), 'the edit is in the word index');
             assert.ok(a.ws.store.contentCandidates('edited_token_two').has('d5/new_file.js'), 'the new file is in the word index');

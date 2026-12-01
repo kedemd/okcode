@@ -918,7 +918,11 @@ impl Okcode {
             },
         };
         let tri = self.trigram_status(&env, o.as_ref().and_then(|o| o.opened.store.as_ref()));
-        out["fts"] = json!({ "mode": mode, "symbols": self.fts_state(SYMBOLS, &env), "files": files_fts, "trigram": tri });
+        let mut sym_fts = self.fts_state(SYMBOLS, &env);
+        if o.as_ref().and_then(|o| o.opened.store.as_ref()).is_some_and(|s| s.sym_building()) && sym_fts["status"] != "ready" {
+            sym_fts = json!({ "status": "building", "lag": Value::Null, "error": Value::Null });
+        }
+        out["fts"] = json!({ "mode": mode, "symbols": sym_fts, "files": files_fts, "trigram": tri });
 
         let store_profiles: IndexMap<String, Value> = match o.as_ref().and_then(|o| o.opened.store.as_ref()) {
             Some(s) => s.profiles()?.into_iter().map(|sp| (sp["name"].as_str().unwrap_or_default().to_string(), sp)).collect(),

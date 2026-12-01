@@ -43,14 +43,25 @@ impl Builder {
 
     /// fts.list's entry of `name` on FILES.
     pub fn entry(&self, name: &str) -> Option<Value> {
-        let l = self.db.call("fts", None, "list", vec![json!(FILES), json!(self.env)]).ok()?;
+        self.entry_of(FILES, name)
+    }
+
+    /// fts.list's entry of `name` on type `ty`.
+    pub fn entry_of(&self, ty: &str, name: &str) -> Option<Value> {
+        let l = self.db.call("fts", None, "list", vec![json!(ty), json!(self.env)]).ok()?;
         l.as_array()?.iter().find(|x| x.get("name").and_then(Value::as_str) == Some(name)).cloned()
     }
 
     /// READY (and, `tri`, a trigram index: a word index under that name answers with word semantics).
     pub fn ready(&self, name: &str) -> bool {
-        self.entry(name).is_some_and(|e| {
-            e.get("status").and_then(Value::as_str) == Some("ready") && (name != TRI_NAME || e.get("config").and_then(|c| c.get("kind")).and_then(Value::as_str) == Some("trigram"))
+        self.ready_of(FILES, name)
+    }
+
+    /// `ready` of an index of type `ty`.
+    pub fn ready_of(&self, ty: &str, name: &str) -> bool {
+        self.entry_of(ty, name).is_some_and(|e| {
+            e.get("status").and_then(Value::as_str) == Some("ready")
+                && (ty != FILES || name != TRI_NAME || e.get("config").and_then(|c| c.get("kind")).and_then(Value::as_str) == Some("trigram"))
         })
     }
 
@@ -77,9 +88,9 @@ impl Builder {
 
     /// Build what is wanted and not READY, in the background: absent → `ensure`, broken → `reset`; one some process
     /// is building (`building`) is left to it. `urgent`: a missing content index, started at once (see the module doc).
-    pub fn start(self: &Arc<Self>, wanted: Vec<(&'static str, Value)>, urgent: bool) {
+    pub fn start(self: &Arc<Self>, wanted: Vec<(&'static str, &'static str, Value)>, urgent: bool) {
         let busy = |e: &Option<Value>| e.as_ref().is_some_and(|e| e.get("building") == Some(&Value::Bool(true)));
-        let wanted: Vec<_> = wanted.into_iter().filter(|(n, _)| !self.ready(n) && !busy(&self.entry(n))).collect();
+        let wanted: Vec<_> = wanted.into_iter().filter(|(ty, n, _)| !self.ready_of(ty, n) && !busy(&self.entry_of(ty, n))).collect();
         let mut t = lock(&self.thread);
         // a finished build's handle does not block the next one
         if t.as_ref().is_some_and(|h| h.is_finished()) {
@@ -99,22 +110,22 @@ impl Builder {
                 if !urgent {
                     std::thread::sleep(START_DELAY);
                 }
-                for (name, config) in wanted {
+                for (ty, name, config) in wanted {
                     if stop() {
                         return;
                     }
-                    let e = me.entry(name);
-                    if me.ready(name) || busy(&e) {
+                    let e = me.entry_of(ty, name);
+                    if me.ready_of(ty, name) || busy(&e) {
                         continue;
                     }
                     let first = match &e {
-                        None => me.db.raw_call("fts", None, "ensure", vec![json!(FILES), json!(name), config, json!(me.env)]),
-                        Some(_) => me.db.raw_call("fts", None, "reset", vec![json!(FILES), json!(name), json!(true), json!(me.env)]),
+                        None => me.db.raw_call("fts", None, "ensure", vec![json!(ty), json!(name), config, json!(me.env)]),
+                        Some(_) => me.db.raw_call("fts", None, "reset", vec![json!(ty), json!(name), json!(true), json!(me.env)]),
                     };
                     let r = match first {
                         Ok(_) => Ok(()),
                         Err(e) if matches!(e.code.as_deref(), Some("FTS_BUILD_CONTINUE")) || crate::db::build_parked(&e) => {
-                            crate::db::drive_build_until(&me.db, FILES, name, &me.env, None, &stop)
+                            crate::db::drive_build_until(&me.db, ty, name, &me.env, None, &stop)
                         }
                         Err(e) => Err(e),
                     };

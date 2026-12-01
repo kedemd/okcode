@@ -843,6 +843,10 @@ pub struct Store {
     content_deferred: std::sync::atomic::AtomicBool,
     /// when the word index last answered READY (kept for a second, like `Builder::usable`)
     content_ready_at: Mutex<Option<std::time::Instant>>,
+    /// a fresh store whose symbol index is registered and built after the initial scan (`scan_done`)
+    sym_deferred: std::sync::atomic::AtomicBool,
+    /// when the symbol index last answered READY
+    sym_ready_at: Mutex<Option<std::time::Instant>>,
     /// containsQuery threw INVALID_FTS / NOT_FOUND once: logged, not asked again
     cq_failed: std::sync::atomic::AtomicBool,
     /// `db.role.processors !== false`: this process drains derived work (FTS, embeddings)
@@ -867,6 +871,11 @@ struct Attempt {
 
 fn fts_config(fields: &[&str]) -> Value {
     json!({ "fields": fields, "tokenizer": { "stopwords": STOPWORDS } })
+}
+
+/// The symbol index: name, path, doc and signature.
+fn sym_fts_config() -> Value {
+    fts_config(&["name", "path", "doc", "signature"])
 }
 
 fn shape(c: Option<&Value>) -> String {
@@ -1167,7 +1176,16 @@ impl Store {
         let role = Role { processors: role.get("processors") != Some(&Value::Bool(false)), engines: role.get("engines") != Some(&Value::Bool(false)) };
         let (drains, creates) = (role.processors, role.engines);
         // ── full text ───────────────────────────────────────────
-        let fts = ensure_fts(&db, &env_name, SYMBOLS, &fts_config(&["name", "path", "doc", "signature"]), drains, &log);
+        // A fresh store over the native local filesystem builds its symbol index after the initial scan too (as the
+        // content indexes below): updated file by file it commits after every batch of the scan.
+        let early_caps = fts_caps(&db);
+        let sym_deferred = !has_files
+            && opts.defer_content
+            && access.local()
+            && drains
+            && early_caps.is_some_and(|c| c.parks)
+            && builder.entry_of(SYMBOLS, FTS_NAME).is_none();
+        let fts = sym_deferred || ensure_fts(&db, &env_name, SYMBOLS, &sym_fts_config(), drains, &log);
         crate::trace_mark("store: symbol fts");
         // `fts: 'symbols'` drops the full-text index over file CONTENT; 'full' builds it if absent.
         // Flipping the option on a workspace that already has one takes effect on this very open.
@@ -1183,7 +1201,7 @@ impl Store {
         };
         // Builds park (okdb `buildParks`) and this process drains: the content indexes can be built in the background.
         // Only then: an earlier okdb would re-read every file per pending read.
-        let caps = if content_fts { fts_caps(&db) } else { None };
+        let caps = if content_fts { early_caps } else { None };
         let background = drains && caps.is_some_and(|c| c.detail && c.parks);
         // A fresh store over the native local filesystem: neither content index during the initial scan, both built
         // after it in one go (`scan_done`). A remote facade keeps the live path (its reads are what a build costs).
@@ -1227,9 +1245,9 @@ impl Store {
             ensure_fts_named(&db, &env_name, FILES, TRI_NAME, &tri_config(), false, &log);
         }
         if content_fts && background && !deferred {
-            let mut wanted = vec![(FTS_NAME, fts_config(&["rel", CONTENT]))];
+            let mut wanted = vec![(FILES, FTS_NAME, fts_config(&["rel", CONTENT]))];
             if tri_supported {
-                wanted.push((TRI_NAME, tri_config()));
+                wanted.push((FILES, TRI_NAME, tri_config()));
             }
             builder.start(wanted, urgent);
         }
@@ -1248,6 +1266,8 @@ impl Store {
             builder,
             content_deferred: std::sync::atomic::AtomicBool::new(deferred),
             content_ready_at: Mutex::new(None),
+            sym_deferred: std::sync::atomic::AtomicBool::new(sym_deferred),
+            sym_ready_at: Mutex::new(None),
             cq_failed: std::sync::atomic::AtomicBool::new(false),
             drains,
             creates,
@@ -1294,15 +1314,43 @@ impl Store {
     /// content indexes now, built in the background at once (an explicit sync or flush waits for it).
     pub fn scan_done(&self) {
         use std::sync::atomic::Ordering;
-        if !self.content_deferred.load(Ordering::SeqCst) {
+        let (sym, content) = (self.sym_deferred.load(Ordering::SeqCst), self.content_deferred.load(Ordering::SeqCst));
+        if !sym && !content {
             return;
         }
-        let mut wanted = vec![(FTS_NAME, fts_config(&["rel", CONTENT]))];
-        if self.tri_supported {
-            wanted.push((TRI_NAME, tri_config()));
+        // the symbol index first: find() asks it before the file text
+        let mut wanted = Vec::new();
+        if sym {
+            wanted.push((SYMBOLS, FTS_NAME, sym_fts_config()));
+        }
+        if content {
+            wanted.push((FILES, FTS_NAME, fts_config(&["rel", CONTENT])));
+            if self.tri_supported {
+                wanted.push((FILES, TRI_NAME, tri_config()));
+            }
         }
         self.builder.start(wanted, true);
+        self.sym_deferred.store(false, Ordering::SeqCst);
         self.content_deferred.store(false, Ordering::SeqCst);
+    }
+
+    /// The symbol index is wanted and READY (a true answer kept for a second, as `content_ready`).
+    pub fn sym_ready(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        if !self.fts || self.sym_deferred.load(Ordering::SeqCst) {
+            return false;
+        }
+        if self.sym_ready_at.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1)) {
+            return true;
+        }
+        let ok = self.builder.ready_of(SYMBOLS, FTS_NAME);
+        *self.sym_ready_at.lock().unwrap_or_else(|e| e.into_inner()) = ok.then(std::time::Instant::now);
+        ok
+    }
+
+    /// The symbol index is wanted and not there yet: deferred until the initial scan, or being built by us.
+    pub fn sym_building(&self) -> bool {
+        self.fts && (self.sym_deferred.load(std::sync::atomic::Ordering::SeqCst) || (self.builder.active() && !self.sym_ready()))
     }
 
     /// The content (word) index is wanted and READY: find and ask may use its eye. A true answer is kept for a second
@@ -1329,8 +1377,13 @@ impl Store {
     /// (an explicit sync or flush: read-your-writes; a write during the build may still be pending to them).
     pub fn wait_content(&self) {
         self.builder.wait();
-        if self.drains && self.content_fts && !self.db.on_js_thread() {
-            let _ = self.db.call("fts", None, "flush", vec![json!(FILES), json!(self.env_name)]);
+        if self.drains && !self.db.on_js_thread() {
+            if self.fts {
+                let _ = self.db.call("fts", None, "flush", vec![json!(SYMBOLS), json!(self.env_name)]);
+            }
+            if self.content_fts {
+                let _ = self.db.call("fts", None, "flush", vec![json!(FILES), json!(self.env_name)]);
+            }
         }
     }
 
@@ -2742,7 +2795,7 @@ impl Store {
     /// search(query, limit = 20, mode = 'and') → symbol rows with `relevance`; None = FTS unavailable.
     /// The MODE is the caller's, deliberately: the fallback belongs to whoever can see both answers.
     pub fn search_opt(&self, query: &str, limit: usize, mode: &str) -> Option<Vec<Value>> {
-        if !self.fts {
+        if !self.sym_ready() {
             return None;
         }
         let docs = self.db.call("fts", None, "ftsQuery", vec![json!(SYMBOLS), json!(FTS_NAME), json!(query), json!({}), Self::search_opts(limit, mode), json!(self.env_name)]).ok()?;

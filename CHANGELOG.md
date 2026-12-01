@@ -19,8 +19,9 @@ created outside okcode are seen without a sync, and the first call-graph query a
   held for up to 0.2 s (django) and 0.9 s (vscode, 400 MB) by single okdb steps of the build. The store grew by
   15 MB (django), 106 MB (vscode) and 144 MB (400 MB of text).
 - A build needs a process that stays: a short CLI command never starts one; `okcode sync` waits for it.
-- A fresh store over the native `localFs` builds its content indexes (word and `tri`) after the initial scan, in one
-  bulk build, instead of updating them file by file during it; a missing word index over existing rows is built the
+- A fresh store over the native `localFs` builds its full-text indexes (symbols, word and `tri`) after the initial
+  scan, in one bulk build, instead of updating them file by file during it (the symbol index too since a later
+  commit: django fdatasyncs 840 -> 438); a missing word index over existing rows is built the
   same way in the background instead of at the open. `sync()` / `flush()` wait for the build (read-your-writes); a
   CLI command on a fresh store waits for it before it answers. Meanwhile grep scans, `find` / `ask` mark `contentEyeSkipped` with
   `contentIndex: 'building'`, and `status()` says `building`. Remote facades keep the live path. django, fresh

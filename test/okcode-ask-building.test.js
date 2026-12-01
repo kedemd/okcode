@@ -60,13 +60,16 @@ describe('ask() while the vectors are still building', () => {
 
             const early = await ws.ask({ text: 'add two numbers', vector, identity }, { limit: 5 });
             assert.ok(early.vectorsBuilding, 'an ask before the vectors exist is marked');
-            assert.equal(early.vectorsBuilding.done, 0);
-            assert.ok(early.vectorsBuilding.pending > 0, JSON.stringify(early.vectorsBuilding));
+            // 6 files: the 4 with chunks wait on the gate; the 2 with nothing to embed are done whenever okdb's indexer
+            // reaches them (which batch they land in depends on the commit stream), so `done` is 0..2
+            const vb = early.vectorsBuilding;
+            assert.equal(vb.done + vb.pending, 6, JSON.stringify(vb));
+            assert.ok(vb.pending >= 4 && vb.done <= 2, JSON.stringify(vb));
             assert.ok(early.every((h) => h.via !== 'vector'), 'no vector hits yet');
 
             const tools = createTools({ workspace: async () => ws, workspaces: () => [{ id: 'app', root }] });
             const text = await tools.render('code_ask', { question: 'add two numbers', vector, identity });
-            assert.match(text, /meaning is still being indexed \(0 of \d+ files embedded\)/);
+            assert.match(text, new RegExp(`meaning is still being indexed \\(${vb.done} of \\d+ files embedded\\)`));
 
             open();
             await ws.store.settle();

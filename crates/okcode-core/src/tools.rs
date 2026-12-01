@@ -1203,6 +1203,9 @@ impl<'a> Cx<'a> {
         if list(&r, "files").is_empty() {
             return Ok(format!("no changes since {}", sg(&r, "since")));
         }
+        if let Some(text) = render::impact_changes(&r, &self.view(a)) {
+            return Ok(text);
+        }
         let mut lines = vec![format!("changes since {}: {} file(s), {} symbol(s) changed", sg(&r, "since"), list(&r, "files").len(), changed.len())];
         for c in changed {
             lines.push(format!("  {}  {}", sg(c, "symbol"), sg(c, "lines")));

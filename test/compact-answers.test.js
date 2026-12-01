@@ -161,6 +161,14 @@ describe('compact answers (golden files)', () => {
         assert.match(t, /\n\[not shown: 102 \? sites; this workspace lists only the first 8, no further page\]$/);
     });
 
+    it('impact of the changes answers compactly too (one list, tests, docs)', async () => {
+        const diff = '--- a/lib/util.ts\n+++ b/lib/util.ts\n@@ -2 +2 @@\n-x\n+  return x + 1;\n';
+        const own = { ...ws, impact: (o = {}) => ws.impact({ ...o, diff }) };
+        const t = createTools({ workspace: async () => own, workspaces: () => [{ id: 'compact', root }] });
+        golden('impact-changes.tool', `${await t.render('code_impact', {})}\n`);
+        assert.match(await t.render('code_impact', { full: true }), /^changes since HEAD: 1 file\(s\), 1 symbol\(s\) changed/);
+    });
+
     it('every cut answer has its bracketed line and a header with its rows', async () => {
         const answers = [
             cli(['callers', 'Hub.hit', '--names']), cli(['callers', 'Hub.hit', '--names', '--offset', '100']), cli(['impact', 'Hub.hit', '--names', '--limit', '5']),

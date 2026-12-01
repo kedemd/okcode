@@ -81,6 +81,12 @@ pub fn impact_symbol(r: &Value, v: &View) -> String {
     }
 }
 
+/// impact of the current changes (no symbol), compact: an ok result with changed files (None: the full form
+/// is the surface's own, unchanged code).
+pub fn impact_changes(r: &Value, v: &View) -> Option<String> {
+    (!v.full).then(|| calls::impact_changes(r, v))
+}
+
 /// find (definitions), CLI: a non-empty result.
 pub fn find_cli(hits: &Value, q: &str, v: &View) -> String {
     if !v.full {

@@ -277,3 +277,63 @@ pub fn impact_symbol(r: &Value, v: &View) -> String {
     }
     out.join("\n")
 }
+
+/// impact of the current changes (no symbol): compact. An ok result with changed files.
+pub fn impact_changes(r: &Value, v: &View) -> String {
+    let un = get(r, "uniqueName");
+    let bound = caller_units(list(r, "impacted"), Tag::Bound);
+    let uniq = caller_units(list(un, "impacted"), Tag::Unique);
+    let (bn, un_n) = (bound.len(), uniq.len());
+    let mut levels: Vec<(u64, usize)> = Vec::new();
+    for u in &bound {
+        match levels.iter_mut().find(|(d, _)| *d == u.depth) {
+            Some((_, n)) => *n += 1,
+            None => levels.push((u.depth, 1)),
+        }
+    }
+    levels.sort();
+    let mut units = bound;
+    units.extend(uniq);
+    let (body, range) = list_lines(&units, v, budget(v), "", 0, false);
+    let mut parts = Vec::new();
+    if bn > 0 {
+        let l: Vec<String> = levels.iter().map(|(d, n)| format!("d{d} {n}")).collect();
+        parts.push(format!("{bn}{} bound caller(s){}", plus(r, "capped"), if l.len() > 1 { format!(" ({})", l.join(", ")) } else { String::new() }));
+    }
+    if un_n > 0 {
+        parts.push(format!("{un_n}{} ~ caller(s)", plus(un, "capped")));
+    }
+    let changed = list(r, "changed");
+    let mut out = vec![format!(
+        "impact of the changes since {} (depth {}): {} file(s), {} symbol(s) changed; {}{}",
+        sg(r, "since"),
+        sg(r, "depth"),
+        list(r, "files").len(),
+        changed.len(),
+        if parts.is_empty() { "no callers found".to_string() } else { parts.join(", ") },
+        rows_note(range),
+    )];
+    if !changed.is_empty() {
+        let mut c = changed.iter().take(20).map(|x| format!("{} {}", sg(x, "symbol"), sg(x, "lines"))).collect::<Vec<_>>().join(", ");
+        if changed.len() > 20 {
+            c += &format!(" {}", more_tail(v, (changed.len() - 20) as u64, true));
+        }
+        out.push(format!("changed: {c}"));
+    }
+    out.extend(body);
+    let tests = list(r, "tests");
+    out.push(format!("tests (bound): {}", if tests.is_empty() { "none".to_string() } else { joined(v, tests, tests.len() as u64) }));
+    let ut = list(un, "tests");
+    if !ut.is_empty() {
+        out.push(format!("tests (~): {}", joined(v, ut, ut.len() as u64)));
+    }
+    let docs = list(r, "docs");
+    if !docs.is_empty() {
+        let mut d = docs.iter().take(20).map(|d| format!("{}:{}", sg(d, "file"), sg(d, "line"))).collect::<Vec<_>>().join(", ");
+        if docs.len() > 20 {
+            d += &format!(" {}", more_tail(v, (docs.len() - 20) as u64, true));
+        }
+        out.push(format!("docs to update ({} file(s)): {d}", list(r, "docFiles").len()));
+    }
+    out.join("\n")
+}

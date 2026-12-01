@@ -730,6 +730,10 @@ pub fn impact(w: &Ws) -> R {
         out(&format!("no changes since {}", u(&r, "since")));
         return Ok(());
     }
+    if let Some(text) = render::impact_changes(&r, &w.view()) {
+        out(&text);
+        return Ok(());
+    }
     out(&format!("\nchanges since {}: {} file(s), {} symbol(s)\n", u(&r, "since"), files.len(), changed.len()));
     for c in &changed {
         out(&format!("  {}  {}  ({})", u(c, "symbol"), u(c, "lines"), u(c, "kind")));

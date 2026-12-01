@@ -1,0 +1,9 @@
+impact of the changes since HEAD (depth 2): 1 file(s), 1 symbol(s) changed; 3 bound caller(s) (d1 1, d2 2)
+changed: lib/util.ts#helper 1-3
+app/main.ts
+  6 run
+  12 other d2
+tests/main.test.ts
+  2 testRun d2
+tests (bound): tests/main.test.ts
+docs to update (1 file(s)): README.md:3

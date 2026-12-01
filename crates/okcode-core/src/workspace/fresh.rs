@@ -58,6 +58,15 @@ pub struct FreshState {
     paths: Mutex<Option<(u64, Arc<Vec<String>>)>>,
 }
 
+/// When the calls of this process arrived, if its host says so (the CLI: its one command arrived when the process
+/// started, so the walk of its own open is a check that began after the call). None: each call arrives when made.
+static ARRIVAL: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// The host's calls all arrived at `t` (a one-command process: see `ARRIVAL`).
+pub fn set_call_arrival(t: Instant) {
+    let _ = ARRIVAL.set(t);
+}
+
 thread_local! {
     /// this thread's current call was preceded by a good check that began after it arrived:
     /// (workspace, write epoch). Within it the call's own stats are that check's.
@@ -162,7 +171,7 @@ impl Workspace {
         if !self.fresh_on() || self.opts.trust_fresh || !lock(&self.fresh.tree).valid {
             return None; // the open walks; a cold grep must not wait for it
         }
-        let arrived = Instant::now();
+        let arrived = ARRIVAL.get().copied().unwrap_or_else(Instant::now);
         let since = arrived.checked_sub(window).unwrap_or(arrived);
         let begun;
         {

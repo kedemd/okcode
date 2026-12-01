@@ -374,16 +374,18 @@ for (const fac of FACADES) {
         });
 
         it('containsQuery: one needle tree per grep (shapes, word conjuncts), same answers as a scan', async () => {
-            const { ws, write, st } = await setup({ options: { trustFresh: true } });
+            // trigramAndMin 0: every answer gets its word conjuncts (by default only one of more than 64 trigram candidates)
+            const { ws, write, st } = await setup({ options: { trustFresh: true, trigramAndMin: 0 } });
             const { ws: noWord, write: writeNoWord } = await setup({ options: { trustFresh: true, trigramAnd: false } });
+            const { ws: dflt, write: writeDflt } = await setup({ options: { trustFresh: true } });
             const { ws: plain, write: writePlain } = await setup({ store: false });
             const files = {
                 'src/cq-a.ts': 'export class FooProvider {}\nfunction makeProvider() {}\n// TODO: later\n',
                 'src/cq-b.ts': 'function noop() {}\nconst Provider = 1;\n// FIXME now\n',
                 'src/cq-c.txt': 'Über alles\nüber den\nplain\n',
             };
-            for (const w of [write, writeNoWord, writePlain]) for (const [p, t] of Object.entries(files)) w(p, t);
-            for (const x of [ws, noWord, plain]) await x.refresh({ sync: true });
+            for (const w of [write, writeNoWord, writePlain, writeDflt]) for (const [p, t] of Object.entries(files)) w(p, t);
+            for (const x of [ws, noWord, plain, dflt]) await x.refresh({ sync: true });
             // OKCODE_EXPECT_TRI_QUERY=1: this okdb must take the tree path (else the shape checks would be skipped)
             if (process.env.OKCODE_EXPECT_TRI_QUERY) assert.equal(st.triQuery, true, 'okdb answers containsQuery');
             const full = { maxMatches: 100000, maxPerFile: 100000 };
@@ -409,6 +411,12 @@ for (const fac of FACADES) {
                 if (tree) assert.ok(r.candidates < 3, `${pat}: ${r.candidates} candidates`);
             }
             assert.ok(key(await ws.grep('function\\s+\\w+Provider', { ...full, regex: true })).length === 1);
+            // by default a small trigram answer is read as it is: no word conjunct (okdb would load the word index)
+            if (st.triQuery) {
+                const d = await dflt.grep('makeProvider', { ...full, caseSensitive: true, timing: true });
+                assert.deepEqual(key(d), key(await plain.grep('makeProvider', { ...full, caseSensitive: true })));
+                assert.deepEqual([d.via, d.timing.trigram.query, d.timing.trigram.word], ['trigram', 'makeProvider', null]);
+            }
             // a folding regex: `s` ~ ſ (U+017F), `k` ~ K (U+212A); the word index folds ASCII only, so needles
             // with s/k get no word conjunct (else a file whose only match is `ſet` would be dropped)
             for (const w of [write, writeNoWord, writePlain]) w('src/cq-longs.txt', 'the ſet only\nthe \u212Aelvin only\n');

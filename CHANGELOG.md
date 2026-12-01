@@ -33,6 +33,11 @@ created outside okcode are seen without a sync, and the first call-graph query a
   callers 0.21 -> 0.17 s, refs 0.26 -> 0.21 s, outline 0.22 -> 0.18 s. The open's walk counts as a freshness check
   (a lookup within `freshnessWindowMs` of it does not stat the tree again; grep and glob still check every call), and
   a reopen with an unchanged registry record writes nothing. `OKCODE_TRACE_OPEN=1` prints where an open's time goes.
+- grep (CLI, django; load ~11, so wall is inflated): 0.28-0.35 -> 0.17-0.27 s. A CLI command's own open walk is its
+  freshness check (it began after the command did), and the trigram tree is asked alone first: the word index joins
+  only for an answer of more than `trigramAndMin` (64) files, as on the path without containsQuery (a word leaf made
+  okdb load the word index, ~25 ms per process, on every grep). ripgrep: 0.04-0.09 s; the rest is the per-process
+  open (okdb load/open/close, the row load, the walk).
 - The call graph at index time. `okcode sync` brings the call graph up to date too (while the content indexes are
   built), so the first `callers` after it resolves nothing: django 0.2 s instead of 7.9 s. A long-lived process
   builds a never-built call graph in the background after its first scan (`callGraphAtScan`, default true; the CLI

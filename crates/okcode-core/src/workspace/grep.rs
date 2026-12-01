@@ -305,15 +305,13 @@ impl Workspace {
 
     /// okdb with `containsQuery`: the whole needle tree (`needles::contains_tree`) in ONE call, okdb
     /// intersecting / uniting and stopping an AND at `stop_at` candidates. Word conjuncts (`trigram_and`)
-    /// only where `needles::word_ok` (ASCII folding is enough for the match). None = scan.
+    /// only where `needles::word_ok` (ASCII folding is enough for the match), and only when the trigram tree alone
+    /// answers with more than `trigram_and_min` candidates (as in `trigram_narrow`: a word leaf makes okdb load the
+    /// word index, ~25 ms on django the first time, more than reading a small answer costs). None = scan.
     fn trigram_tree(&self, store: &crate::store::Store, matcher: &Matcher) -> Option<(HashSet<String>, &'static str)> {
-        // files the word index may have missed (before and after the answer: `word_unread`): added to one it took part in
-        let missed = if self.opts.trigram_and { store.word_unread() } else { None };
-        let word = missed.is_some();
         let lit = matcher.literal.is_some();
         let folds = okcode_analysis::grep::regex_folds(&matcher.source, matcher.ignore_case);
         let alts = super::needles::required_runs(matcher.literal.as_deref(), &matcher.source);
-        let tree = alts.as_ref().and_then(|a| super::needles::contains_tree(a, &|n: &str| word && super::needles::word_ok(n, lit, folds)));
         // okdb stops narrowing an AND at `stopAt` candidates. On the local filesystem a candidate costs
         // a cheap read, so a few more okdb steps are not worth it past 64; behind any other facade
         // (shell / ssh / docker / a JS facade such as brain) every candidate is fetched over a transport:
@@ -321,36 +319,61 @@ impl Workspace {
         // local facade) and "memory" (lib/access/fn.js, in-process) are local; "shell" and any custom
         // JS facade kind are not.
         let stop_at = if matches!(self.access.kind(), "localFs" | "memory") { 64 } else { 8 };
-        let got = tree.as_ref().and_then(|t| store.trigram_query(t, stop_at));
-        let (nk, nu, np) = got.as_ref().map_or((0, 0, 0), |g| (g.keys.len(), g.unvouched.len(), g.pending.len()));
-        // `word`: how many word-index conjuncts the tree carries (null: none)
+        // `word`: how many word-index conjuncts a tree carries
         fn lits(t: &Value) -> usize {
             if t.get("lit").is_some() {
                 return 1;
             }
             ["and", "or"].iter().filter_map(|k| t.get(*k).and_then(Value::as_array)).flatten().map(lits).sum()
         }
-        let n = tree.as_ref().map_or(0, lits);
-        let word_leaves = if n > 0 { json!(n) } else { Value::Null };
-        // With word leaves in the tree okdb may have answered from the word index alone (a trigram index that
-        // cannot answer makes its leaves unknown, and an AND drops those): say `trigram` only if it took part.
-        // Needles of 3+ chars are answerable by any working index, so one absent literal tells; a 2-char one may be
-        // too common, so the tree is asked again without word leaves.
-        let used = got.is_some()
-            && (n == 0
-                || match alts.as_ref() {
-                    Some(a) if a.iter().all(|alt| alt.iter().any(|s| s.chars().count() >= 3)) => store.trigram_candidates("\u{1}okcode-probe").is_some(),
-                    Some(a) => super::needles::contains_tree(a, &|_: &str| false).and_then(|t| store.trigram_query(&t, stop_at)).is_some(),
-                    None => false,
-                });
-        *self.grep.last_tri.lock().unwrap_or_else(|e| e.into_inner()) = Some(
-            json!({ "query": tree, "keys": nk, "unvouched": nu, "pending": np, "word": word_leaves, "answered": got.is_some(), "used": used }),
-        );
-        let mut unread = missed.filter(|_| n > 0).unwrap_or_default();
-        if n > 0 && got.is_some() {
-            unread.extend(store.word_unread()?); // (too many only just now: not narrowed, this once)
+        let record = |tree: &Option<Value>, got: &Option<crate::store::TriCandidates>, n: usize, used: bool| {
+            let (nk, nu, np) = got.as_ref().map_or((0, 0, 0), |g| (g.keys.len(), g.unvouched.len(), g.pending.len()));
+            let word_leaves = if n > 0 { json!(n) } else { Value::Null };
+            *self.grep.last_tri.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(json!({ "query": tree, "keys": nk, "unvouched": nu, "pending": np, "word": word_leaves, "answered": got.is_some(), "used": used }));
+        };
+        let keys_of = |g: crate::store::TriCandidates| -> HashSet<String> { g.keys.into_iter().chain(g.unvouched).chain(g.pending).collect() };
+        // 1. the trigram leaves alone
+        let tri_tree = alts.as_ref().and_then(|a| super::needles::contains_tree(a, &|_: &str| false));
+        let tri_got = tri_tree.as_ref().and_then(|t| store.trigram_query(t, stop_at));
+        let word_wanted = |n: usize| self.opts.trigram_and && n > self.opts.trigram_and_min;
+        if let Some(g) = tri_got.as_ref().filter(|g| !word_wanted(g.keys.len() + g.unvouched.len() + g.pending.len())) {
+            let _ = g;
+            record(&tri_tree, &tri_got, 0, true);
+            return tri_got.map(|g| (keys_of(g), "trigram"));
         }
-        got.map(|g| (g.keys.into_iter().chain(g.unvouched).chain(g.pending).chain(unread).collect(), if used { "trigram" } else { "index" }))
+        // 2. with word conjuncts: a large trigram answer narrowed, or no trigram answer (the word index may answer alone)
+        // files the word index may have missed (before and after the answer: `word_unread`): added to one it took part in
+        let missed = if self.opts.trigram_and { store.word_unread() } else { None };
+        let word = missed.is_some();
+        let tree = alts.as_ref().and_then(|a| super::needles::contains_tree(a, &|n: &str| word && super::needles::word_ok(n, lit, folds)));
+        let n = tree.as_ref().map_or(0, lits);
+        if n == 0 {
+            // no word leaf can be added: the trigram answer (or none) as it is
+            record(&tri_tree, &tri_got, 0, tri_got.is_some());
+            return tri_got.map(|g| (keys_of(g), "trigram"));
+        }
+        let got = tree.as_ref().and_then(|t| store.trigram_query(t, stop_at));
+        let Some(got) = got else {
+            // the word leaves made it unanswerable: the trigram answer stands
+            record(&tri_tree, &tri_got, 0, tri_got.is_some());
+            return tri_got.map(|g| (keys_of(g), "trigram"));
+        };
+        // With word leaves in the tree okdb may have answered from the word index alone (a trigram index that
+        // cannot answer makes its leaves unknown, and an AND drops those): `trigram` only if it took part — it did when
+        // it answered alone above; otherwise as before (needles of 3+ chars are answerable by any working index, so
+        // one absent literal tells; a 2-char one may be too common, so the tree is asked again without word leaves).
+        let used = tri_got.is_some()
+            || match alts.as_ref() {
+                Some(a) if a.iter().all(|alt| alt.iter().any(|s| s.chars().count() >= 3)) => store.trigram_candidates("\u{1}okcode-probe").is_some(),
+                Some(a) => super::needles::contains_tree(a, &|_: &str| false).and_then(|t| store.trigram_query(&t, stop_at)).is_some(),
+                None => false,
+            };
+        let got = Some(got);
+        record(&tree, &got, n, used);
+        let mut unread = missed.unwrap_or_default();
+        unread.extend(store.word_unread()?); // (too many only just now: not narrowed, this once)
+        got.map(|g| (keys_of(g).into_iter().chain(unread).collect(), if used { "trigram" } else { "index" }))
     }
 
     /// grepTexts(rels, ready) → the text of each readable rel. Ready: verified first, then served

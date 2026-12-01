@@ -270,15 +270,17 @@ struct Grammar {
 impl Grammar {
     /// The tags and imports queries, compiled once per process when first run (Python's are not run:
     /// pytags.rs) and shared by every parse thread.
-    fn queries(&self) -> Result<&'static (Query, Option<Query>), String> {
-        static QUERIES: [OnceLock<Result<(Query, Option<Query>), String>>; 2 * LANGUAGE_COUNT] = [const { OnceLock::new() }; 2 * LANGUAGE_COUNT];
+    fn queries(&self) -> Result<&'static (Query, usize), String> {
+        static QUERIES: [OnceLock<Result<(Query, usize), String>>; 2 * LANGUAGE_COUNT] = [const { OnceLock::new() }; 2 * LANGUAGE_COUNT];
         let (id, lang) = (self.id, &self.lang);
         let at = LANGUAGES.iter().position(|c| c.id == id).ok_or_else(|| format!("{id}: no queries"))?;
         QUERIES[2 * at + usize::from(self.tsx)]
             .get_or_init(|| {
-                let query = Query::new(lang, &query_text_for(id, self.tsx)).map_err(|e| format!("{id} tags query: {e}"))?;
-                let import_query = Some(Query::new(lang, import_query_text_for(id)).map_err(|e| format!("{id} imports query: {e}"))?);
-                Ok((query, import_query))
+                let tags = query_text_for(id, self.tsx);
+                let text = format!("{tags}\n{}", import_query_text_for(id));
+                let query = Query::new(lang, &text).map_err(|e| format!("{id} tags/imports query: {e}"))?;
+                let split = (0..query.pattern_count()).find(|&i| query.start_byte_for_pattern(i) >= tags.len()).unwrap_or(query.pattern_count());
+                Ok((query, split))
             })
             .as_ref()
             .map_err(Clone::clone)
@@ -339,6 +341,15 @@ fn import_query_text_for(id: &str) -> &'static str {
         "c" => include_str!("../queries/c/imports.scm"),
         _ => include_str!("../queries/cpp/imports.scm"),
     }
+}
+
+/// `path`'s grammar with its tags and imports query texts: tests/queries.rs checks that the one query extract_for
+/// compiles from the two gives each one's matches.
+#[doc(hidden)]
+pub fn query_texts_for(path: &str) -> Option<(Language, String, &'static str)> {
+    let cfg = cfg_of(lang_id_for_path(path)?)?;
+    let tsx = cfg.tsx_exts.contains(&ext_of(path).as_str());
+    Some((language_for(cfg.id, tsx), query_text_for(cfg.id, tsx), import_query_text_for(cfg.id)))
 }
 
 fn grammar_for(id: &str, path: &str) -> Result<Rc<Grammar>, String> {
@@ -796,35 +807,44 @@ pub(crate) struct TagCaps<'q, 't> {
     pub docs: Vec<Node<'t>>,
 }
 
-/// The tags query's matches, in the cursor's order.
-fn query_tags<'q, 't>(query: &'q Query, root: Node<'t>, src: &[u8]) -> Vec<TagCaps<'q, 't>> {
+/// The tags and imports queries' matches (one query: patterns before `split` are the tags query's), each in the
+/// cursor's order.
+fn query_both<'q, 't>(query: &'q Query, split: usize, root: Node<'t>, src: &[u8]) -> (Vec<TagCaps<'q, 't>>, Vec<ImportCaps<'q, 't>>) {
     let names = query.capture_names();
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, root, src);
-    let mut out = Vec::new();
+    let (mut tags, mut imports) = (Vec::new(), Vec::new());
     while let Some(m) = matches.next() {
-        let mut t = TagCaps::default();
-        for c in m.captures {
-            let cn: &'q str = names[c.index as usize];
-            if let Some(k) = cn.strip_prefix("definition.") {
-                t.def = Some((k, c.node));
-            } else if cn == "name" {
-                t.name = Some(c.node);
-            } else if cn == "doc" {
-                t.docs.push(c.node);
-            } else if cn == "parent" {
-                t.parent = Some(c.node);
-            } else if let Some(k) = cn.strip_prefix("reference.") {
-                t.rf = Some((k, c.node));
-            } else if cn == "recv" {
-                t.recv = Some(c.node);
-            } else if cn == "of" {
-                t.of = Some(c.node);
-            }
+        if m.pattern_index < split {
+            tags.push(tag_caps(names, m.captures));
+        } else if let Some(i) = import_caps(names, m.captures) {
+            imports.push(i);
         }
-        out.push(t);
     }
-    out
+    (tags, imports)
+}
+
+fn tag_caps<'q, 't>(names: &[&'q str], captures: &[tree_sitter::QueryCapture<'t>]) -> TagCaps<'q, 't> {
+    let mut t = TagCaps::default();
+    for c in captures {
+        let cn: &'q str = names[c.index as usize];
+        if let Some(k) = cn.strip_prefix("definition.") {
+            t.def = Some((k, c.node));
+        } else if cn == "name" {
+            t.name = Some(c.node);
+        } else if cn == "doc" {
+            t.docs.push(c.node);
+        } else if cn == "parent" {
+            t.parent = Some(c.node);
+        } else if let Some(k) = cn.strip_prefix("reference.") {
+            t.rf = Some((k, c.node));
+        } else if cn == "recv" {
+            t.recv = Some(c.node);
+        } else if cn == "of" {
+            t.of = Some(c.node);
+        }
+    }
+    t
 }
 
 fn build_symbols(cfg: &Cfg, src: &Src, matches: Vec<TagCaps>) -> (Vec<Value>, Vec<Ref>) {
@@ -1064,37 +1084,27 @@ pub(crate) struct ImportCaps<'q, 't> {
     pub imported: Option<Node<'t>>,
 }
 
-/// The imports query's matches that have a statement, in the cursor's order.
-fn query_imports<'q, 't>(query: &'q Option<Query>, root: Node<'t>, src: &[u8]) -> Vec<ImportCaps<'q, 't>> {
-    let Some(query) = query else { return vec![] };
-    let cn = query.capture_names();
-    let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(query, root, src);
-    let mut out = Vec::new();
-    while let Some(m) = matches.next() {
-        let mut stmt: Option<(Node, &'q str)> = None;
-        let mut source: Option<Node> = None;
-        let mut local: Option<Node> = None;
-        let mut imported: Option<Node> = None;
-        for c in m.captures {
-            let name: &'q str = cn[c.index as usize];
-            let (fam, role) = match name.rfind('.') {
-                Some(d) => (&name[..d], &name[d + 1..]),
-                None => (name, name),
-            };
-            match role {
-                "stmt" => stmt = Some((c.node, fam)),
-                "source" => source = Some(c.node),
-                "name" => local = Some(c.node),
-                "importedName" => imported = Some(c.node),
-                _ => {}
-            }
-        }
-        if let Some(stmt) = stmt {
-            out.push(ImportCaps { stmt, source, local, imported });
+/// An imports match's statement and its family, `@F.source`, `@F.name`, `@F.importedName` (None: no statement).
+fn import_caps<'q, 't>(cn: &[&'q str], captures: &[tree_sitter::QueryCapture<'t>]) -> Option<ImportCaps<'q, 't>> {
+    let mut stmt: Option<(Node, &'q str)> = None;
+    let mut source: Option<Node> = None;
+    let mut local: Option<Node> = None;
+    let mut imported: Option<Node> = None;
+    for c in captures {
+        let name: &'q str = cn[c.index as usize];
+        let (fam, role) = match name.rfind('.') {
+            Some(d) => (&name[..d], &name[d + 1..]),
+            None => (name, name),
+        };
+        match role {
+            "stmt" => stmt = Some((c.node, fam)),
+            "source" => source = Some(c.node),
+            "name" => local = Some(c.node),
+            "importedName" => imported = Some(c.node),
+            _ => {}
         }
     }
-    out
+    Some(ImportCaps { stmt: stmt?, source, local, imported })
 }
 
 fn build_imports(src: &Src, matches: Vec<ImportCaps>) -> Vec<(usize, Value)> {
@@ -1148,8 +1158,8 @@ fn read_tree(id: &str, cfg: &Cfg, src: &Src, root: Node, g: &Grammar) -> Result<
         (Some(a), "python") => (crate::pytags::tags(a), crate::pytags::imports(a)),
         (Some(a), _) => (crate::phptags::tags(a, src.b), crate::phptags::imports(a)),
         (None, _) => {
-            let (tags, imports) = g.queries()?;
-            (query_tags(tags, root, src.b), query_imports(imports, root, src.b))
+            let (query, split) = g.queries()?;
+            query_both(query, *split, root, src.b)
         }
     };
     let (symbols, mut refs) = build_symbols(cfg, src, tags);

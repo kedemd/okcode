@@ -115,6 +115,14 @@ fn die_with_launcher() {
 #[cfg(not(target_os = "linux"))]
 fn die_with_launcher() {}
 
+// jemalloc for the whole process. `unprefixed_malloc_on_supported_platforms` (Cargo.toml) makes this executable export
+// malloc/free, so the okdb addon it loads allocates through jemalloc too. On a fresh django index that is about -15% CPU
+// against glibc malloc, with no change to what is stored. jemalloc built into the okdb addon instead was slower here (a
+// second allocator in the process) and needs its initial-exec TLS turned off. The Node addon (okcode.node) keeps the
+// host's malloc: there Node is the executable.
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 fn main() -> ExitCode {
     die_with_launcher();
     // bytes that are not UTF-8 become U+FFFD (as Node reads argv), never a panic

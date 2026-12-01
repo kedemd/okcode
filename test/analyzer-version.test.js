@@ -39,7 +39,10 @@ describe('analyzer version', () => {
 
         let oc = await okcode.open({ path: store });
         try {
-            await oc.addWorkspace('app', { access: localFs(root) });
+            // sync: a fresh store's content indexes are built after the open (a close before that stops the build, and
+            // the next open would read every file to build them, which is not a re-parse)
+            const ws = await oc.addWorkspace('app', { access: localFs(root) });
+            await ws.sync();
         } finally {
             await oc.close();
         }

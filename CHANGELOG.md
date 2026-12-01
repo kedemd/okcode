@@ -19,6 +19,12 @@ created outside okcode are seen without a sync, and the first call-graph query a
   surfaces live in `okcode-core` `render::`; `callers` / `impact(symbol)` take `ambiguousLimit` / `ambiguousOffset`;
   the tool schemas gain `full` (look-ups), `names` and `offset` (`code_callers`, `code_impact`), and their
   descriptions say what the compact answers hold. See UPGRADING.
+  Measured on the 44 django and WordPress questions of the ADCode comparison (CLI text, tokens = chars/4): median
+  per question 328 → 158 tokens on django (ADCode 0.2.4: 311) and 311 → 106 on WordPress (ADCode: 71); totals 13,806
+  → 6,770 and 7,567 → 2,555. Per class, django / WordPress medians: callers 142 → 75 / 166 → 106 (ADCode 107 / 71),
+  find 484 → 182 / 618 → 174 (345 / 219), outline 676 → 253 / 331 → 72 (188 / 74), refs 516 → 283 / 938 → 256
+  (167 / 251), importers 232 → 201 / 25 → 21 (468 / 13), impact 832 → 378 / 458 → 167. `--full` reproduces the old
+  text byte for byte on all 44; the JSON, and so the accuracy scores, are unchanged.
 
 - Requires `@kedem/okdb` ^3.4.1 (was ^3.3.1): its builds park (`buildParks`), so the trigram index, the deferred
   full-text builds and `containsQuery` are on by default; its faster full-text builds and cross-process wake (no

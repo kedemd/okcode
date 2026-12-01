@@ -419,6 +419,11 @@ impl DbHost {
         if self.closed.load(Ordering::SeqCst) {
             return Err(closed_error());
         }
+        // nothing to commit (every staged file bad, no removals): the bridge is not asked, as call_batch does not ask
+        // it for an empty list
+        if args.is_empty() {
+            return Ok(Vec::new());
+        }
         if !self.on_owner() && !self.handle.bridge().has_submit_batch() {
             // one request at a time (no batch submit here), as call_batch does: decoded back
             let calls = args.iter().map(|a| okcode_okdb::wire::decode(a).map_err(|e| Error::msg(format!("commit_batch: {e}")))).collect::<Result<Vec<Value>>>()?;
@@ -457,6 +462,37 @@ fn open_or_create_env(call: &dyn Fn(&str, Option<&str>, &str, Vec<Value>) -> Res
         Ok(_) => Ok(true),
         Err(e) if e.code.as_deref() == Some("ENV_NOT_FOUND") => create().map(|_| false),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod commit_batch_tests {
+    use super::*;
+
+    /// An empty `commit_batch` answers nothing and never reaches the bridge; a real one answers per commit.
+    #[test]
+    fn empty_and_real() {
+        let dir = std::env::temp_dir().join(format!("okcode-commitbatch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = match DbHost::new(&dir, DbOptions { raw: json!({ "auth": { "open": true }, "log": { "console": "off" } }) }) {
+            Ok(db) => db,
+            Err(e) => {
+                eprintln!("\n*** SKIPPED commit_batch_tests: no okdb ({e:?}) ***\n");
+                return;
+            }
+        };
+        db.open().unwrap();
+        assert!(db.commit_batch("default", Vec::new()).unwrap().is_empty());
+        db.call("env", Some("default"), "ensureType", vec![json!("t")]).unwrap();
+        let one = okcode_okdb::wire::encode(&json!([[{ "action": "put", "args": ["t", "k", { "v": 1 }] }]]));
+        let bad = okcode_okdb::wire::encode(&json!([[{ "action": "remove", "args": ["t", "absent"] }]]));
+        let got = db.commit_batch("default", vec![one, bad]).unwrap();
+        assert_eq!(got.len(), 2);
+        assert!(got[0].is_ok());
+        assert_eq!(db.call("env", Some("default"), "get", vec![json!("t"), json!("k")]).unwrap(), json!({ "v": 1 }));
+        let _ = db.close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

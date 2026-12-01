@@ -24,6 +24,17 @@ fn inline_names(v: &View, others: bool, defs: u64, defs_more: bool, sites: u64, 
     v.names || ((!others || (defs <= INLINE_MAX_DEFS && !defs_more)) && sites <= INLINE_MAX_SITES && !sites_more)
 }
 
+/// A walk that stopped at its cap: `[capped: the walk stopped at 500 callers; more: --limit 1000]` (tools
+/// `limit=1000`).
+fn cap_line(v: &View, r: &Value, un: &Value) -> Option<String> {
+    let n = [r, un].iter().filter(|g| truthy(get(g, "capped"))).filter_map(|g| get(g, "atLeast").as_u64()).max()?;
+    let more = match v.surface {
+        Surface::Cli => format!("--limit {}", n * 2),
+        Surface::Tool => format!("limit={}", n * 2),
+    };
+    Some(format!("[capped: the walk stopped at {n} callers; more: {more}]"))
+}
+
 /// `[not shown: 110 ? sites (name only; 4 definitions share the name); list them: --names]`
 fn names_line(v: &View, sites: u64, sites_more: &str, defs: &str) -> String {
     format!("[not shown: {sites}{sites_more} ? sites (name only; {}); list them: {}]", defs_phrase(defs), names_hint(v))
@@ -116,21 +127,21 @@ pub fn callers(r: &Value, v: &View) -> String {
     let count = if bs + us + ns == 0 && sites > 0 {
         "no bound call site".to_string()
     } else {
-        format!("{}{} site(s){}", bs + us + ns, if listed { plus(amb, "atLeast") } else { "" }, breakdown(&[(bs, " bound", Tag::Bound), (us, " ~", Tag::Unique), (ns, " ?", Tag::Name)]))
+        let more = (listed && truthy(get(amb, "atLeast"))) || truthy(get(r, "capped")) || truthy(get(un, "capped"));
+        format!("{}{} site(s){}", bs + us + ns, if more { "+" } else { "" }, breakdown(&[(bs, " bound", Tag::Bound), (us, " ~", Tag::Unique), (ns, " ?", Tag::Name)]))
     };
     let defs_s = format!("{defs}{}", plus(amb, "candidatesAtLeast"));
     let (body, range) = list_lines(&units, v, budget(v), &defs_s, if listed { sites } else { 0 }, listed && truthy(get(amb, "atLeast")));
     let mut out = vec![format!(
-        "callers of {targets}{}: {count}{}{}{}",
+        "callers of {targets}{}: {count}{}",
         if depth > 1 { format!(" (depth {depth})") } else { String::new() },
-        if truthy(get(r, "capped")) { format!(" [capped: ≥{} callers]", sg(r, "atLeast")) } else { String::new() },
-        if truthy(get(un, "capped")) { format!(" [~ capped: ≥{} callers]", sg(un, "atLeast")) } else { String::new() },
         rows_note(range),
     )];
     if sites > 0 && !listed {
         out.push(names_line(v, sites, plus(amb, "atLeast"), &defs_s));
     }
     out.extend(body);
+    out.extend(cap_line(v, r, un));
     // --include-ambiguous: name-only callers followed past the first hop, as a group of their own
     let no = get(r, "nameOnly");
     if n_or(no, "total", 0) > 0 {
@@ -237,6 +248,7 @@ pub fn impact_symbol(r: &Value, v: &View) -> String {
         out.push(format!("  ({} declarations taken together, lines {})", sg(r, "declarations"), lines.join(", ")));
     }
     out.extend(body);
+    out.extend(cap_line(v, r, un));
     value_lines(&mut out, get(r, "valueReferences"), v);
     overrides_lines(&mut out, r, v);
     let up = list(r, "overridden");
@@ -321,6 +333,7 @@ pub fn impact_changes(r: &Value, v: &View) -> String {
         out.push(format!("changed: {c}"));
     }
     out.extend(body);
+    out.extend(cap_line(v, r, un));
     let tests = list(r, "tests");
     out.push(format!("tests (bound): {}", if tests.is_empty() { "none".to_string() } else { joined(v, tests, tests.len() as u64) }));
     let ut = list(un, "tests");

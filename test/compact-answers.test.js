@@ -221,6 +221,17 @@ describe('compact answers (golden files)', () => {
         assert.doesNotMatch(p2, /capped/);
     });
 
+    it('a capped walk says so with + and names the call that lifts it', async () => {
+        const t = await tools.render('code_callers', { symbol: 'lib/many.ts#many', limit: 10 });
+        assert.match(t, /^callers of lib\/many\.ts#many: \d+\+ site\(s\)\n/);
+        assert.match(t, /\n\[capped: the walk stopped at 10 callers; more: limit=20\]$/);
+        const all = await tools.render('code_callers', { symbol: 'lib/many.ts#many', limit: 20 * 2 });
+        assert.doesNotMatch(all, /capped/);
+        const imp = await tools.render('code_impact', { symbol: 'lib/many.ts#many', limit: 10 });
+        assert.match(imp, /10\+ bound caller\(s\)/);
+        assert.match(imp, /\[capped: the walk stopped at 10 callers; more: limit=20\]/);
+    });
+
     it('a size cut drops ? before ~ before bound, and the offset continues it', async () => {
         const small = createTools({ workspace: async () => ws, workspaces: () => [{ id: 'compact', root }], grepMaxChars: 2000 });
         const t = await small.render('code_impact', { symbol: 'Hub.hit', names: true });

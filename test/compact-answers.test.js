@@ -149,6 +149,15 @@ describe('compact answers (golden files)', () => {
         assert.match(await tools.render('code_callers', { symbol: 'Hub.hit' }), /\(names: true lists them\)/);
     });
 
+    it('an explicit --limit sets the CLI page size (at most 500); the tools keep 100', async () => {
+        const all = cli(['callers', 'Hub.hit', '--names', '--limit', '120']);
+        assert.equal(all.split('\n').filter((l) => /^ {2}\d+ t\d+ \(x\.\)$/.test(l)).length, 110);
+        assert.doesNotMatch(all, /--offset/);
+        const small = cli(['callers', 'Hub.hit', '--names', '--limit', '7']);
+        assert.equal(small.split('\n').filter((l) => /^ {2}\d+ t\d+ \(x\.\)$/.test(l)).length, 7);
+        assert.match(small, /--offset 7/);
+    });
+
     it('a size cut drops ? before ~ before bound, and the offset continues it', async () => {
         const small = createTools({ workspace: async () => ws, workspaces: () => [{ id: 'compact', root }], grepMaxChars: 2000 });
         const t = await small.render('code_impact', { symbol: 'Hub.hit', names: true });

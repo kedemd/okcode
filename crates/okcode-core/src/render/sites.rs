@@ -5,7 +5,7 @@
 //! contiguous slice of that order: what a size cut leaves out is always `?` before `~` before bound, and the
 //! footer's offset is the position in that order. Each page is displayed merged and sorted by file and line.
 use super::js::{get, js_str, n_or, sg, truthy};
-use super::{Surface, View, LIST_LINES};
+use super::{Surface, View};
 use serde_json::Value;
 
 /// How sure a row is that it calls the definition.
@@ -119,7 +119,7 @@ pub fn names_hint(v: &View) -> &'static str {
     }
 }
 
-/// One page of the list: `units` in tier order, the page from `v.offset`, at most LIST_LINES units and
+/// One page of the list: `units` in tier order, the page from `v.offset`, at most `v.page` units and
 /// `budget` characters.
 pub struct Page {
     pub lines: Vec<String>,
@@ -136,7 +136,7 @@ pub fn page(units: &[Unit], v: &View, budget: usize, single_tag: bool, total: us
     let mut taken: Vec<&Unit> = Vec::new();
     let mut used = 0usize;
     for u in &units[start..] {
-        if taken.len() >= LIST_LINES {
+        if taken.len() >= v.page {
             break;
         }
         // at most: its own file line and its row
@@ -212,7 +212,7 @@ pub fn page(units: &[Unit], v: &View, budget: usize, single_tag: bool, total: us
         let (b, u) = (tier_end(Tag::Bound), tier_end(Tag::Unique));
         let rest = [(b.saturating_sub(end), "bound caller(s)"), (u.saturating_sub(end.max(b)), "~ caller(s)"), (total - end.max(u), "? site(s)")];
         let parts: Vec<String> = rest.iter().filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} more {w}")).collect();
-        if end < units.len() || taken.len() >= LIST_LINES {
+        if end < units.len() || taken.len() >= v.page {
             Some(format!("… {} — {}", parts.join(", "), offset_hint(v, end)))
         } else {
             // the page ran out of what was handed over, not out of room: a next page would come back empty

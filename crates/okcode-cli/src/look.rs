@@ -32,7 +32,10 @@ impl Ws<'_> {
     /// How a text answer is rendered: compact unless --full; --names lists name-only sites; --offset pages.
     pub fn view(&self) -> View {
         let n = number(self.a.flags.get("offset"));
-        View { surface: Surface::Cli, full: self.a.on("full"), names: self.a.on("names"), offset: if n.is_finite() && n > 0.0 { n as usize } else { 0 }, ..View::new(Surface::Cli) }
+        // an explicit --limit of callers / impact also sets the compact page size (at most PAGE_MAX)
+        let limit = number(self.a.flags.get("limit"));
+        let page = if limit.is_finite() && limit >= 1.0 { (limit as usize).min(render::PAGE_MAX) } else { render::LIST_LINES };
+        View { surface: Surface::Cli, full: self.a.on("full"), names: self.a.on("names"), offset: if n.is_finite() && n > 0.0 { n as usize } else { 0 }, page, ..View::new(Surface::Cli) }
     }
 }
 

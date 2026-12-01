@@ -23,6 +23,8 @@ use serde_json::Value;
 
 /// Rows a listing shows at most (the rest is counted, with the offset that continues it).
 pub const LIST_LINES: usize = 100;
+/// The most rows an explicit page size (CLI `--limit` of callers / impact) asks for.
+pub const PAGE_MAX: usize = 500;
 /// Characters a listing's rows take at most.
 pub const LIST_CHARS: usize = 24_000;
 
@@ -44,13 +46,15 @@ pub struct View {
     pub names: bool,
     /// where a paged listing resumes
     pub offset: usize,
+    /// rows of a compact callers / impact page (LIST_LINES; the CLI's explicit --limit, at most PAGE_MAX)
+    pub page: usize,
     /// the size budget of an answer (a tool's grepMaxChars)
     pub max_chars: usize,
 }
 
 impl View {
     pub fn new(surface: Surface) -> View {
-        View { surface, full: false, names: false, offset: 0, max_chars: 12_000 }
+        View { surface, full: false, names: false, offset: 0, page: LIST_LINES, max_chars: 12_000 }
     }
 }
 

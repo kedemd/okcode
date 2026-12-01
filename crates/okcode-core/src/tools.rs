@@ -851,7 +851,7 @@ impl<'a> Cx<'a> {
             Value::String(s) if s == "true" || s == "false" => s == "true",
             _ => o.verbosity == Verbosity::Full,
         };
-        View { surface: o.surface, full, names: truthy(get(a, "names")), offset: num_or_zero(get(a, "offset")).max(0.0) as usize, max_chars: o.grep_max_chars.max(2000) }
+        View { surface: o.surface, full, names: truthy(get(a, "names")), offset: num_or_zero(get(a, "offset")).max(0.0) as usize, page: render::LIST_LINES, max_chars: o.grep_max_chars.max(2000) }
     }
 
     fn root_of(&self) -> Option<String> {

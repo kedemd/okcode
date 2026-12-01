@@ -12,7 +12,7 @@ pub const INLINE_MAX_DEFS: u64 = 3;
 
 /// How many name-only sites a compact answer asks the workspace for (`ambiguousLimit`).
 pub fn ambiguous_limit(v: &View) -> usize {
-    v.offset + LIST_LINES
+    v.offset + v.page
 }
 
 fn plus(v: &Value, k: &str) -> &'static str {

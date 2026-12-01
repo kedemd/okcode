@@ -14,6 +14,16 @@ pub fn encode(v: &Value) -> Vec<u8> {
     out
 }
 
+/// An array of values, encoded in place (the same bytes as `encode(&Value::Array(items.to_vec()))`, without the copy).
+pub fn encode_array(items: &[Value]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64 * items.len().max(1));
+    enc_len(items.len(), 0x90, 0xdc, 0xdd, &mut out);
+    for x in items {
+        enc(x, &mut out);
+    }
+    out
+}
+
 fn enc(v: &Value, o: &mut Vec<u8>) {
     match v {
         Value::Null => o.push(0xc0),
@@ -701,5 +711,18 @@ mod pull_tests {
         Pull::new(&b).json_text(&mut s).unwrap();
         assert_eq!(s, r#"{"a":1,"l":[null,2]}"#);
         assert_eq!(s, serde_json::to_string(&decode(&b).unwrap()).unwrap());
+    }
+
+    #[test]
+    fn encode_array_is_encode_of_the_array() {
+        let items: Vec<serde_json::Value> = vec![
+            serde_json::json!(["env", "e", "commit", [{ "action": "put", "args": ["links", "1:0", { "kind": "call", "line": 3, "at": [[1, "x", null]] }] }]]),
+            serde_json::json!({ "$buf": "AAEC" }),
+            serde_json::json!(1.5),
+        ];
+        for n in [0usize, 1, 3] {
+            let a: Vec<serde_json::Value> = items.iter().cycle().take(n * 7).cloned().collect();
+            assert_eq!(encode_array(&a), encode(&serde_json::Value::Array(a.clone())));
+        }
     }
 }

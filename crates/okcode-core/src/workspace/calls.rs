@@ -1947,7 +1947,7 @@ impl Workspace {
             };
             batch.extend(self.doc_rows(&store, chunk, &cur)?);
             t_docs += lap();
-            store.calls_replace(&batch, &[], first_build)?;
+            store.calls_replace_owned(batch, &[], first_build)?;
             t_write += lap();
             kill_point(&mut step);
         }

@@ -1,0 +1,54 @@
+files	"README.md"	{"rel":"README.md","hash":"57F98059BCB6EEF3241F2E9E6F2B5C6B34B50A50","size":60,"mtime":1700000000,"lang":"markdown","lines":4,"parsed":false,"indexed":true,"reason":"markdown — searchable, no symbol extractor yet","analyzerVersion":null,"lossless":true}
+files	"data.bin"	{"rel":"data.bin","hash":"A9914682F2DBEBCF8C1B94C7520CA21A5D59929E","size":5,"mtime":1700000000,"lang":"other","lines":0,"parsed":false,"indexed":false,"reason":"binary or oversized — hashed, not read","analyzerVersion":null,"lossless":true}
+files	"pkg/__init__.py"	{"rel":"pkg/__init__.py","hash":"DA39A3EE5E6B4B0D3255BFEF95601890AFD80709","size":0,"mtime":1700000000,"lang":"python","lines":1,"parsed":true,"indexed":true,"reason":null,"analyzerVersion":"0.25.0:q7.1","lossless":true}
+files	"pkg/core.py"	{"rel":"pkg/core.py","hash":"A546FAB9B5A40FA2B007C1B64E8D071717D47ACD","size":196,"mtime":1700000000,"lang":"python","lines":16,"parsed":true,"indexed":true,"reason":null,"analyzerVersion":"0.25.0:q7.1","lossless":true}
+files	"pkg/util.py"	{"rel":"pkg/util.py","hash":"63151481E1D241DB42278CAECBD02A50CAF6D83C","size":48,"mtime":1700000000,"lang":"python","lines":4,"parsed":true,"indexed":true,"reason":null,"analyzerVersion":"0.25.0:q7.1","lossless":true}
+files	"src/app.ts"	{"rel":"src/app.ts","hash":"14B0E4DB7F7DED0A1D35C534B0FA95C0A8159902","size":156,"mtime":1700000000,"lang":"typescript","lines":7,"parsed":true,"indexed":true,"reason":null,"analyzerVersion":"0.23.2+tree-sitter-javascript@0.23.1:q10.1","lossless":true}
+files	"src/lib.ts"	{"rel":"src/lib.ts","hash":"B6EB4A920F3731C376ECB367D5A5BB13C0737B24","size":54,"mtime":1700000000,"lang":"typescript","lines":2,"parsed":true,"indexed":true,"reason":null,"analyzerVersion":"0.23.2+tree-sitter-javascript@0.23.1:q10.1","lossless":true}
+symbols	"4:0"	{"file":4,"name":"Thing","kind":"class","lineStart":6,"lineEnd":10,"start":57,"end":145,"path":"Thing","parent":null,"signature":"class Thing","doc":"A thing.","exported":true}
+symbols	"4:1"	{"file":4,"name":"run","kind":"function","lineStart":9,"lineEnd":10,"start":94,"end":145,"path":"Thing.run","parent":"Thing","signature":"def run(self, x)","doc":"","exported":false}
+symbols	"4:2"	{"file":4,"name":"make","kind":"function","lineStart":13,"lineEnd":15,"start":148,"end":195,"path":"make","parent":null,"signature":"def make()","doc":"","exported":true}
+symbols	"5:0"	{"file":5,"name":"helper","kind":"function","lineStart":1,"lineEnd":3,"start":0,"end":47,"path":"helper","parent":null,"signature":"def helper(x): # a helper","doc":"","exported":true}
+symbols	"6:0"	{"file":6,"name":"app","kind":"function","lineStart":3,"lineEnd":5,"start":46,"end":108,"path":"app","parent":null,"signature":"export function app(n: number): string","doc":"The app.","exported":true}
+symbols	"6:1"	{"file":6,"name":"Box","kind":"class","lineStart":6,"lineEnd":6,"start":109,"end":155,"path":"Box","parent":null,"signature":"export class Box","doc":"","exported":true}
+symbols	"6:2"	{"file":6,"name":"open","kind":"method","lineStart":6,"lineEnd":6,"start":128,"end":153,"path":"Box.open","parent":"Box","signature":"open()","doc":"","exported":false}
+symbols	"7:0"	{"file":7,"name":"util","kind":"function","lineStart":1,"lineEnd":1,"start":0,"end":53,"path":"util","parent":null,"signature":"export function util(n: number)","doc":"","exported":true}
+links	"1:0"	{"kind":"mentions","file":1,"line":3,"name":"app","text":"app","caller":"Fixture","target":"6#app","status":"resolved","via":"code-span"}
+links	"1:1"	{"kind":"mentions","file":1,"line":3,"name":"pkg/core.py","text":"pkg/core.py","caller":"Fixture","target":4,"status":"resolved","via":"link"}
+links	"4:0"	{"kind":"call","file":4,"line":10,"name":"helper","caller":"Thing.run","target":"5#helper","status":"resolved","via":"import"}
+links	"4:1"	{"kind":"call","file":4,"line":14,"name":"Thing","caller":"make","target":"4#Thing","status":"resolved","via":"local"}
+links	"4:2"	{"kind":"call","file":4,"line":15,"name":"run","caller":"make","target":"4#Thing.run","status":"resolved","via":"new","recv":"t"}
+links	"4:3"	{"kind":"import","file":4,"line":3,"name":"helper","target":5,"status":"resolved","via":"import","from":".util","names":[["helper","helper"]]}
+links	"4:4"	{"kind":"want","file":4,"line":0,"name":"\\w:p:pkg/util"}
+links	"4:5"	{"kind":"want","file":4,"line":0,"name":"\\w:seg:os"}
+links	"6:0"	{"kind":"call","file":6,"line":4,"name":"util","caller":"app","target":"7#util","status":"resolved","via":"import"}
+links	"6:1"	{"kind":"call","file":6,"line":6,"name":"app","caller":"Box","target":"6#app","status":"resolved","via":"local"}
+links	"6:2"	{"kind":"import","file":6,"line":1,"name":"util","target":7,"status":"resolved","via":"import","from":"./lib","names":[["util","util"]]}
+links	"6:3"	{"kind":"want","file":6,"line":0,"name":"\\w:p:src/lib"}
+linkfiles	"//sync"	{"hash":"ok","sig":"","imp":[0,0]}
+linkfiles	"README.md"	{"hash":"57F98059BCB6EEF3241F2E9E6F2B5C6B34B50A50||r14","sig":"da39a3ee5e6b4b0d3255bfef95601890afd80709","imp":[0,0]}
+linkfiles	"pkg/__init__.py"	{"hash":"DA39A3EE5E6B4B0D3255BFEF95601890AFD80709|0.25.0:q7.1|r14","sig":"da39a3ee5e6b4b0d3255bfef95601890afd80709","imp":[0,0]}
+linkfiles	"pkg/core.py"	{"hash":"A546FAB9B5A40FA2B007C1B64E8D071717D47ACD|0.25.0:q7.1|r14","sig":"c40375384cf625a4d1c6b53700d1c4f1b2d2441a","imp":[3,1]}
+linkfiles	"pkg/util.py"	{"hash":"63151481E1D241DB42278CAECBD02A50CAF6D83C|0.25.0:q7.1|r14","sig":"cb68a643565acf0b226530b31bfb49946e780162","imp":[0,0]}
+linkfiles	"src/app.ts"	{"hash":"14B0E4DB7F7DED0A1D35C534B0FA95C0A8159902|0.23.2+tree-sitter-javascript@0.23.1:q10.1|r14","sig":"a69f0a9f169d7a378d784c63be8750271fa8db42","imp":[2,1]}
+linkfiles	"src/lib.ts"	{"hash":"B6EB4A920F3731C376ECB367D5A5BB13C0737B24|0.23.2+tree-sitter-javascript@0.23.1:q10.1|r14","sig":"fa6ad9603e022624c0c9ad2ca4afb9a24eeab2f3","imp":[0,0]}
+fileids	"//sync"	{"id":8}
+fileids	"README.md"	{"id":1}
+fileids	"data.bin"	{"id":2}
+fileids	"pkg/__init__.py"	{"id":3}
+fileids	"pkg/core.py"	{"id":4}
+fileids	"pkg/util.py"	{"id":5}
+fileids	"src/app.ts"	{"id":6}
+fileids	"src/lib.ts"	{"id":7}
+filedeps	"README.md"	{"imports":[],"exports":[]}
+filedeps	"data.bin"	{"imports":[],"exports":[]}
+filedeps	"pkg/__init__.py"	{"imports":[],"exports":[]}
+filedeps	"pkg/core.py"	{"imports":[{"local":null,"from":"os","line":2,"kind":"modimport","reexport":false,"names":null},{"local":null,"from":".util","line":3,"kind":"import","reexport":false,"names":[{"local":"helper","imported":"helper"}]}],"exports":["Thing","make"]}
+filedeps	"pkg/util.py"	{"imports":[],"exports":["helper"]}
+filedeps	"src/app.ts"	{"imports":[{"local":null,"from":"./lib","line":1,"kind":"import","reexport":false,"names":[{"local":"util","imported":"util"}]}],"exports":["app","Box"]}
+filedeps	"src/lib.ts"	{"imports":[],"exports":["util"]}
+filerefs	"pkg/__init__.py"	{"references":[]}
+filerefs	"pkg/core.py"	{"references":[{"name":"helper","line":10},{"kind":"bind","name":"t","line":14,"of":"Thing"},{"name":"Thing","line":14},{"name":"run","line":15,"recv":"t"},{"kind":"bind","name":"make","line":13,"of":"=export:make"}]}
+filerefs	"pkg/util.py"	{"references":[{"name":"str","line":3},{"kind":"bind","name":"helper","line":1,"of":"=export:helper"}]}
+filerefs	"src/app.ts"	{"references":[{"name":"util","line":4},{"name":"app","line":6},{"kind":"bind","name":"app","line":3,"of":"=export:app"}]}
+filerefs	"src/lib.ts"	{"references":[{"name":"String","line":1},{"kind":"bind","name":"util","line":1,"of":"=export:util"}]}

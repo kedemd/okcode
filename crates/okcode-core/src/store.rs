@@ -1599,8 +1599,7 @@ impl Store {
     }
 
     /// A link row as written: `file` and `target` as ids.
-    fn enc_link(&self, rel: &str, r: &Value) -> Value {
-        let mut v = r.clone();
+    fn enc_link(&self, rel: &str, mut v: Value) -> Value {
         if let Value::Object(o) = &mut v {
             o.insert("file".into(), self.enc_file(rel));
             if let Some(t) = o.get("target").and_then(Value::as_str).map(String::from) {
@@ -2037,6 +2036,11 @@ impl Store {
     /// `rel::<n>`) and drop those of `removed`, one commit per file.
     /// `fresh`: the table holds no rows for these files yet (a first build): no stale-row query.
     pub fn calls_replace(&self, files: &[(String, Vec<Value>, (String, String))], removed: &[String], fresh: bool) -> Result<()> {
+        self.calls_replace_owned(files.to_vec(), removed, fresh)
+    }
+
+    /// `calls_replace` taking the rows over (they are moved into the write, not copied).
+    pub fn calls_replace_owned(&self, files: Vec<(String, Vec<Value>, (String, String))>, removed: &[String], fresh: bool) -> Result<()> {
         if files.is_empty() && removed.is_empty() {
             return Ok(());
         }
@@ -2062,17 +2066,24 @@ impl Store {
             })
             .collect::<Result<_>>()?;
         let rm = |ty: &str, key: Value| json!({ "action": "remove", "args": [ty, key] });
-        let put = |ty: &str, key: Value, v: Value| json!({ "action": "put", "args": [ty, key, v] });
-        let mut reqs: Vec<BatchCall> = Vec::new();
-        for (i, (rel, rows, (hash, sig))) in files.iter().enumerate() {
+        let put = |ty: &str, key: Value, v: Value| -> Value {
+            let mut m = Map::with_capacity(2);
+            m.insert("action".into(), Value::String("put".into()));
+            m.insert("args".into(), Value::Array(vec![Value::String(ty.into()), key, v]));
+            Value::Object(m)
+        };
+        let n_files = files.len();
+        let mut reqs: Vec<BatchCall> = Vec::with_capacity(n_files + removed.len());
+        for (i, (rel, rows, (hash, sig))) in files.into_iter().enumerate() {
             let mut acts: Vec<Value> = stale.get(i).into_iter().flatten().map(|k| rm(CALLS, k.clone())).collect();
-            let k = self.key_prefix(rel);
-            for (n, r) in rows.iter().enumerate() {
-                acts.push(put(CALLS, json!(format!("{k}:{n}")), self.enc_link(rel, r)));
-            }
+            acts.reserve(rows.len() + 1);
             // Where this file's import rows sit (they are written together): readers that want only
             // imports get exactly those keys instead of every call row.
             let imp: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| r.get("kind").and_then(Value::as_str) == Some("import")).map(|(i, _)| i).collect();
+            let k = self.key_prefix(&rel);
+            for (n, r) in rows.into_iter().enumerate() {
+                acts.push(put(CALLS, Value::String(format!("{k}:{n}")), self.enc_link(&rel, r)));
+            }
             let mut lf = json!({ "hash": hash, "sig": sig });
             if imp.first().zip(imp.last()).is_some_and(|(a, z)| z - a + 1 == imp.len()) || imp.is_empty() {
                 lf["imp"] = json!([imp.first().copied().unwrap_or(0), imp.len()]);
@@ -2081,7 +2092,7 @@ impl Store {
             reqs.push(self.env_req("commit", vec![Value::Array(acts)]));
         }
         for (j, rel) in removed.iter().enumerate() {
-            let mut acts: Vec<Value> = stale.get(files.len() + j).into_iter().flatten().map(|k| rm(CALLS, k.clone())).collect();
+            let mut acts: Vec<Value> = stale.get(n_files + j).into_iter().flatten().map(|k| rm(CALLS, k.clone())).collect();
             acts.push(rm(CALLFILES, json!(rel)));
             if !self.has_row(FILES, rel) {
                 acts.extend(self.id_removals(&[rel]));
@@ -2348,17 +2359,22 @@ impl Store {
     /// the file that cannot be written is left out (its old rows stay, and it comes back in `failed`).
     pub fn save_files(&self, saves: &[FileRecord], removals: &[String]) -> Result<SaveOutcome> {
         let rows: Vec<Value> = saves.iter().map(|f| f.to_json(false)).collect();
-        self.save_files_json(&rows, removals)
+        self.save_files_owned(rows, removals)
     }
 
     /// saveFiles on JS-shaped records (what the binding hands over): nothing is lost to a typed round trip.
     pub fn save_files_json(&self, saves: &[Value], removals: &[String]) -> Result<SaveOutcome> {
+        self.save_files_owned(saves.to_vec(), removals)
+    }
+
+    /// `save_files_json` taking the records over (their parts are moved into the write, not copied).
+    fn save_files_owned(&self, saves: Vec<Value>, removals: &[String]) -> Result<SaveOutcome> {
         if saves.is_empty() && removals.is_empty() {
             return Ok(SaveOutcome::default());
         }
         let new_rels: Vec<String> = saves.iter().map(|f| indexed_text(f.get("rel"))).collect();
         self.assign_ids(&new_rels)?;
-        let staged: Vec<Staged> = saves.iter().map(|f| self.stage(f)).collect();
+        let staged: Vec<Staged> = saves.into_iter().map(|f| self.stage(f)).collect();
         self.prefetch(&staged);
         let removals: Vec<String> = removals.to_vec();
         let (log, fts, content_fts, drains) = (self.log.clone(), self.fts, self.content_fts, self.drains);
@@ -2383,7 +2399,12 @@ impl Store {
                 .collect::<Result<_>>()?;
             let (stale_r, stale_s) = stale.split_at(removals.len());
             let rm = |ty: &str, key: Value| json!({ "action": "remove", "args": [ty, key] });
-            let put = |ty: &str, key: Value, v: &Value| json!({ "action": "put", "args": [ty, key, v] });
+            let put = |ty: &str, key: Value, v: Value| -> Value {
+                let mut m = Map::with_capacity(2);
+                m.insert("action".into(), Value::String("put".into()));
+                m.insert("args".into(), Value::Array(vec![Value::String(ty.into()), key, v]));
+                Value::Object(m)
+            };
             // one item per FILE: its removes and puts commit atomically; a failing file fails alone
             let mut items: Vec<(String, bool, Option<String>, Option<BatchCall>)> = Vec::new(); // (rel, logged, bad, request)
             for (rel, st) in removals.iter().zip(stale_r) {
@@ -2400,22 +2421,23 @@ impl Store {
                 }
                 items.push((rel.clone(), false, None, Some(self.env_req("commit", vec![Value::Array(acts)]))));
             }
-            for (f, st) in staged.iter().zip(stale_s) {
-                if let Some(m) = &f.bad {
-                    items.push((f.rel.clone(), f.logged, Some(m.clone()), None));
+            for (f, st) in staged.into_iter().zip(stale_s) {
+                if let Some(m) = f.bad {
+                    items.push((f.rel, f.logged, Some(m), None));
                     continue;
                 }
                 // Stale symbol rows go first, so a symbol deleted from the source does not linger in the graph.
                 let mut acts: Vec<Value> = st.iter().map(|k| rm(SYMBOLS, k.clone())).collect();
-                acts.push(put(FILES, json!(f.rel), &f.row));
-                if let Some(d) = &f.deps {
+                acts.reserve(f.symbols.len() + 3);
+                acts.push(put(FILES, json!(f.rel), f.row));
+                if let Some(d) = f.deps {
                     acts.push(put(FILEDEPS, json!(f.rel), d));
                 }
-                if let Some(r) = &f.refs {
+                if let Some(r) = f.refs {
                     acts.push(put(FILEREFS, json!(f.rel), r));
                 }
-                acts.extend(f.symbols.iter().map(|(k, v)| put(SYMBOLS, json!(k), v)));
-                items.push((f.rel.clone(), false, None, Some(self.env_req("commit", vec![Value::Array(acts)]))));
+                acts.extend(f.symbols.into_iter().map(|(k, v)| put(SYMBOLS, Value::String(k), v)));
+                items.push((f.rel, false, None, Some(self.env_req("commit", vec![Value::Array(acts)]))));
             }
             let reqs: Vec<BatchCall> = items.iter().filter_map(|i| i.3.clone()).collect();
             let mut results = self.db.call_batch(false, reqs)?.into_iter();
@@ -2497,7 +2519,7 @@ impl Store {
 
     /// The rows of one file as they are written (pure; the symbols' names are coerced to strings).
     /// Fields the record does not have stay absent, as `undefined` does in JS.
-    fn stage(&self, file: &Value) -> Staged {
+    fn stage(&self, mut file: Value) -> Staged {
         let rel = indexed_text(file.get("rel"));
         if let Some(msg) = file.get("__unencodable").and_then(Value::as_str) {
             return Staged { rel, row: json!({ "indexed": false }), symbols: Vec::new(), deps: None, refs: None, warnings: Vec::new(), bad: Some(msg.to_string()), logged: file.get("__logged").and_then(Value::as_bool).unwrap_or(false) };
@@ -2519,7 +2541,23 @@ impl Store {
             _ => default,
         };
         row.insert("reason".into(), or("reason", Value::Null));
-        let deps = (file.get("imports").is_some() || file.get("exports").is_some()).then(|| json!({ "imports": or("imports", json!([])), "exports": or("exports", json!([])) }));
+        // (moved out of the record: read once)
+        let has_deps = file.get("imports").is_some() || file.get("exports").is_some();
+        let mut take_or = |k: &str, default: Value| match file.get_mut(k) {
+            Some(v) if truthy(Some(v)) => v.take(),
+            _ => default,
+        };
+        let deps = if has_deps {
+            let imports = take_or("imports", json!([]));
+            let exports = take_or("exports", json!([]));
+            Some(json!({ "imports": imports, "exports": exports }))
+        } else {
+            None
+        };
+        let or = |k: &str, default: Value| match file.get(k) {
+            Some(v) if truthy(Some(v)) => v.clone(),
+            _ => default,
+        };
         // Which version of an extension's analyser produced this file's SYMBOLS (re-ingest on mismatch).
         row.insert("analyzerVersion".into(), or("analyzerVersion", Value::Null));
         // Whether the text round-trips byte-for-byte as UTF-8 (a strict write refuses a lossy decode).
@@ -2555,15 +2593,19 @@ impl Store {
         };
         let refs = has_refs.then(|| json!({ "references": refs }));
         // The lines a recovering parser hit ERROR/MISSING nodes at (coverage reports the file as partial).
-        if let Some(Value::Array(a)) = file.get("syntaxErrors") {
+        if let Some(Value::Array(a)) = file.get_mut("syntaxErrors") {
             if !a.is_empty() {
-                row.insert("syntaxErrors".into(), Value::Array(a.clone()));
+                row.insert("syntaxErrors".into(), Value::Array(std::mem::take(a)));
             }
         }
         let row = Value::Object(row);
         let mut warnings = Vec::new();
         let mut symbols = Vec::new();
-        for s in file.get("symbols").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]) {
+        let syms: Vec<Value> = match file.get_mut("symbols") {
+            Some(Value::Array(a)) => std::mem::take(a),
+            _ => Vec::new(),
+        };
+        for mut s in syms {
             let name = indexed_text(s.get("name"));
             if s.get("name").and_then(Value::as_str) != Some(name.as_str()) {
                 warnings.push(format!("[okcode] {rel}: symbol name {} is not a string — stored as \"{name}\"", js_string(s.get("name"))));
@@ -2574,7 +2616,6 @@ impl Store {
                 _ => Value::Null,
             };
             let key = format!("{}:{}", self.key_prefix(&rel), symbols.len());
-            let keep = |k: &str, default: Value| if truthy(s.get(k)) { s[k].clone() } else { default };
             let mut sym = Map::new();
             sym.insert("file".into(), self.enc_file(&rel));
             sym.insert("name".into(), json!(name));
@@ -2587,10 +2628,12 @@ impl Store {
             sym.insert("start".into(), int("start"));
             sym.insert("end".into(), int("end"));
             sym.insert("path".into(), json!(sym_path));
+            let exported = truthy(s.get("exported"));
+            let mut keep = |k: &str, default: Value| if truthy(s.get(k)) { s[k].take() } else { default };
             sym.insert("parent".into(), keep("parent", Value::Null));
             sym.insert("signature".into(), keep("signature", Value::Null));
             sym.insert("doc".into(), keep("doc", json!("")));
-            sym.insert("exported".into(), json!(truthy(s.get("exported"))));
+            sym.insert("exported".into(), json!(exported));
             symbols.push((key, Value::Object(sym)));
         }
         Staged { rel, row, symbols, deps, refs, warnings, bad: None, logged: false }

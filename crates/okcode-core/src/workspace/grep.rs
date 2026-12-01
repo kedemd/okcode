@@ -39,6 +39,14 @@ fn cmp_js(a: &str, b: &str) -> Ordering {
 struct Got {
     text: std::sync::Arc<str>,
     at: Option<String>,
+    /// the bytes read (a direct read): `at` is their hash, taken only for a file that matches
+    raw: Option<Vec<u8>>,
+}
+
+impl Got {
+    fn at(&self) -> Option<String> {
+        self.at.clone().or_else(|| self.raw.as_deref().map(super::state::sha1_upper))
+    }
 }
 
 /// Number(v) for the option values grep reads.
@@ -391,7 +399,7 @@ impl Workspace {
         if ready {
             let mut put = |f: &crate::record::FileRecord, _: &str| {
                 if let Some(t) = &f.content {
-                    out.insert(f.rel.clone(), Got { text: t.clone(), at: f.hash.clone() });
+                    out.insert(f.rel.clone(), Got { text: t.clone(), at: f.hash.clone(), raw: None });
                 }
                 true
             };
@@ -410,11 +418,15 @@ impl Workspace {
         }
         let noop = |_: &str, _: &str| {};
         let got = self.read_many(rels, &|_: &str| 0, Some(&noop))?;
-        for (rel, buf) in got {
-            let (text, _) = okcode_analysis::text::text::decode(&buf);
-            out.insert(rel, Got { text: std::sync::Arc::from(text), at: Some(super::state::sha1_upper(&buf)) });
-        }
-        Ok(out)
+        // (decoded in parallel)
+        use rayon::prelude::*;
+        Ok(got
+            .into_par_iter()
+            .map(|(rel, buf)| {
+                let text = std::sync::Arc::from(okcode_analysis::text::text::decode(&buf).0);
+                (rel, Got { text, at: None, raw: Some(buf) })
+            })
+            .collect())
     }
 
     /// grepAll(pattern, o) — `o` is the JS options object as given (paths, glob, regex,
@@ -558,7 +570,17 @@ impl Workspace {
                     read_ns += t.elapsed().as_nanos() as u64;
                 }
             }
-            for rel in chunk {
+            // Each file's line count, worked out in parallel (every candidate is read to the end anyway); the
+            // pages are cut from them in order below.
+            let t_count = std::time::Instant::now();
+            let counted: Vec<Option<usize>> = if tally.is_none() {
+                use rayon::prelude::*;
+                chunk.par_iter().map(|rel| texts.get(rel).map(|got| match_text(&got.text, &matcher, &MatchOpts { max_per_file: 0, ..Default::default() }).1)).collect()
+            } else {
+                Vec::new()
+            };
+            match_ns += t_count.elapsed().as_nanos() as u64;
+            for (i, rel) in chunk.iter().enumerate() {
                 let Some(got) = texts.get(rel) else { continue };
                 let t_match = std::time::Instant::now();
                 bytes_matched += got.text.len();
@@ -582,7 +604,7 @@ impl Workspace {
                     }
                     n
                 } else {
-                    match_text(&got.text, &matcher, &MatchOpts { max_per_file: 0, ..Default::default() }).1
+                    counted[i].unwrap_or(0)
                 };
                 match_ns += t_match.elapsed().as_nanos() as u64;
                 if c == 0 {
@@ -590,7 +612,8 @@ impl Workspace {
                 }
                 let start = stream;
                 stream += c;
-                counts.push(Count { file: rel.clone(), count: c, at: got.at.clone() });
+                let at = got.at();
+                counts.push(Count { file: rel.clone(), count: c, at: at.clone() });
                 if output != "lines" {
                     continue;
                 }
@@ -652,7 +675,7 @@ impl Workspace {
                 row.insert("file".into(), json!(rel));
                 row.insert("count".into(), json!(c));
                 row.insert("shown".into(), json!(shown));
-                row.insert("at".into(), json!(got.at));
+                row.insert("at".into(), json!(at));
                 if skip > 0 {
                     row.insert("from".into(), json!(skip));
                 }

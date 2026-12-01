@@ -1,0 +1,34 @@
+code_grep "helper" in compact — 12 matching lines in 6 files (124 searched; ignoring case):
+── README.md (1 matching line)
+README.md-2- 
+README.md:3: Call `helper` to add one.
+
+── app/cb.ts (2 matching lines)
+app/cb.ts:1: import { helper } from '../lib/util';
+app/cb.ts:2: export const callbacks = [helper];
+
+── app/main.ts (3 matching lines)
+app/main.ts:1: import { helper } from '../lib/util';
+app/main.ts-2- import { Repo } from '../lib/util';
+--
+app/main.ts-5-   r.save();
+app/main.ts:6:   helper(1);
+app/main.ts:7:   return helper(2);
+app/main.ts-8- }
+
+── docs/guide.md (1 matching line)
+docs/guide.md-2- 
+docs/guide.md:3: The helper adds one; helper(1) is 2.
+
+── lib/notes.ts (4 matching lines)
+lib/notes.ts:1: // helper: see lib/util.ts
+lib/notes.ts:2: /* helper is pure */
+lib/notes.ts:3: export const helperName = 'helper';
+lib/notes.ts-4- export function describe() {
+lib/notes.ts:5:   return 'helper adds one to a number, which is all that the helper function in lib/util.ts does';
+lib/notes.ts-6- }
+
+── lib/util.ts (1 matching line)
+lib/util.ts:1: export function helper(x: number) {
+lib/util.ts-2-   return x + 1;
+  [code_read "<file>:<from>-<to>" for more around a line; code_edit {file, find, body} to change one]

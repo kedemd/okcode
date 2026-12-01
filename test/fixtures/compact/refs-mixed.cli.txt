@@ -1,0 +1,11 @@
+6 uses of "wp_thing": 6 textual  (c = call)
+php/loose.php  textual
+  loose_user 3c return wp_thing(4);
+  Thing.go
+    7c wp_thing(5);
+    8c wp_thing(6);
+php/use.php  textual
+  use_it
+    4c wp_thing(1);
+    5c return wp_thing(2);
+  (top) 7c wp_thing(3);

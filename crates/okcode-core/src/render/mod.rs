@@ -9,6 +9,7 @@ mod calls;
 mod defs;
 mod full_cli;
 mod full_tool;
+mod refs;
 mod sig;
 mod sites;
 
@@ -84,8 +85,16 @@ pub fn find_cli(hits: &Value, v: &View) -> String {
 }
 
 /// refs, CLI: a non-empty result.
-pub fn refs_cli(hits: &Value, q: &str, _v: &View) -> String {
+pub fn refs_cli(hits: &Value, q: &str, v: &View) -> String {
+    if !v.full {
+        return refs::refs_cli(hits, q, v);
+    }
     full_cli::refs(hits, q)
+}
+
+/// code_find { uses: true }, compact: the header line (with `scope`) and the rows.
+pub fn uses_tool(hits: &Value, q: &str, scope: &str) -> String {
+    refs::body(hits, q, scope).join("\n")
 }
 
 /// importers, CLI: an ok result with importers.
@@ -101,6 +110,7 @@ pub fn find_rows_tool(hits: &[Value], uses: bool, v: &View) -> String {
     if !v.full && !uses {
         return defs::find_rows(hits).join("\n");
     }
+    debug_assert!(v.full || !uses, "compact uses render through uses_tool");
     full_tool::find_rows(hits, uses)
 }
 

@@ -1,0 +1,14 @@
+code_grep "wp_thing" in compact — 7 matching lines in 3 files (124 searched; ignoring case):
+── php/funcs.php (1 matching line)
+php/funcs.php:2: function wp_thing($a) {
+
+── php/loose.php (3 matching lines)
+php/loose.php:3:   return wp_thing(4);
+php/loose.php:7:     wp_thing(5);
+php/loose.php:8:     wp_thing(6);
+
+── php/use.php (3 matching lines)
+php/use.php:4:   wp_thing(1);
+php/use.php:5:   return wp_thing(2);
+php/use.php:7: wp_thing(3);
+  [code_read "<file>:<from>-<to>" for more around a line; code_edit {file, find, body} to change one]

@@ -37,6 +37,8 @@ const FILES = {
     'py/mod.py': 'def pyf(a, b=2):\n    """Add things."""\n    return a + b\n\n\nclass K:\n    def m(self):\n        return pyf(1)\n',
     'py/use.py': 'from mod import pyf\n\n\ndef u():\n    return pyf(1) + pyf(2)\n',
     'README.md': '# Fixture\n\nCall `helper` to add one.\n',
+    'docs/guide.md': '# Guide\n\nThe helper adds one; helper(1) is 2.\n',
+    'lib/notes.ts': "// helper: see lib/util.ts\n/* helper is pure */\nexport const helperName = 'helper';\nexport function describe() {\n  return 'helper adds one to a number, which is all that the helper function in lib/util.ts does';\n}\n",
 };
 for (let i = 0; i < 110; i++) FILES[`tests/hub${String(i).padStart(3, '0')}.test.ts`] = `export function t${i}(x: any) {\n  return x.hit();\n}\n`;
 
@@ -67,6 +69,13 @@ const CASES = [
     ['outline-md', 'cli', ['outline', 'README.md']],
     ['importers', 'cli', ['importers', 'lib/util.ts']],
     ['importers-none', 'cli', ['importers', 'hub.ts']],
+    ['refs', 'cli', ['refs', 'helper']],
+    ['refs', 'tool', ['code_find', { query: 'helper', uses: true }]],
+    ['refs-mixed', 'cli', ['refs', 'wp_thing']],
+    ['refs-paged', 'cli', ['refs', 'helper', '--limit', '4']],
+    ['refs-paged', 'tool', ['code_find', { query: 'helper', uses: true, limit: 4, offset: 4 }]],
+    ['grep', 'cli', ['grep', 'wp_thing']],
+    ['grep', 'tool', ['code_grep', { pattern: 'helper', context: 1 }]],
 ];
 
 describe('compact answers (golden files)', () => {

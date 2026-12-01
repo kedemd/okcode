@@ -1001,6 +1001,7 @@ impl<'a> Cx<'a> {
         if h.items.is_empty() {
             return Ok(format!("(code_ask \"{q}\") — nothing in {} matched.", self.id()));
         }
+        let full = self.view(a).full;
         let rows: Vec<String> = h
             .items
             .iter()
@@ -1015,11 +1016,11 @@ impl<'a> Cx<'a> {
                 let w = get(h, "window");
                 let body = if truthy(w) {
                     format!(
-                        "\n      {}:{}-{}  at={}\n{}",
+                        "\n      {}:{}-{}{}\n{}",
                         sg(h, "file"),
                         sg(w, "lineStart"),
                         sg(w, "lineEnd"),
-                        sg(h, "at"),
+                        if full { format!("  at={}", sg(h, "at")) } else { String::new() },
                         sg(w, "text").split('\n').map(|l| format!("      | {l}")).collect::<Vec<_>>().join("\n")
                     )
                 } else if truthy(get(h, "quote")) {
@@ -1488,6 +1489,7 @@ impl<'a> Cx<'a> {
 
         let head = format!("code_grep \"{q}\" in {ws_id} — {n_lines} in {n_files} ({searched} searched; {scope}){page_note}:");
         let matches = list(&r, "matches");
+        let full = self.view(a).full;
         let mut by_file: Vec<(String, Vec<&Value>)> = vec![];
         for m in matches {
             let f = sg(m, "file");
@@ -1509,7 +1511,7 @@ impl<'a> Cx<'a> {
         for (i, f) in files.iter().enumerate() {
             let file = sg(f, "file");
             let ms: &[&Value] = by_file.iter().find(|(k, _)| *k == file).map(|(_, v)| v.as_slice()).unwrap_or(&[]);
-            let (h, lines) = render_grep_file(f, ms, with_context);
+            let (h, lines) = render_grep_file(f, ms, with_context, full);
             let s0 = start_of(&file);
             let at = |n: Option<i64>| match (n, s0) {
                 (Some(n), Some(s)) => Some(s + n),
@@ -1769,7 +1771,7 @@ impl<'a> Cx<'a> {
             }
         };
         let view = self.view(a);
-        let compact = !view.full && !uses;
+        let compact = !view.full;
         let continuation = if compact && truthy(get(hp, "truncated")) && !get(hp, "next").is_null() {
             let total = if truthy(get(hp, "capped")) { coalesce(hp, &["atLeast", "total"]) } else { get(hp, "total") };
             format!("\n{}", render::paged(&view, offset.max(0.0) as usize, h.items.len(), total, truthy(get(hp, "capped")), get(hp, "next")).unwrap_or_default())
@@ -1785,13 +1787,22 @@ impl<'a> Cx<'a> {
         } else {
             String::new()
         };
-        let rows = render::find_rows_tool(h.items, uses, &view);
         let building = match (get(hp, "symbolIndex").as_str() == Some("building"), get(hp, "contentIndex").as_str() == Some("building")) {
             (true, true) => "\n  [the full-text indexes are still being built: names match by substring only, no prose or file-text hits yet]",
             (true, false) => "\n  [the symbol index is still being built: names match by substring only, no prose hits yet]",
             (false, true) => "\n  [the file-text index is still being built: no file-text hits yet]",
             _ => "",
         };
+        if compact && uses {
+            // its header line counts the uses and says where; a library note goes right under it
+            let body = render::uses_tool(&res, &q, &format!(" in {where_}"));
+            let body = match body.split_once('\n') {
+                Some((head, rest)) if !lib.is_empty() => format!("{head}\n{lib}{rest}"),
+                _ => body,
+            };
+            return Ok(format!("{body}{continuation}{building}"));
+        }
+        let rows = render::find_rows_tool(h.items, uses, &view);
         Ok(format!("{} of \"{q}\" in {where_}:\n{lib}{rows}{continuation}{building}", if uses { "Uses" } else { "Definitions" }))
     }
 
@@ -1998,7 +2009,8 @@ impl<'a> Cx<'a> {
 }
 
 /// rg-style rows for one file: the heading and `(text, n)` rows.
-fn render_grep_file(file_row: &Value, ms: &[&Value], with_context: bool) -> (String, Vec<(String, Option<i64>)>) {
+/// One file of a grep answer: its heading (with the file's `at` in the full form) and its lines.
+fn render_grep_file(file_row: &Value, ms: &[&Value], with_context: bool, full: bool) -> (String, Vec<(String, Option<i64>)>) {
     struct R {
         text: String,
         hit: bool,
@@ -2050,7 +2062,8 @@ fn render_grep_file(file_row: &Value, ms: &[&Value], with_context: bool) -> (Str
             more += &format!(" — raise max_per_file for the rest (with paths:[\"{file}\"] for this file alone)");
         }
     }
-    (format!("── {file} ({count} matching line{}{more}; at={})", if count == 1 { "" } else { "s" }, sg(file_row, "at")), lines)
+    let at = if full { format!("; at={}", sg(file_row, "at")) } else { String::new() };
+    (format!("── {file} ({count} matching line{}{more}{at})", if count == 1 { "" } else { "s" }), lines)
 }
 
 // ── schemas ──────────────────────────────────────────────────────────────────────────────────

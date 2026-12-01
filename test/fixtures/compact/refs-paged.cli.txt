@@ -1,0 +1,6 @@
+11 uses of "helper": on this page 4 imported  (c = call)
+app/cb.ts  imported: 1 2
+app/main.ts  imported
+  (top) 1
+  run 6c
+[4 of 11 — --offset 4]

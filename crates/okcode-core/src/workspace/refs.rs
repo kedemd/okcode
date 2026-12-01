@@ -4,7 +4,7 @@
 //! Each field reads exactly what `Value` access did (`r.get("name").and_then(Value::as_str)`,
 //! `r.get("line").and_then(Value::as_i64)`): a value of another type is absent, a repeated key keeps
 //! the last value, anything that is not an object reads as a reference with no fields.
-use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::fmt;
@@ -90,6 +90,54 @@ pub(crate) fn of_text(text: Option<&str>) -> Field<'_> {
 
 // ── deserializers ──────────────────────────────────────────────────────────
 
+/// A value stepped over exactly as strictly as a `Value` parse reads it (numbers in range, escapes valid, the
+/// same nesting limit: it goes through `deserialize_any` like `Value` does), without building it. serde's
+/// `IgnoredAny` checks less (`1e999`, a lone surrogate escape pass), and text a `Value` parse rejects must be
+/// rejected here too (`Json::get` then answers nothing).
+struct Skip;
+
+impl<'de> de::Deserialize<'de> for Skip {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Skip;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Skip, E> {
+                Ok(Skip)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Skip, E> {
+                Ok(Skip)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Skip, E> {
+                Ok(Skip)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Skip, E> {
+                Ok(Skip)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Skip, E> {
+                Ok(Skip)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Skip, E> {
+                Ok(Skip)
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Skip, E> {
+                Ok(Skip)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Skip, A::Error> {
+                while a.next_element::<Skip>()?.is_some() {}
+                Ok(Skip)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Skip, A::Error> {
+                while a.next_entry::<Skip, Skip>()?.is_some() {}
+                Ok(Skip)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
 /// One field's value, as far as `as_str` / `as_i64` would see it.
 enum Val<'a> {
     Str(Cow<'a, str>),
@@ -133,11 +181,11 @@ impl<'de> de::Deserialize<'de> for Val<'de> {
                 Ok(Val::Other)
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Val<'de>, A::Error> {
-                while a.next_element::<IgnoredAny>()?.is_some() {}
+                while a.next_element::<Skip>()?.is_some() {}
                 Ok(Val::Other)
             }
             fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Val<'de>, A::Error> {
-                while a.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                while a.next_entry::<Skip, Skip>()?.is_some() {}
                 Ok(Val::Other)
             }
         }
@@ -218,7 +266,7 @@ impl<'de> de::Deserialize<'de> for Ref<'de> {
                         Key::Kind => r.kind = a.next_value::<Val>()?.str(),
                         Key::Of => r.of = a.next_value::<Val>()?.str(),
                         _ => {
-                            a.next_value::<IgnoredAny>()?;
+                            a.next_value::<Skip>()?;
                         }
                     }
                 }
@@ -226,7 +274,7 @@ impl<'de> de::Deserialize<'de> for Ref<'de> {
             }
             // anything that is not an object: a reference with no fields
             fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Ref<'de>, A::Error> {
-                while a.next_element::<IgnoredAny>()?.is_some() {}
+                while a.next_element::<Skip>()?.is_some() {}
                 Ok(Ref::default())
             }
             fn visit_str<E: de::Error>(self, _: &str) -> Result<Ref<'de>, E> {
@@ -271,7 +319,7 @@ impl<'de> DeserializeSeed<'de> for FieldSeed {
                 Ok(Field::List(out))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Field<'de>, A::Error> {
-                while a.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                while a.next_entry::<Skip, Skip>()?.is_some() {}
                 Ok(Field::Other)
             }
             fn visit_str<E: de::Error>(self, _: &str) -> Result<Field<'de>, E> {
@@ -315,7 +363,7 @@ impl<'de> DeserializeSeed<'de> for TopSeed {
                     match k {
                         Key::References => got = a.next_value_seed(FieldSeed)?,
                         _ => {
-                            a.next_value::<IgnoredAny>()?;
+                            a.next_value::<Skip>()?;
                         }
                     }
                 }
@@ -323,7 +371,7 @@ impl<'de> DeserializeSeed<'de> for TopSeed {
             }
             // not an object: `Json::object` reads it as `{}`
             fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Field<'de>, A::Error> {
-                while a.next_element::<IgnoredAny>()?.is_some() {}
+                while a.next_element::<Skip>()?.is_some() {}
                 Ok(Field::Absent)
             }
             fn visit_str<E: de::Error>(self, _: &str) -> Result<Field<'de>, E> {
@@ -462,7 +510,7 @@ impl<'de> de::Deserialize<'de> for StoredRef<'de> {
                         Key::Kind => &mut r.kind,
                         Key::Of => &mut r.of,
                         _ => {
-                            a.next_value::<IgnoredAny>()?;
+                            a.next_value::<Skip>()?;
                             continue;
                         }
                     };
@@ -471,7 +519,7 @@ impl<'de> de::Deserialize<'de> for StoredRef<'de> {
                 Ok(r)
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<StoredRef<'de>, A::Error> {
-                while a.next_element::<IgnoredAny>()?.is_some() {}
+                while a.next_element::<Skip>()?.is_some() {}
                 Ok(StoredRef::default())
             }
             fn visit_str<E: de::Error>(self, _: &str) -> Result<StoredRef<'de>, E> {
@@ -524,10 +572,10 @@ pub(crate) fn stage_extra(text: Option<&str>) -> Option<StageExtra<'_>> {
                     Key::SyntaxErrors => x.syntax_errors = Some(a.next_value::<Value>()?),
                     Key::Odd => {
                         odd = true;
-                        a.next_value::<IgnoredAny>()?;
+                        a.next_value::<Skip>()?;
                     }
                     _ => {
-                        a.next_value::<IgnoredAny>()?;
+                        a.next_value::<Skip>()?;
                     }
                 }
             }
@@ -568,7 +616,7 @@ impl Any<'_> {
                 Ok(Ok(out))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
-                while a.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                while a.next_entry::<Skip, Skip>()?.is_some() {}
                 Ok(Err(()))
             }
             fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
@@ -673,5 +721,157 @@ mod tests {
         assert_eq!(stage_extra(None), Some(StageExtra::default()));
         let big = json!({ "lang": "x", "references": (0..200).map(|i| json!({ "name": format!("n{i}"), "line": i, "recv": if i % 3 == 0 { json!("r") } else { json!(null) } })).collect::<Vec<_>>() });
         same_as_value(&big.to_string());
+    }
+
+    /// The typed reads against the `Value` reads, on seeded random extra texts: valid and broken JSON, numbers out of
+    /// range, lone surrogate escapes, nesting around serde_json's limit (128), duplicate keys, references of every shape.
+    #[test]
+    fn typed_reads_fuzzed_against_values() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn pick<'a>(&mut self, xs: &[&'a str]) -> &'a str {
+                xs[(self.next() % xs.len() as u64) as usize]
+            }
+            fn chance(&mut self, n: u64) -> bool {
+                self.next() % n == 0
+            }
+        }
+        const ATOMS: &[&str] = &[
+            "0", "-0", "1", "-1", "7", "1.5", "2.0", "1e2", "1e999", "-1e999", "18446744073709551615", "18446744073709551616",
+            "9223372036854775808", "-9223372036854775809", "true", "false", "null", r#""a""#, r#""""#, r#""é""#,
+            r#""\uD800""#, r#""😀""#, r#""x\ny""#, r#""\\""#, r#""=new:C""#, r#""=php:{}""#, r#""$x""#, r#""call""#,
+            r#""bind""#, r#""extends""#, r#""call""#,
+        ];
+        fn value(r: &mut Rng, depth: usize, out: &mut String) {
+            if depth > 3 || r.chance(2) {
+                out.push_str(r.pick(ATOMS));
+                return;
+            }
+            if r.chance(2) {
+                out.push('[');
+                for i in 0..r.next() % 4 {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    value(r, depth + 1, out);
+                }
+                out.push(']');
+            } else {
+                out.push('{');
+                for i in 0..r.next() % 4 {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(r.pick(&[r#""name""#, r#""line""#, r#""recv""#, r#""kind""#, r#""of""#, r#""x""#, r#""name""#]));
+                    out.push(':');
+                    value(r, depth + 1, out);
+                }
+                out.push('}');
+            }
+        }
+        fn reference(r: &mut Rng, out: &mut String) {
+            if r.chance(8) {
+                value(r, 2, out);
+                return;
+            }
+            out.push('{');
+            let n = r.next() % 6;
+            for i in 0..n {
+                if i > 0 {
+                    out.push(',');
+                }
+                let k = r.pick(&["name", "line", "recv", "kind", "of", "zz", "line", "kind"]);
+                out.push_str(&format!("\"{k}\":"));
+                match k {
+                    "kind" if !r.chance(4) => out.push_str(r.pick(&[r#""call""#, r#""bind""#, r#""extends""#, r#""other""#])),
+                    "line" if !r.chance(4) => out.push_str(&(r.next() % 5000).to_string()),
+                    "name" | "recv" | "of" if !r.chance(4) => out.push_str(&format!("\"n{}\"", r.next() % 50)),
+                    _ => value(r, 2, out),
+                }
+            }
+            out.push('}');
+        }
+        let mut r = Rng(0x2545F4914F6CDD1D);
+        let mut tried = 0;
+        let mut typed_some = 0;
+        for _ in 0..20_000 {
+            let mut t = String::from("{");
+            let fields = r.next() % 5;
+            for i in 0..fields {
+                if i > 0 {
+                    t.push(',');
+                }
+                let k = r.pick(&["references", "references", "syntaxErrors", "other", "deep", "__logged", "x"]);
+                t.push_str(&format!("\"{k}\":"));
+                match k {
+                    "references" if !r.chance(5) => {
+                        t.push('[');
+                        for j in 0..r.next() % 6 {
+                            if j > 0 {
+                                t.push(',');
+                            }
+                            reference(&mut r, &mut t);
+                        }
+                        t.push(']');
+                    }
+                    "deep" => {
+                        let n = 125 + (r.next() % 6) as usize;
+                        t.push_str(&"[".repeat(n));
+                        t.push_str(&"]".repeat(n));
+                    }
+                    _ => value(&mut r, 0, &mut t),
+                }
+            }
+            t.push('}');
+            if r.chance(20) {
+                let mut cut = (r.next() as usize) % t.len();
+                while !t.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                t.truncate(cut);
+            }
+            if r.chance(30) {
+                t.push_str(r.pick(&[" x", ",", " ", "]"]));
+            }
+            tried += 1;
+            // the calls pass's read
+            same_as_value(&t);
+            // the store's read: Some only where a Value parse of the whole object succeeds, and then the same fields
+            let parsed: Option<serde_json::Map<String, Value>> = match serde_json::from_str::<Value>(&t) {
+                Ok(Value::Object(o)) => Some(o),
+                _ => None,
+            };
+            if let Some(x) = stage_extra(Some(&t)) {
+                typed_some += 1;
+                let o = parsed.unwrap_or_else(|| panic!("typed read of what a Value parse rejects: {t}"));
+                assert!(!o.contains_key("__logged") && !o.contains_key("__unencodable"), "{t}");
+                assert_eq!(x.syntax_errors.as_ref(), o.get("syntaxErrors"), "{t}");
+                match (o.get("references"), &x.refs) {
+                    (None, None) => {}
+                    (Some(Value::Array(a)), Some(Some(l))) => {
+                        assert_eq!(a.len(), l.len(), "{t}");
+                        for (v, s) in a.iter().zip(l) {
+                            for (k, f) in [("kind", &s.kind), ("name", &s.name), ("line", &s.line), ("recv", &s.recv), ("of", &s.of)] {
+                                assert_eq!(v.get(k), f.as_ref().map(Any::to_value).as_ref(), "{t} {k}");
+                                if let Some(f) = f {
+                                    let mut b = Vec::new();
+                                    f.put(&mut b);
+                                    assert_eq!(b, okcode_okdb::wire::encode(&v[k]), "{t} {k}");
+                                }
+                            }
+                        }
+                    }
+                    (Some(v), Some(None)) if !v.is_array() => {}
+                    (a, b) => panic!("{t}: {a:?} vs {b:?}"),
+                }
+            }
+        }
+        assert!(typed_some > tried / 4, "{typed_some} of {tried} read typed: the generator is too broken to test anything");
     }
 }

@@ -27,6 +27,8 @@ impl<'t> Arena<'t> {
     pub fn new(root: Node<'t>) -> Self {
         let mut a = Arena { n: vec![], k: vec![], id: vec![], f: vec![], p: vec![], z: vec![], fields: RefCell::new(Vec::new()) };
         let mut open: Vec<usize> = Vec::new(); // NONE for an anonymous node on the path
+        // kind id → kind name, read from the grammar once per kind (`Node::kind` is a C string → str each time)
+        let mut names: Vec<&'static str> = vec![""; root.language().node_kind_count()];
         let mut cur = root.walk();
         loop {
             let node = cur.node();
@@ -34,8 +36,17 @@ impl<'t> Arena<'t> {
             if node.is_named() {
                 let i = a.n.len();
                 a.n.push(node);
-                a.k.push(node.kind());
-                a.id.push(node.kind_id());
+                let id = node.kind_id();
+                let k = match names.get_mut(usize::from(id)) {
+                    Some(k) if k.is_empty() => {
+                        *k = node.kind();
+                        *k
+                    }
+                    Some(k) => *k,
+                    None => node.kind(), // ERROR
+                };
+                a.k.push(k);
+                a.id.push(id);
                 a.f.push(cur.field_id().map_or(0, |f| f.get()));
                 a.p.push(parent);
                 a.z.push(i + 1);

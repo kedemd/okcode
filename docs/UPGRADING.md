@@ -33,10 +33,14 @@ changes the shape of `callers`, and the CLI is the native binary (some error tex
   On vscode under load that took about 143 s; later queries relink only what changed, and a refresh or an edit relinks
   in the background once a call-graph question was asked.
 - **The link table is stored packed** (store format 4): per file one pack of its link rows plus reverse postings, instead
-  of one row per link with three okdb indexes. A store of a 2.0 pre-release (format 3) drops just its link table at the
-  first open and relinks it; files, symbols and the full-text indexes stay. An okcode 1.x opening a format-4 store sees
-  an unknown format and rebuilds that store from scratch (as on any earlier format change): don't share one store
-  between 1.x and 2.0.
+  of one row per link with three okdb indexes. okcode 1.1.0 writes format 3: at the first open by 2.0 such a store drops
+  only its link table (`links`, `linkfiles`) and relinks it; files, symbols, the full-text indexes and the embeddings
+  stay (a failed drop fails the open and leaves the store at format 3). The first open also re-parses every file (the
+  analysers changed): on django the first command took ~27 s. Answers then equal a fresh 2.0 index's as sets and
+  totals; their order (and which entries a capped list shows) follows the file ids, which the store keeps from 1.1.0.
+- **Do not open a 2.0 store with okcode 1.x.** 1.x sees format 4 as unknown, removes the workspace's okdb environment
+  (`removeEnvironment`: every row, the full-text indexes and the EMBEDDINGS) and rebuilds it from scratch (django: ~27 s,
+  plus re-embedding everything). Keep one okcode version per store; a downgrade costs a full re-index.
 - **`OKCODE_BUSY`**: a call-graph question (callers, callees, impact, importers, refs, …) while another process relinks
   the same store waits up to 10 s, then rejects with `OKCODE_BUSY` (naming that process). Retry it.
 - **CLI `grep` on a small workspace does not update the index.** It reads the files as they are (as fresh as the

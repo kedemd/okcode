@@ -18,7 +18,8 @@ created outside okcode are seen without a sync, and the first call-graph query a
   and reverse postings (`tf:` / `ts:` / `n:` -> `"<id36>:<row>,…"`) diffed on every replace, in one okdb type with no
   okdb index (was `links` + 3 indexes). django: the call-graph build writes 2.8 s instead of 3.2 s, the store is 186 MB
   instead of 224 MB; callers / importers of the hottest django and WordPress targets answer within ~10–50 ms of before
-  (a postings read, then only the chunks holding the rows). A format-3 store relinks, nothing else is rebuilt.
+  (a postings read, then only the chunks holding the rows). A format-3 store (okcode 1.1.0) relinks, nothing else is rebuilt; okcode 1.x on a format-4
+  store removes and rebuilds it, embeddings included (UPGRADING).
 - callers: the three tiers read each target's rows once, and a wave of targets at once.
 - **CLI `grep` on a small local workspace skips the store**: below the trigram thresholds (10,000 text files, 100 MB)
   and with the default store (`<root>/.okcode`), it lists the tree and scans the text files with the same grep, without

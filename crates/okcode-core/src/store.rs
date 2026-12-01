@@ -1133,10 +1133,17 @@ impl Store {
                 let first = db.call("env", Some(&env_name), "getRange", vec![json!(SYMBOLS), json!({ "limit": 1 })]).unwrap_or(Value::Null);
                 let has_rows = first.as_array().is_some_and(|a| !a.is_empty());
                 let format = db.call("env", Some(&env_name), "get", vec![json!(META), json!("format")]).ok().and_then(|v| v.get("v").and_then(Value::as_u64));
-                // STORE_FORMAT 3 -> 4 changed only the link table: it is dropped and relinked, the rest stays.
+                // STORE_FORMAT 3 (okcode 1.1.0) -> 4 changed only the link table: it is dropped and relinked, the rest
+                // stays. A failed drop fails the open (the store is not marked 4): `linkfiles` rows left over an empty
+                // `linkpack` would mark every file linked. Already gone (another process migrated it): fine.
                 if has_rows && format == Some(3) {
                     for ty in [CALLS, CALLFILES] {
-                        let _ = db.call("env", Some(&env_name), "dropType", vec![json!(ty)]);
+                        match db.call("env", Some(&env_name), "dropType", vec![json!(ty)]) {
+                            Err(e) if e.code.as_deref() != Some("TYPE_NOT_REGISTERED") => {
+                                return Err(Error::msg(format!("{env_name}: dropping the old call graph ({ty}) for the store format 4 failed: {}", e.message)));
+                            }
+                            _ => {}
+                        }
                     }
                     if let Some(l) = &opts.log {
                         l(&format!("[okcode] {env_name}: call graph storage changed — it is relinked"));

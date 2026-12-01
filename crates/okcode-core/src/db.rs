@@ -176,8 +176,10 @@ fn owner_must_open<T>(r: &std::result::Result<T, BridgeError>) -> bool {
 }
 
 /// `[scope, env, method, args]`
+/// (built by hand: `json!` would serialize a deep copy of `args`, which can be a whole commit)
 fn request(scope: &str, env: Option<&str>, method: &str, args: Vec<Value>) -> Value {
-    json!([scope, env, method, args])
+    let env = env.map_or(Value::Null, |e| Value::String(e.into()));
+    Value::Array(vec![Value::String(scope.into()), env, Value::String(method.into()), Value::Array(args)])
 }
 
 impl DbHost {

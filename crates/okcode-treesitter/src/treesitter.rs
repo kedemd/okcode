@@ -1142,13 +1142,14 @@ pub fn extract_for(id: &str, path: &str, text: &str) -> Result<Value, String> {
     let root = tree.root_node();
     let (symbols, imports, references) = read_tree(id, cfg, &src, root, &g);
     let exports: Vec<Value> = symbols.iter().filter(|s| s.get("exported").is_some() && s.get("parent").is_none()).map(|s| s["name"].clone()).collect();
-    let mut out = json!({
-        "symbols": symbols,
-        "imports": imports,
-        "exports": exports,
-        "references": references,
-        "analyzerVersion": format!("{}:q{}.{}", manifest_version(id), cfg.query_version, cfg.import_query_version),
-    });
+    // (built by hand: `json!` would serialize a copy of each list)
+    let mut out = Map::with_capacity(6);
+    out.insert("symbols".into(), Value::Array(symbols));
+    out.insert("imports".into(), Value::Array(imports));
+    out.insert("exports".into(), Value::Array(exports));
+    out.insert("references".into(), Value::Array(references));
+    out.insert("analyzerVersion".into(), Value::String(format!("{}:q{}.{}", manifest_version(id), cfg.query_version, cfg.import_query_version)));
+    let mut out = Value::Object(out);
     // The lines of the ERROR/MISSING nodes (1-based, distinct, first SYNTAX_ERROR_LINES): a parse that
     // recovered — symbols past an error may be missing. Absent on a clean parse.
     let lines = syntax_error_lines(&src, root);

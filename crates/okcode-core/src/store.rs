@@ -237,6 +237,11 @@ pub struct Quote {
 // ── small JS-semantics helpers ─────────────────────────────────────────────
 
 
+/// An object of owned values, in order (`json!({ ... })` would serialize a copy of each).
+fn obj<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    Value::Object(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+}
+
 fn truthy(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) => false,
@@ -2647,7 +2652,7 @@ impl Store {
                 let mut c = 0;
                 while !stored.is_empty() {
                     let rest = stored.split_off(stored.len().min(PACK_ROWS));
-                    acts.push(put(LINKPACK, Value::String(format!("p:{k}:{c}")), json!({ "rows": std::mem::replace(&mut stored, rest) })));
+                    acts.push(put(LINKPACK, Value::String(format!("p:{k}:{c}")), obj([("rows", Value::Array(std::mem::replace(&mut stored, rest)))])));
                     c += 1;
                 }
                 acts.extend((c..old_n).map(|c| rm(LINKPACK, json!(format!("p:{k}:{c}")))));
@@ -3044,7 +3049,9 @@ impl Store {
                 Value::Object(m)
             };
             // one item per FILE: its removes and puts commit atomically; a failing file fails alone
-            let mut items: Vec<(String, bool, Option<String>, Option<BatchCall>)> = Vec::new(); // (rel, logged, bad, request)
+            // (rel, logged, bad, has a request); the requests themselves go to `reqs`, in item order
+            let mut items: Vec<(String, bool, Option<String>, bool)> = Vec::new();
+            let mut reqs: Vec<BatchCall> = Vec::new();
             for (rel, st) in removals.iter().zip(stale_r) {
                 let mut acts = vec![rm(FILES, json!(rel))];
                 acts.extend(st.iter().map(|k| rm(SYMBOLS, k.clone())));
@@ -3057,11 +3064,12 @@ impl Store {
                 if !self.has_row(CALLFILES, rel) {
                     acts.extend(self.id_removals(&[rel]));
                 }
-                items.push((rel.clone(), false, None, Some(self.env_req("commit", vec![Value::Array(acts)]))));
+                reqs.push(self.env_req("commit", vec![Value::Array(acts)]));
+                items.push((rel.clone(), false, None, true));
             }
             for (f, st) in staged.into_iter().zip(stale_s) {
                 if let Some(m) = f.bad {
-                    items.push((f.rel, f.logged, Some(m), None));
+                    items.push((f.rel, f.logged, Some(m), false));
                     continue;
                 }
                 // Stale symbol rows go first, so a symbol deleted from the source does not linger in the graph.
@@ -3075,16 +3083,16 @@ impl Store {
                     acts.push(put(FILEREFS, json!(f.rel), r));
                 }
                 acts.extend(f.symbols.into_iter().map(|(k, v)| put(SYMBOLS, Value::String(k), v)));
-                items.push((f.rel, false, None, Some(self.env_req("commit", vec![Value::Array(acts)]))));
+                reqs.push(self.env_req("commit", vec![Value::Array(acts)]));
+                items.push((f.rel, false, None, true));
             }
-            let reqs: Vec<BatchCall> = items.iter().filter_map(|i| i.3.clone()).collect();
             let mut results = self.db.call_batch(false, reqs)?.into_iter();
             let (mut written, mut failed) = (0usize, Vec::new());
             for (rel, logged, bad, req) in items {
                 let r: std::result::Result<(), String> = match (bad, req) {
                     (Some(m), _) => Err(m),
-                    (None, Some(_)) => results.next().unwrap_or(Ok(Value::Null)).map(|_| ()).map_err(|e| e.message),
-                    (None, None) => Ok(()),
+                    (None, true) => results.next().unwrap_or(Ok(Value::Null)).map(|_| ()).map_err(|e| e.message),
+                    (None, false) => Ok(()),
                 };
                 match r {
                     Ok(()) => written += 1,
@@ -3195,7 +3203,7 @@ impl Store {
         let deps = if has_deps {
             let imports = take_or("imports", json!([]));
             let exports = take_or("exports", json!([]));
-            Some(json!({ "imports": imports, "exports": exports }))
+            Some(obj([("imports", imports), ("exports", exports)]))
         } else {
             None
         };
@@ -3236,7 +3244,7 @@ impl Store {
                 .collect(),
             _ => Vec::new(),
         };
-        let refs = has_refs.then(|| json!({ "references": refs }));
+        let refs = has_refs.then(|| obj([("references", Value::Array(refs))]));
         // The lines a recovering parser hit ERROR/MISSING nodes at (coverage reports the file as partial).
         if let Some(Value::Array(a)) = file.get_mut("syntaxErrors") {
             if !a.is_empty() {

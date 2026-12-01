@@ -169,6 +169,15 @@ describe('compact answers (golden files)', () => {
         assert.match(await t.render('code_impact', { full: true }), /^changes since HEAD: 1 file\(s\), 1 symbol\(s\) changed/);
     });
 
+    it('CLI grep speaks CLI: no tool names or tool arguments in its compact text', () => {
+        const g = cli(['grep', 'hit', '--max', '3']);
+        assert.match(g, /^grep "hit" in compact — /);
+        assert.match(g, /continue with --(offset|page) \d+\]/);
+        assert.match(g, /\[okcode read <file>:<from>-<to> for more around a line; okcode edit to change one\]\n$/);
+        assert.doesNotMatch(g, /code_grep|code_read|code_edit|offset=|output:'|max_per_file|glob\/paths/);
+        assert.match(cli(['grep', 'hit', '--max', '3', '--full']), /^code_grep "hit"/);
+    });
+
     it('every cut answer has its bracketed line and a header with its rows', async () => {
         const answers = [
             cli(['callers', 'Hub.hit', '--names']), cli(['callers', 'Hub.hit', '--names', '--offset', '100']), cli(['impact', 'Hub.hit', '--names', '--limit', '5']),

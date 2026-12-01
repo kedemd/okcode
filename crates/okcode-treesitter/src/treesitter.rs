@@ -260,8 +260,25 @@ pub fn lang_of(path: &str) -> &'static str {
 
 struct Grammar {
     parser: RefCell<Parser>,
-    query: Query,
-    import_query: Option<Query>,
+    lang: Language,
+    id: &'static str,
+    tsx: bool,
+    /// the tags and imports queries, compiled when first run (Python's are not run: pytags.rs)
+    queries: std::cell::OnceCell<Result<(Query, Option<Query>), String>>,
+}
+
+impl Grammar {
+    fn queries(&self) -> Result<&(Query, Option<Query>), String> {
+        let (id, lang) = (self.id, &self.lang);
+        self.queries
+            .get_or_init(|| {
+                let query = Query::new(lang, &query_text_for(id, self.tsx)).map_err(|e| format!("{id} tags query: {e}"))?;
+                let import_query = Some(Query::new(lang, import_query_text_for(id)).map_err(|e| format!("{id} imports query: {e}"))?);
+                Ok((query, import_query))
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
 }
 
 thread_local! {
@@ -330,9 +347,7 @@ fn grammar_for(id: &str, path: &str) -> Result<Rc<Grammar>, String> {
     let lang = language_for(id, tsx);
     let mut parser = Parser::new();
     parser.set_language(&lang).map_err(|e| e.to_string())?;
-    let query = Query::new(&lang, &query_text_for(id, tsx)).map_err(|e| format!("{id} tags query: {e}"))?;
-    let import_query = Some(Query::new(&lang, import_query_text_for(id)).map_err(|e| format!("{id} imports query: {e}"))?);
-    let g = Rc::new(Grammar { parser: RefCell::new(parser), query, import_query });
+    let g = Rc::new(Grammar { parser: RefCell::new(parser), lang, id: cfg.id, tsx, queries: std::cell::OnceCell::new() });
     GRAMMARS.with(|m| m.borrow_mut().insert(key, g.clone()));
     Ok(g)
 }
@@ -1121,12 +1136,15 @@ fn build_imports(src: &Src, matches: Vec<ImportCaps>) -> Vec<(usize, Value)> {
 }
 
 /// Everything read from one parse: (symbols, imports, references).
-fn read_tree(id: &str, cfg: &Cfg, src: &Src, root: Node, g: &Grammar) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+fn read_tree(id: &str, cfg: &Cfg, src: &Src, root: Node, g: &Grammar) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>), String> {
     // Python: both queries and the scope pass from one walk (pytags.rs); the other languages run the queries.
     let py = (id == "python" && !query_python()).then(|| Arena::new(root));
     let (tags, import_matches) = match &py {
         Some(a) => (crate::pytags::tags(a), crate::pytags::imports(a)),
-        None => (query_tags(&g.query, root, src.b), query_imports(&g.import_query, root, src.b)),
+        None => {
+            let (tags, imports) = g.queries()?;
+            (query_tags(tags, root, src.b), query_imports(imports, root, src.b))
+        }
     };
     let (symbols, mut refs) = build_symbols(cfg, src, tags);
     let mut imports = build_imports(src, import_matches);
@@ -1159,7 +1177,7 @@ fn read_tree(id: &str, cfg: &Cfg, src: &Src, root: Node, g: &Grammar) -> (Vec<Va
         _ => {}
     }
     refs.extend(binds.into_iter().map(|(at, name, of)| Ref { at: (at, at), name, kind: "bind".into(), line: src.line_of(at), recv: None, of: Some(of) }));
-    (symbols, imports.into_iter().map(|x| x.1).collect(), refs.iter().map(ref_json).collect())
+    Ok((symbols, imports.into_iter().map(|x| x.1).collect(), refs.iter().map(ref_json).collect()))
 }
 
 fn ref_json(r: &Ref) -> Value {
@@ -1202,7 +1220,7 @@ pub fn extract_for(id: &str, path: &str, text: &str) -> Result<Value, String> {
     let tree = g.parser.borrow_mut().parse(text, None).ok_or("tree-sitter parse failed")?;
     let src = Src::new(text);
     let root = tree.root_node();
-    let (symbols, imports, references) = read_tree(id, cfg, &src, root, &g);
+    let (symbols, imports, references) = read_tree(id, cfg, &src, root, &g)?;
     let exports: Vec<Value> = symbols.iter().filter(|s| s.get("exported").is_some() && s.get("parent").is_none()).map(|s| s["name"].clone()).collect();
     // (built by hand: `json!` would serialize a copy of each list)
     let mut out = Map::with_capacity(6);
@@ -1284,7 +1302,7 @@ pub fn extract_jsx_fallback(text: &str) -> Result<Value, String> {
     let src = Src::new(text);
     let root = tree.root_node();
     let has_errors = !collect_syntax_errors(root).is_empty();
-    let (symbols, imports, references) = read_tree("typescript", cfg, &src, root, &g);
+    let (symbols, imports, references) = read_tree("typescript", cfg, &src, root, &g)?;
     let exports: Vec<Value> = symbols.iter().filter(|s| s.get("exported").is_some() && s.get("parent").is_none()).map(|s| s["name"].clone()).collect();
     Ok(json!({
         "symbols": symbols, "imports": imports, "exports": exports, "references": references,

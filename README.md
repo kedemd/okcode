@@ -109,7 +109,7 @@ okcode find retry --store /data/okcode --id api   # a shared store holding many 
 
 | group   | methods                                                                                                                       |
 | ------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| look up | `find(q, { kind, path, limit, offset })`, `ask(q, { profile, path, limit })`, `refs(q, { limit, offset })`, `importers(file)`, `callers(symbol, { depth, includeAmbiguous, limit })`, `callees(symbol)`, `subtypes(type, { depth })`, `supertypes(type, { depth })`, `impact({ since, depth })` or `impact(symbol, { depth })`, `docs(symbol \| file)`, `coverage({ dir, lang })`, `mentions(text)`, `grep(pattern, opts)`, `glob(patterns)`, `outline(file)`, `structure({ dir })`, `files({ dir, lang, stat })`, `symbols(file, { kind, stat })`, `packages({ refresh })`, `package(name)`, `isLibraryPath(rel)` |
+| look up | `find(q, { kind, path, limit, offset })`, `ask(q, { profile, path, limit })`, `refs(q, { limit, offset })`, `importers(file)`, `callers(symbol, { depth, includeAmbiguous, limit, ambiguousLimit, ambiguousOffset })`, `callees(symbol)`, `subtypes(type, { depth })`, `supertypes(type, { depth })`, `impact({ since, depth })` or `impact(symbol, { depth, ambiguousLimit, ambiguousOffset })`, `docs(symbol \| file)`, `coverage({ dir, lang })`, `mentions(text)`, `grep(pattern, opts)`, `glob(patterns)`, `outline(file)`, `structure({ dir })`, `files({ dir, lang, stat })`, `symbols(file, { kind, stat })`, `packages({ refresh })`, `package(name)`, `isLibraryPath(rel)` |
 | read    | `read(symbol \| file#name \| file \| file:a-b)`, `readFile(file, { maxLines })`, `readAt(file, a, b, at?)` — results carry `body` and `at` |
 | edit    | `edit(target, body, { at })`, `editBatch({ at, edits: [{ target, body }] })`, `writeAt(file, a, b, body, { at })`, `writeWholeFile(file, text, { create \| expectedHash })`, `syntaxCheck(file)` (`node --check` on the target, through the facade's `exec`) |
 | manage  | `sync({ force })`, `refresh()`, `flush()`, `stats()`, `scanWarnings()`, `close()`                                              |
@@ -137,9 +137,12 @@ A host adds its own analysers with `registerExtension({ id, match, analyze, vers
 `registerExtractor(lang, fn)`: `extract()` and the workspaces' indexing use them for the textual paths they claim (a
 new `version` re-analyses those files on the next scan); every other path keeps the built-in analysis.
 
-**Model-facing tools** — `require('@kedem/okcode/lib/tools').createTools({ workspace: async (hint) => ws, workspaces })` →
+**Model-facing tools** — `require('@kedem/okcode/lib/tools').createTools({ workspace: async (hint) => ws, workspaces, grepMaxChars, verbosity })` →
 `{ schemas(), render(name, args), TOOLS }` for `code_map`, `code_find`, `code_callers`, `code_impact`, `code_grep`, `code_glob`, `code_outline`,
-`code_read`, `code_package`, `code_ask`, `code_edit`, `code_write`. `render` resolves to text and never throws.
+`code_read`, `code_package`, `code_ask`, `code_edit`, `code_write`. `render` resolves to text and never throws. The
+look-up answers are compact (see the CLI below); `verbosity: 'full'`, or `full: true` on one call, gives okcode 1.x's
+fuller text (binding kinds, docs, spans, `at=`, scope prose). `code_callers` / `code_impact` take `names: true` and
+`offset` as the CLI takes `--names` / `--offset`.
 
 ## CLI
 
@@ -148,14 +151,33 @@ new `version` re-analyses those files on the next scan); every other path keeps 
 - look up: `structure`, `find`, `refs`, `callers`, `callees`, `supertypes`, `subtypes`, `impact`, `docs`, `importers`, `coverage`, `grep`, `glob`, `outline`, `read`, `read-at`, `packages`, `ask`
 - edit: `edit`, `edit-batch`, `write`, `check`
 - manage: `status`, `sync [--force] [--no-wait]`, `reset --scope vectors|fts|all`, `embedders`, `workspaces`, `remove-workspace`, `stats`
-- flags: `--root`, `--store`, `--id`, `--fts full|symbols`, `--embedder-config FILE`, `--license FILE`, `--json`
+- flags: `--root`, `--store`, `--id`, `--fts full|symbols`, `--embedder-config FILE`, `--license FILE`, `--json`, `--full`
 - environment: `OKCODE_VERBOSE=1` prints which binary (path, version) runs and routes okdb's log to stderr; `OKDB_LICENSE_FILE` installs a license on every open.
+
+Answers are compact: a path printed once over its rows, signatures without their keyword (`fn Signer.sign(self,
+value)`), no docs or `at=` except where the next command needs it (`read`, the edit receipts). callers and impact answer
+with one list of sites grouped by file, `~` marking a PHP call bound only by a unique name and `?` a call site bound by
+name only; many name-only sites are counted in one line (`--names` lists them), a long list pages with `--offset N`.
+`--full` prints okcode 1.x's text.
+
+```text
+$ okcode callers django/core/signing.py#Signer.signature
+callers of django/core/signing.py#Signer.signature: 16 site(s) — 2 bound, 14 ?
+  ? = name only, not bound to this definition (2 definitions share the name)
+django/core/signing.py
+  245 Signer.sign
+  252 Signer.unsign
+django/utils/inspect.py  ?
+  160 signature (inspect.)
+…
+```
 
 `okcode impact` maps the uncommitted changes (or `--since REF`) to the functions they touch, their callers and the tests
 among them; `okcode impact <symbol|file#symbol> [--depth N]` asks the same about one definition before it is changed. A
 name several definitions share lists them and exits 1 (pick one as `file#symbol`); call sites bound only by name are
-listed apart. The answer always ends with its scope (only resolved calls are walked: not a function passed or stored as
-a value, nor dynamic calls) and an `incomplete:` line for each thing that may be missing for this symbol. In JSON,
+tagged `?` and never counted as callers. The answer ends with one `incomplete:` line naming what may be missing for
+this symbol; `--full` also prints its scope (only resolved calls are walked: not a function passed or stored as a
+value, nor dynamic calls) and one `incomplete:` line per reason. In JSON,
 `reasons` are those lines, `scope` the rest, and `complete` is true only when there is no reason and the scope leaves
 nothing out, so it is `false` today; check `reasons` to tell one answer from another. Name-only test lists are cut to 20
 (`testsTotal`, `testsAtLeast`).

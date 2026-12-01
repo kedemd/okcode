@@ -161,6 +161,18 @@ describe('compact answers (golden files)', () => {
         assert.match(next, /\? = name only/);
     });
 
+    it('the schemas offer full / names / offset and describe the compact answers', () => {
+        const defs = Object.fromEntries(tools.schemas().map((d) => [d.name, d]));
+        for (const t of ['code_find', 'code_callers', 'code_impact', 'code_grep', 'code_outline', 'code_ask']) assert.equal(defs[t].parameters.properties.full.type, 'boolean', t);
+        for (const t of ['code_callers', 'code_impact']) {
+            assert.equal(defs[t].parameters.properties.names.type, 'boolean', t);
+            assert.equal(defs[t].parameters.properties.offset.type, 'number', t);
+        }
+        assert.doesNotMatch(defs.code_outline.description, /and the file's "at"/);
+        assert.doesNotMatch(defs.code_callers.description, /listed apart as ambiguous/);
+        assert.match(defs.code_callers.description, /one list of call sites/);
+    });
+
     it('JSON is unchanged by the compact form', () => {
         const j = JSON.parse(cli(['callers', 'Hub.hit', '--json']));
         assert.deepEqual([j.ambiguous.sites, j.ambiguous.shown.length], [110, 8]);

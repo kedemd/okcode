@@ -1,7 +1,30 @@
 # Upgrading to the next release (unreleased)
 
 Method and CLI command names stay, and an existing store opens as is. Breaking: `close()` is final, `includeAmbiguous`
-changes the shape of `callers`, and the CLI is the native binary (some error texts differ).
+changes the shape of `callers`, the CLI is the native binary (some error texts differ), and **the text answers are
+compact by default** (JSON and the library's return values are unchanged).
+
+- **Compact text answers.** The text of `okcode callers / impact <symbol> / find / refs / importers / outline / grep /
+  ask` and of the `code_*` tools changed; anything that parses it must change too, or ask for the old text:
+  `--full` on the CLI, `full: true` on a tool call, or `createTools({ verbosity: 'full' })` for every call (a call's own
+  `full` wins). `--json` and the workspace methods return exactly what they did. In the compact form:
+  - callers and impact answer with **one list** grouped by file (path once, then `line Caller`): bound rows untagged,
+    `~` = a PHP call bound only because one definition has the name, `?` = a call site bound by name only. The header
+    counts sites per tag and a legend line explains each tag that occurs. Name-only sites are listed when they are few
+    (at most 30, and while bound or `~` rows exist only if at most 3 definitions share the name), else one line counts
+    them; `--names` / `names: true` lists them anyway. A long list pages with `--offset N` / `offset=N`, cutting `?`
+    rows before `~` before bound ones. The binding kind (`[import]`, `[this]`, …) and `file#` caller prefixes are
+    `--full` only; `×n` is on every row. impact keeps its tests per tier and ends with one `incomplete:` line of
+    counts; the `scope:` prose is `--full` only.
+  - find: `fn Class.method(params)  file:a-b`, rank order kept, a file's consecutive hits under one path line; docs,
+    spans, `[exported]` and `at=` are `--full` only. outline: `a-b signature` rows, members under their class, a
+    count of importers instead of the list, no docs, `at=` or read hint. importers: a directory shared by consecutive
+    rows printed once, the kind only when it is not `import`. refs: per file its label once and per enclosing symbol
+    its lines, text only for textual hits in code. grep and ask drop `at=` (read and the edit receipts keep it).
+  - Footers are written for the reader: the CLI says `--offset N` / `--names`, the tools `offset=N` / `names: true`.
+- **`callers` / `impact(symbol)` take `ambiguousLimit` and `ambiguousOffset`**: how many name-only sites
+  `ambiguous.shown` / `nameOnly.shown` list (default 8 / 100, as before) and from where. A bridged workspace (a host's own
+  object) may ignore them; the compact text then says how many sites it could not list.
 
 - **`close()` is final.** `ws.close()` and `oc.close()` let calls in flight finish, then refuse every later call with
   `OKCODE_CLOSED` (it used to be a flush, after which the object went on working). A workspace object you kept after

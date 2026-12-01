@@ -7,6 +7,19 @@ created outside okcode are seen without a sync, and the first call-graph query a
 
 **Changes**
 
+- **Compact text answers by default** (breaking for anything that parses the text; `--json` and the library's return
+  values are unchanged): `okcode callers / impact <symbol> / find / refs / importers / outline / grep / ask` and the
+  `code_*` tools. callers and impact answer with one list of sites grouped by file (`~` = PHP unique name, `?` = name
+  only, a legend for each tag that occurs, `×n` on every row, no binding kinds); name-only sites are listed while few,
+  else counted in one line (`--names` / `names: true` lists them); long lists page with `--offset N` (`offset=N` in the
+  tools), dropping `?` before `~` before bound rows. find prints `fn Class.method(params)  file:a-b` in rank order,
+  outline `a-b signature` rows with members indented and an importer count, importers share directories, refs print
+  per file its label and per enclosing symbol its lines (text only for textual hits in code); grep and ask drop `at=`.
+  `--full`, `full: true` or `createTools({ verbosity: 'full' })` print okcode 1.x's text. The renderers of both
+  surfaces live in `okcode-core` `render::`; `callers` / `impact(symbol)` take `ambiguousLimit` / `ambiguousOffset`;
+  the tool schemas gain `full` (look-ups), `names` and `offset` (`code_callers`, `code_impact`), and their
+  descriptions say what the compact answers hold. See UPGRADING.
+
 - Requires `@kedem/okdb` ^3.4.1 (was ^3.3.1): its builds park (`buildParks`), so the trigram index, the deferred
   full-text builds and `containsQuery` are on by default; its faster full-text builds and cross-process wake (no
   multicast needed) bring a fresh django index to ~8.5 s. The licence tests skip on the published bundle (it trusts only

@@ -1097,6 +1097,69 @@ fn row_str<'a>(row: &'a Value, k: &str) -> Option<&'a str> {
     row.get(k).and_then(Value::as_str)
 }
 
+/// One file's rows, already encoded as the put actions of its commit (the stale symbol removes go first).
+struct StagedBytes {
+    rel: String,
+    /// for `prefetch`: the row's `indexed` and `hash`
+    indexed: bool,
+    hash: String,
+    warnings: Vec<String>,
+    bad: Option<String>,
+    logged: bool,
+    /// `{action: "put", args: [type, key, row]}` after one another, MessagePack, and how many
+    puts: Vec<u8>,
+    n_puts: usize,
+}
+
+/// The head of a put action up to its key: `{action: "put", args: [ty, ` (key, then value follow).
+fn put_head(ty: &str, o: &mut Vec<u8>) {
+    use okcode_okdb::wire::put;
+    put::map(2, o);
+    put::str("action", o);
+    put::str("put", o);
+    put::str("args", o);
+    put::arr(3, o);
+    put::str(ty, o);
+}
+
+/// `json!(n)` of a u64
+fn put_u64(n: u64, o: &mut Vec<u8>) {
+    match i64::try_from(n) {
+        Ok(i) => okcode_okdb::wire::put::int(i, o),
+        Err(_) => okcode_okdb::wire::put::value(&json!(n), o),
+    }
+}
+
+impl Staged {
+    /// As the commit writes it.
+    fn encoded(self) -> StagedBytes {
+        use okcode_okdb::wire::put;
+        let indexed = self.row.get("indexed") != Some(&Value::Bool(false));
+        let hash = self.row.get("hash").and_then(Value::as_str).unwrap_or("").to_string();
+        let mut puts = Vec::new();
+        let mut n_puts = 0;
+        if self.bad.is_none() {
+            let mut one = |ty: &str, key: &Value, v: &Value| {
+                put_head(ty, &mut puts);
+                put::value(key, &mut puts);
+                put::value(v, &mut puts);
+                n_puts += 1;
+            };
+            one(FILES, &json!(self.rel), &self.row);
+            if let Some(d) = &self.deps {
+                one(FILEDEPS, &json!(self.rel), d);
+            }
+            if let Some(r) = &self.refs {
+                one(FILEREFS, &json!(self.rel), r);
+            }
+            for (k, v) in &self.symbols {
+                one(SYMBOLS, &Value::String(k.clone()), v);
+            }
+        }
+        StagedBytes { rel: self.rel, indexed, hash, warnings: self.warnings, bad: self.bad, logged: self.logged, puts, n_puts }
+    }
+}
+
 /// One file's rows, ready to write.
 struct Staged {
     rel: String,
@@ -3002,8 +3065,12 @@ impl Store {
     /// one bad row aborts every file in it, so a failed batch is retried a file at a time, and only
     /// the file that cannot be written is left out (its old rows stay, and it comes back in `failed`).
     pub fn save_files(&self, saves: &[FileRecord], removals: &[String]) -> Result<SaveOutcome> {
-        let rows: Vec<Value> = saves.iter().map(|f| f.to_json(false)).collect();
-        self.save_files_owned(rows, removals)
+        if saves.is_empty() && removals.is_empty() {
+            return Ok(SaveOutcome::default());
+        }
+        self.assign_ids(&saves.iter().map(|f| f.rel.clone()).collect::<Vec<_>>())?;
+        let staged: Vec<StagedBytes> = saves.iter().map(|f| self.stage_record(f)).collect();
+        self.save_staged(staged, removals)
     }
 
     /// saveFiles on JS-shaped records (what the binding hands over): nothing is lost to a typed round trip.
@@ -3018,7 +3085,12 @@ impl Store {
         }
         let new_rels: Vec<String> = saves.iter().map(|f| indexed_text(f.get("rel"))).collect();
         self.assign_ids(&new_rels)?;
-        let staged: Vec<Staged> = saves.into_iter().map(|f| self.stage(f)).collect();
+        let staged: Vec<StagedBytes> = saves.into_iter().map(|f| self.stage(f).encoded()).collect();
+        self.save_staged(staged, removals)
+    }
+
+    fn save_staged(&self, staged: Vec<StagedBytes>, removals: &[String]) -> Result<SaveOutcome> {
+        use okcode_okdb::wire::put;
         self.prefetch(&staged);
         let removals: Vec<String> = removals.to_vec();
         let (log, fts, content_fts, drains) = (self.log.clone(), self.fts, self.content_fts, self.drains);
@@ -3043,16 +3115,11 @@ impl Store {
                 .collect::<Result<_>>()?;
             let (stale_r, stale_s) = stale.split_at(removals.len());
             let rm = |ty: &str, key: Value| json!({ "action": "remove", "args": [ty, key] });
-            let put = |ty: &str, key: Value, v: Value| -> Value {
-                let mut m = Map::with_capacity(2);
-                m.insert("action".into(), Value::String("put".into()));
-                m.insert("args".into(), Value::Array(vec![Value::String(ty.into()), key, v]));
-                Value::Object(m)
-            };
             // one item per FILE: its removes and puts commit atomically; a failing file fails alone
-            // (rel, logged, bad, has a request); the requests themselves go to `reqs`, in item order
+            // (rel, logged, bad, has a request); the requests themselves (each commit's args, encoded) go to
+            // `reqs`, in item order
             let mut items: Vec<(String, bool, Option<String>, bool)> = Vec::new();
-            let mut reqs: Vec<BatchCall> = Vec::new();
+            let mut reqs: Vec<Vec<u8>> = Vec::new();
             for (rel, st) in removals.iter().zip(stale_r) {
                 let mut acts = vec![rm(FILES, json!(rel))];
                 acts.extend(st.iter().map(|k| rm(SYMBOLS, k.clone())));
@@ -3065,7 +3132,7 @@ impl Store {
                 if !self.has_row(CALLFILES, rel) {
                     acts.extend(self.id_removals(&[rel]));
                 }
-                reqs.push(self.env_req("commit", vec![Value::Array(acts)]));
+                reqs.push(okcode_okdb::wire::encode(&json!([acts])));
                 items.push((rel.clone(), false, None, true));
             }
             for (f, st) in staged.into_iter().zip(stale_s) {
@@ -3074,20 +3141,18 @@ impl Store {
                     continue;
                 }
                 // Stale symbol rows go first, so a symbol deleted from the source does not linger in the graph.
-                let mut acts: Vec<Value> = st.iter().map(|k| rm(SYMBOLS, k.clone())).collect();
-                acts.reserve(f.symbols.len() + 3);
-                acts.push(put(FILES, json!(f.rel), f.row));
-                if let Some(d) = f.deps {
-                    acts.push(put(FILEDEPS, json!(f.rel), d));
+                // (`[[...removes, ...puts]]`, the puts as staged)
+                let mut args = Vec::with_capacity(f.puts.len() + 32 * st.len() + 8);
+                put::arr(1, &mut args);
+                put::arr(st.len() + f.n_puts, &mut args);
+                for k in st {
+                    put::value(&rm(SYMBOLS, k.clone()), &mut args);
                 }
-                if let Some(r) = f.refs {
-                    acts.push(put(FILEREFS, json!(f.rel), r));
-                }
-                acts.extend(f.symbols.into_iter().map(|(k, v)| put(SYMBOLS, Value::String(k), v)));
-                reqs.push(self.env_req("commit", vec![Value::Array(acts)]));
+                args.extend_from_slice(&f.puts);
+                reqs.push(args);
                 items.push((f.rel, false, None, true));
             }
-            let mut results = self.db.call_batch(false, reqs)?.into_iter();
+            let mut results = self.db.commit_batch(&self.env_name, reqs)?.into_iter();
             let (mut written, mut failed) = (0usize, Vec::new());
             for (rel, logged, bad, req) in items {
                 let r: std::result::Result<(), String> = match (bad, req) {
@@ -3139,17 +3204,17 @@ impl Store {
 
     /// Read, on THIS thread (a save never runs on the JS thread or the db owner), the text of every
     /// indexable file the workspace's text cache no longer holds, and stash it for the resolvers.
-    fn prefetch(&self, staged: &[Staged]) {
+    fn prefetch(&self, staged: &[StagedBytes]) {
         if !self.drains || (!self.content_fts && !self.has_profiles()) {
             return;
         }
         let source = self.text_source.read().ok().and_then(|g| g.clone());
         let mut need: Vec<(String, String)> = Vec::new();
         for f in staged {
-            if f.row.get("indexed") == Some(&Value::Bool(false)) {
+            if !f.indexed {
                 continue;
             }
-            let hash = f.row.get("hash").and_then(Value::as_str).unwrap_or("").to_string();
+            let hash = f.hash.clone();
             if source.as_ref().is_some_and(|s| matches!(s(&f.rel, &hash), Cached::Text(_))) {
                 continue;
             }
@@ -3254,12 +3319,17 @@ impl Store {
         }
         let row = Value::Object(row);
         let mut warnings = Vec::new();
-        let mut symbols = Vec::new();
         let syms: Vec<Value> = match file.get_mut("symbols") {
             Some(Value::Array(a)) => std::mem::take(a),
             _ => Vec::new(),
         };
-        for mut s in syms {
+        let symbols = syms.into_iter().enumerate().map(|(i, s)| self.stage_symbol(&rel, i, s, &mut warnings)).collect();
+        Staged { rel, row, symbols, deps, refs, warnings, bad: None, logged: false }
+    }
+
+    /// One symbol row as it is written (key, row): `stage`'s, for the `n`th symbol of `rel`.
+    fn stage_symbol(&self, rel: &str, n: usize, mut s: Value, warnings: &mut Vec<String>) -> (String, Value) {
+        {
             let name = indexed_text(s.get("name"));
             if s.get("name").and_then(Value::as_str) != Some(name.as_str()) {
                 warnings.push(format!("[okcode] {rel}: symbol name {} is not a string — stored as \"{name}\"", js_string(s.get("name"))));
@@ -3269,9 +3339,9 @@ impl Store {
                 Some(Value::Number(n)) if n.as_f64().map_or(false, |f| f.fract() == 0.0) => Value::Number(n.clone()),
                 _ => Value::Null,
             };
-            let key = format!("{}:{}", self.key_prefix(&rel), symbols.len());
+            let key = format!("{}:{}", self.key_prefix(rel), n);
             let mut sym = Map::new();
-            sym.insert("file".into(), self.enc_file(&rel));
+            sym.insert("file".into(), self.enc_file(rel));
             sym.insert("name".into(), json!(name));
             for k in ["kind", "lineStart", "lineEnd"] {
                 if let Some(v) = s.get(k) {
@@ -3288,9 +3358,184 @@ impl Store {
             sym.insert("signature".into(), keep("signature", Value::Null));
             sym.insert("doc".into(), keep("doc", json!("")));
             sym.insert("exported".into(), json!(exported));
-            symbols.push((key, Value::Object(sym)));
+            (key, Value::Object(sym))
         }
-        Staged { rel, row, symbols, deps, refs, warnings, bad: None, logged: false }
+    }
+
+    /// `stage(f.to_json(false)).encoded()`, written straight from the record: no `Value` for the rows, the symbols or
+    /// the references (the same bytes; a record or symbol holding a field of an unusual type goes that way instead).
+    fn stage_record(&self, f: &FileRecord) -> StagedBytes {
+        use crate::workspace::refs::{self, Any};
+        use okcode_okdb::wire::put;
+        let Some(x) = refs::stage_extra(f.extra.text()) else { return self.stage(f.to_json(false)).encoded() };
+        let rel = &f.rel;
+        // Every indexed file gets an id, symbols or not (links may target it).
+        let _ = self.id_or_assign(rel);
+        let mut o: Vec<u8> = Vec::with_capacity(256 + 160 * f.symbols.len());
+        let mut n_puts = 0;
+        fn text(s: &Option<String>) -> Option<&str> {
+            s.as_deref().filter(|s| !s.is_empty())
+        }
+        // files
+        let syntax = match &x.syntax_errors {
+            Some(Value::Array(a)) if !a.is_empty() => Some(a),
+            _ => None,
+        };
+        put_head(FILES, &mut o);
+        put::str(rel, &mut o);
+        put::map(10 + usize::from(f.hash.is_some()) + usize::from(syntax.is_some()), &mut o);
+        put::str("rel", &mut o);
+        put::str(rel, &mut o);
+        if let Some(h) = &f.hash {
+            put::str("hash", &mut o);
+            put::str(h, &mut o);
+        }
+        put::str("size", &mut o);
+        put_u64(f.size, &mut o);
+        put::str("mtime", &mut o);
+        match f.mtime {
+            Some(m) => put::f64(m, &mut o),
+            None => put::nil(&mut o),
+        }
+        put::str("lang", &mut o);
+        put::str(&f.lang, &mut o);
+        put::str("lines", &mut o);
+        put_u64(f.lines, &mut o);
+        put::str("parsed", &mut o);
+        put::bool(f.parsed, &mut o);
+        put::str("indexed", &mut o);
+        put::bool(f.indexed, &mut o);
+        for (k, v) in [("reason", text(&f.reason)), ("analyzerVersion", text(&f.analyzer_version))] {
+            put::str(k, &mut o);
+            match v {
+                Some(v) => put::str(v, &mut o),
+                None => put::nil(&mut o),
+            }
+        }
+        put::str("lossless", &mut o);
+        put::bool(f.lossless, &mut o);
+        if let Some(a) = syntax {
+            put::str("syntaxErrors", &mut o);
+            put::arr(a.len(), &mut o);
+            for e in a {
+                put::value(e, &mut o);
+            }
+        }
+        n_puts += 1;
+        // filedeps (a record loaded without its imports leaves the stored row as it is)
+        if !f.deps_pending {
+            put_head(FILEDEPS, &mut o);
+            put::str(rel, &mut o);
+            put::map(2, &mut o);
+            put::str("imports", &mut o);
+            put::value(&f.imports.list_value(), &mut o);
+            put::str("exports", &mut o);
+            put::value(&f.exports.list_value(), &mut o);
+            n_puts += 1;
+        }
+        // filerefs: what `stage` keeps of each reference
+        if let Some(list) = &x.refs {
+            let kept: Vec<(&refs::StoredRef, Option<&str>, &[&str])> = list
+                .iter()
+                .flatten()
+                .filter_map(|r| {
+                    let kind = r.kind.as_ref().and_then(Any::as_str);
+                    let keep: &[&str] = match kind {
+                        Some("call") => &["name", "line", "recv"],
+                        Some("bind") => &["name", "line", "of"],
+                        Some("extends") => &["name", "line", "of", "recv"],
+                        _ => return None,
+                    };
+                    Some((r, kind.filter(|k| *k != "call"), keep))
+                })
+                .collect();
+            put_head(FILEREFS, &mut o);
+            put::str(rel, &mut o);
+            put::map(1, &mut o);
+            put::str("references", &mut o);
+            put::arr(kept.len(), &mut o);
+            for (r, kind, keep) in kept {
+                let field = |k: &str| match k {
+                    "name" => r.name.as_ref(),
+                    "line" => r.line.as_ref(),
+                    "recv" => r.recv.as_ref(),
+                    _ => r.of.as_ref(),
+                };
+                put::map(usize::from(kind.is_some()) + keep.iter().filter(|k| field(k).is_some()).count(), &mut o);
+                if let Some(k) = kind {
+                    put::str("kind", &mut o);
+                    put::str(k, &mut o);
+                }
+                for k in keep {
+                    if let Some(v) = field(k) {
+                        put::str(k, &mut o);
+                        v.put(&mut o);
+                    }
+                }
+            }
+            n_puts += 1;
+        }
+        // symbols
+        let mut warnings = Vec::new();
+        let file = {
+            let mut b = Vec::new();
+            put::value(&self.enc_file(rel), &mut b);
+            b
+        };
+        let prefix = self.key_prefix(rel);
+        for (i, s) in f.symbols.iter().enumerate() {
+            put_head(SYMBOLS, &mut o);
+            n_puts += 1;
+            let Some(p) = s.parts() else {
+                let (k, v) = self.stage_symbol(rel, i, s.to_json(), &mut warnings);
+                put::str(&k, &mut o);
+                put::value(&v, &mut o);
+                continue;
+            };
+            put::str(&format!("{prefix}:{i}"), &mut o);
+            put::map(9 + usize::from(p.kind.is_some()) + usize::from(p.line_start.is_some()) + usize::from(p.line_end.is_some()), &mut o);
+            put::str("file", &mut o);
+            o.extend_from_slice(&file);
+            put::str("name", &mut o);
+            put::str(p.name, &mut o);
+            if let Some(k) = p.kind {
+                put::str("kind", &mut o);
+                match k {
+                    Some(k) => put::str(k, &mut o),
+                    None => put::nil(&mut o),
+                }
+            }
+            for (k, v) in [("lineStart", p.line_start), ("lineEnd", p.line_end)] {
+                if let Some(v) = v {
+                    put::str(k, &mut o);
+                    match v {
+                        Some(n) => put::int(i64::from(n), &mut o),
+                        None => put::nil(&mut o),
+                    }
+                }
+            }
+            for (k, v) in [("start", p.start), ("end", p.end)] {
+                put::str(k, &mut o);
+                match v {
+                    Some(n) => put::int(i64::from(n), &mut o),
+                    None => put::nil(&mut o),
+                }
+            }
+            put::str("path", &mut o);
+            put::str(p.path.filter(|x| !x.is_empty()).unwrap_or(p.name), &mut o);
+            for (k, v) in [("parent", p.parent), ("signature", p.signature)] {
+                put::str(k, &mut o);
+                match v.filter(|x| !x.is_empty()) {
+                    Some(v) => put::str(v, &mut o),
+                    None => put::nil(&mut o),
+                }
+            }
+            put::str("doc", &mut o);
+            put::str(p.doc.unwrap_or(""), &mut o);
+            put::str("exported", &mut o);
+            put::bool(p.exported, &mut o);
+        }
+        StagedBytes { rel: rel.clone(), indexed: f.indexed, hash: f.hash.clone().unwrap_or_default(), warnings, bad: None, logged: false, puts: o, n_puts }
     }
 
     /// The dependency surface. Separate from files and symbols because it has a different lifetime.

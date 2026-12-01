@@ -168,6 +168,9 @@ enum Key {
     Kind,
     Of,
     References,
+    SyntaxErrors,
+    /// `__unencodable` / `__logged`
+    Odd,
     Other,
 }
 
@@ -187,6 +190,8 @@ impl<'de> de::Deserialize<'de> for Key {
                     "kind" => Key::Kind,
                     "of" => Key::Of,
                     "references" => Key::References,
+                    "syntaxErrors" => Key::SyntaxErrors,
+                    "__unencodable" | "__logged" => Key::Odd,
                     _ => Key::Other,
                 })
             }
@@ -212,7 +217,7 @@ impl<'de> de::Deserialize<'de> for Ref<'de> {
                         Key::Recv => r.recv = a.next_value::<Val>()?.str(),
                         Key::Kind => r.kind = a.next_value::<Val>()?.str(),
                         Key::Of => r.of = a.next_value::<Val>()?.str(),
-                        Key::References | Key::Other => {
+                        _ => {
                             a.next_value::<IgnoredAny>()?;
                         }
                     }
@@ -344,6 +349,251 @@ impl<'de> DeserializeSeed<'de> for TopSeed {
     }
 }
 
+// ── what the store writes of a record's extra fields (store.rs `stage_record`) ────────
+
+/// A field's value as a `Value` would hold it, the common shapes borrowed.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Any<'a> {
+    Str(Cow<'a, str>),
+    Int(i64),
+    Value(Value),
+}
+
+impl<'de> de::Deserialize<'de> for Any<'de> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Any<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_borrowed_str<E: de::Error>(self, s: &'de str) -> Result<Any<'de>, E> {
+                Ok(Any::Str(Cow::Borrowed(s)))
+            }
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<Any<'de>, E> {
+                Ok(Any::Str(Cow::Owned(s.to_string())))
+            }
+            fn visit_string<E: de::Error>(self, s: String) -> Result<Any<'de>, E> {
+                Ok(Any::Str(Cow::Owned(s)))
+            }
+            fn visit_i64<E: de::Error>(self, n: i64) -> Result<Any<'de>, E> {
+                Ok(Any::Int(n))
+            }
+            fn visit_u64<E: de::Error>(self, n: u64) -> Result<Any<'de>, E> {
+                Ok(i64::try_from(n).map_or(Any::Value(Value::from(n)), Any::Int))
+            }
+            // (as serde_json's own Value visitor does)
+            fn visit_f64<E: de::Error>(self, f: f64) -> Result<Any<'de>, E> {
+                Ok(Any::Value(serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number)))
+            }
+            fn visit_bool<E: de::Error>(self, b: bool) -> Result<Any<'de>, E> {
+                Ok(Any::Value(Value::Bool(b)))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Any<'de>, E> {
+                Ok(Any::Value(Value::Null))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Any<'de>, E> {
+                Ok(Any::Value(Value::Null))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, a: A) -> Result<Any<'de>, A::Error> {
+                Ok(Any::Value(de::Deserialize::deserialize(de::value::SeqAccessDeserializer::new(a))?))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, a: A) -> Result<Any<'de>, A::Error> {
+                Ok(Any::Value(de::Deserialize::deserialize(de::value::MapAccessDeserializer::new(a))?))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+impl Any<'_> {
+    /// As `Value::as_str` reads it.
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Any::Str(s) => Some(s),
+            Any::Value(v) => v.as_str(),
+            Any::Int(_) => None,
+        }
+    }
+    /// The same bytes `wire::encode` writes for this value.
+    pub fn put(&self, o: &mut Vec<u8>) {
+        use okcode_okdb::wire::put;
+        match self {
+            Any::Str(s) => put::str(s, o),
+            Any::Int(n) => put::int(*n, o),
+            Any::Value(v) => put::value(v, o),
+        }
+    }
+    #[cfg(test)]
+    fn to_value(&self) -> Value {
+        match self {
+            Any::Str(s) => Value::String(s.to_string()),
+            Any::Int(n) => Value::from(*n),
+            Any::Value(v) => v.clone(),
+        }
+    }
+}
+
+/// One reference with every field it has as it is (the store keeps them so).
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct StoredRef<'a> {
+    pub kind: Option<Any<'a>>,
+    pub name: Option<Any<'a>>,
+    pub line: Option<Any<'a>>,
+    pub recv: Option<Any<'a>>,
+    pub of: Option<Any<'a>>,
+}
+
+impl<'de> de::Deserialize<'de> for StoredRef<'de> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = StoredRef<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a reference")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<StoredRef<'de>, A::Error> {
+                let mut r = StoredRef::default();
+                while let Some(k) = a.next_key::<Key>()? {
+                    let slot = match k {
+                        Key::Name => &mut r.name,
+                        Key::Line => &mut r.line,
+                        Key::Recv => &mut r.recv,
+                        Key::Kind => &mut r.kind,
+                        Key::Of => &mut r.of,
+                        _ => {
+                            a.next_value::<IgnoredAny>()?;
+                            continue;
+                        }
+                    };
+                    *slot = Some(a.next_value::<Any>()?);
+                }
+                Ok(r)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<StoredRef<'de>, A::Error> {
+                while a.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(StoredRef::default())
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<StoredRef<'de>, E> {
+                Ok(StoredRef::default())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<StoredRef<'de>, E> {
+                Ok(StoredRef::default())
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<StoredRef<'de>, E> {
+                Ok(StoredRef::default())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<StoredRef<'de>, E> {
+                Ok(StoredRef::default())
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<StoredRef<'de>, E> {
+                Ok(StoredRef::default())
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<StoredRef<'de>, E> {
+                Ok(StoredRef::default())
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// The extra fields `Store::stage` reads, from the record's extra text.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct StageExtra<'a> {
+    /// None: no `references`; Some(None): there, not a list
+    pub refs: Option<Option<Vec<StoredRef<'a>>>>,
+    pub syntax_errors: Option<Value>,
+}
+
+/// None when the text is no JSON object, or carries a field only the `Value` path handles (`__unencodable`,
+/// `__logged`): the caller stages the record that way instead.
+pub(crate) fn stage_extra(text: Option<&str>) -> Option<StageExtra<'_>> {
+    let Some(t) = text else { return Some(StageExtra::default()) };
+    struct Top;
+    impl<'de> Visitor<'de> for Top {
+        type Value = Option<StageExtra<'de>>;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("an object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Option<StageExtra<'de>>, A::Error> {
+            let mut x = StageExtra::default();
+            let mut odd = false;
+            while let Some(k) = a.next_key::<Key>()? {
+                match k {
+                    Key::References => x.refs = Some(a.next_value::<RefList>()?.0),
+                    Key::SyntaxErrors => x.syntax_errors = Some(a.next_value::<Value>()?),
+                    Key::Odd => {
+                        odd = true;
+                        a.next_value::<IgnoredAny>()?;
+                    }
+                    _ => {
+                        a.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok((!odd).then_some(x))
+        }
+    }
+    /// a list of references, or None for any other value
+    struct RefList<'a>(Option<Vec<StoredRef<'a>>>);
+    impl<'de> de::Deserialize<'de> for RefList<'de> {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            match Any::deserialize_list(d)? {
+                Ok(l) => Ok(RefList(Some(l))),
+                Err(()) => Ok(RefList(None)),
+            }
+        }
+    }
+    let mut de = serde_json::Deserializer::from_str(t);
+    match de.deserialize_map(Top).and_then(|x| de.end().map(|_| x)) {
+        Ok(x) => x,
+        Err(_) => None,
+    }
+}
+
+impl Any<'_> {
+    /// A list of references, or Err(()) when the value is something else (consumed either way).
+    fn deserialize_list<'de, D: Deserializer<'de>>(d: D) -> Result<Result<Vec<StoredRef<'de>>, ()>, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Result<Vec<StoredRef<'de>>, ()>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(a.size_hint().unwrap_or(0));
+                while let Some(r) = a.next_element::<StoredRef>()? {
+                    out.push(r);
+                }
+                Ok(Ok(out))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
+                while a.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Err(()))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(Err(()))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(Err(()))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(Err(()))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(Err(()))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(Err(()))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(Err(()))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,6 +640,37 @@ mod tests {
         ] {
             same_as_value(t);
         }
+        for t in [
+            r#"{"references":[{"kind":"call","name":"f","line":3,"recv":"$x"},{"kind":"bind","name":1,"line":2.5,"of":[1,{"a":null}]},{"kind":7},{"kind":"extends","name":"B","line":18446744073709551615,"of":"A","recv":null}],"syntaxErrors":[3,4]}"#,
+            r#"{"x":{"references":1},"references":"no","syntaxErrors":{"a":1},"syntaxErrors":[]}"#,
+            r#"{"references":[1,[2],{"kind":"call","kind":"bind","of":"=x","name":"n\u00e9"}]}"#,
+        ] {
+            let x = stage_extra(Some(t)).expect(t);
+            let v: Value = serde_json::from_str(t).unwrap();
+            assert_eq!(x.syntax_errors.as_ref(), v.get("syntaxErrors"), "{t}");
+            match (v.get("references"), &x.refs) {
+                (None, None) => {}
+                (Some(Value::Array(a)), Some(Some(l))) => {
+                    assert_eq!(a.len(), l.len());
+                    for (r, s) in a.iter().zip(l) {
+                        for (k, f) in [("kind", &s.kind), ("name", &s.name), ("line", &s.line), ("recv", &s.recv), ("of", &s.of)] {
+                            assert_eq!(r.get(k), f.as_ref().map(Any::to_value).as_ref(), "{t} {k}");
+                            if let Some(f) = f {
+                                let mut o = Vec::new();
+                                f.put(&mut o);
+                                assert_eq!(o, okcode_okdb::wire::encode(&r[k]), "{t} {k}");
+                            }
+                        }
+                    }
+                }
+                (Some(_), Some(None)) => {}
+                (a, b) => panic!("{t}: {a:?} vs {b:?}"),
+            }
+        }
+        assert_eq!(stage_extra(Some(r#"{"references":[],"__logged":true}"#)), None);
+        assert_eq!(stage_extra(Some(r#"{"references":[]"#)), None);
+        assert_eq!(stage_extra(Some(r#"[1]"#)), None);
+        assert_eq!(stage_extra(None), Some(StageExtra::default()));
         let big = json!({ "lang": "x", "references": (0..200).map(|i| json!({ "name": format!("n{i}"), "line": i, "recv": if i % 3 == 0 { json!("r") } else { json!(null) } })).collect::<Vec<_>>() });
         same_as_value(&big.to_string());
     }

@@ -282,6 +282,29 @@ impl Sym {
         self.num(1)
     }
 
+    /// The fields the store writes of a symbol (`Store::stage_record`), read in place: None when one of them is
+    /// not typed here (a value of another type lives in `rest`) or the name is not a string.
+    pub fn parts(&self) -> Option<SymParts<'_>> {
+        if self.rest.is_some() || self.has & b_str(S_NAME) == 0 {
+            return None;
+        }
+        let s = |i: usize| (self.has & b_str(i) != 0).then(|| self.strs[i].as_deref().unwrap_or(""));
+        let n = |i: usize| if self.has & b_num(i) != 0 { Some(Some(self.nums[i])) } else if self.nul & b_num(i) != 0 { Some(None) } else { None };
+        Some(SymParts {
+            name: s(S_NAME).unwrap_or(""),
+            kind: if self.has & B_KIND != 0 { Some(Some(self.kind.as_str())) } else if self.nul & B_KIND != 0 { Some(None) } else { None },
+            line_start: n(0),
+            line_end: n(1),
+            start: n(2).flatten(),
+            end: n(3).flatten(),
+            path: s(S_PATH),
+            parent: s(S_PARENT),
+            signature: s(S_SIGNATURE),
+            doc: s(S_DOC),
+            exported: self.has & B_EXPORTED != 0 && self.exported,
+        })
+    }
+
     /// The JS object.
     pub fn to_json(&self) -> Value {
         let mut m = Map::new();
@@ -320,6 +343,23 @@ impl Sym {
         }
         Value::Object(m)
     }
+}
+
+/// [`Sym::parts`]: a field that is there as null is `Some(None)`.
+pub struct SymParts<'a> {
+    pub name: &'a str,
+    pub kind: Option<Option<&'a str>>,
+    pub line_start: Option<Option<u32>>,
+    pub line_end: Option<Option<u32>>,
+    /// (absent and null alike)
+    pub start: Option<u32>,
+    pub end: Option<u32>,
+    pub path: Option<&'a str>,
+    pub parent: Option<&'a str>,
+    pub signature: Option<&'a str>,
+    pub doc: Option<&'a str>,
+    /// there and true
+    pub exported: bool,
 }
 
 impl serde::Serialize for Sym {

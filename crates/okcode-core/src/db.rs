@@ -411,6 +411,33 @@ impl DbHost {
         };
         Ok(out.map_err(berr)?.into_iter().map(|r| r.map_err(berr)).collect())
     }
+
+    /// `call_batch` of `commit`s on env `env`, each given as its `args` array already encoded (rows written in
+    /// place, no `Value` built): the very bytes `call_batch` would send for the same requests.
+    pub fn commit_batch(&self, env: &str, args: Vec<Vec<u8>>) -> Result<Vec<Result<Value>>> {
+        use okcode_okdb::wire::put;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(closed_error());
+        }
+        if !self.on_owner() && !self.handle.bridge().has_submit_batch() {
+            // one request at a time (no batch submit here), as call_batch does: decoded back
+            let calls = args.iter().map(|a| okcode_okdb::wire::decode(a).map_err(|e| Error::msg(format!("commit_batch: {e}")))).collect::<Result<Vec<Value>>>()?;
+            let calls = calls.into_iter().map(|a| BatchCall { scope: "env".into(), env: Some(env.into()), method: "commit".into(), args: match a { Value::Array(a) => a, other => vec![other] } }).collect();
+            return self.call_batch(false, calls);
+        }
+        // `request("env", env, "commit", args)` for each, as one array
+        let mut r = Vec::with_capacity(args.iter().map(|a| a.len() + env.len() + 16).sum::<usize>() + 8);
+        put::arr(args.len(), &mut r);
+        for a in &args {
+            put::arr(4, &mut r);
+            put::str("env", &mut r);
+            put::str(env, &mut r);
+            put::str("commit", &mut r);
+            r.extend_from_slice(a);
+        }
+        let out = if self.on_owner() { self.handle.batch_encoded(&r) } else { parked(|| self.handle.submit_batch_wait_encoded(&r)) };
+        Ok(out.map_err(berr)?.into_iter().map(|r| r.map_err(berr)).collect())
+    }
 }
 
 /// okdb's `openEnv` waits 250 ms for the registry row of a name that has none, which is every first open. The row is

@@ -24,6 +24,45 @@ pub fn encode_array(items: &[Value]) -> Vec<u8> {
     out
 }
 
+/// Writers for MessagePack built in place (typed rows written without a `Value`): each writes exactly the bytes
+/// `encode` writes for the equivalent `Value`.
+pub mod put {
+    use serde_json::Value;
+    /// a `Value`
+    pub fn value(v: &Value, o: &mut Vec<u8>) {
+        super::enc(v, o)
+    }
+    /// `Value::String`
+    pub fn str(s: &str, o: &mut Vec<u8>) {
+        super::enc_str(s, o)
+    }
+    /// a `Value::Number` holding an integer
+    pub fn int(i: i64, o: &mut Vec<u8>) {
+        super::enc_int(i, o)
+    }
+    /// a `Value::Number` made from an f64 (`json!(f)`)
+    pub fn f64(f: f64, o: &mut Vec<u8>) {
+        match serde_json::Number::from_f64(f) {
+            Some(n) => super::enc(&Value::Number(n), o),
+            None => o.push(0xc0), // json!(NaN) is null
+        }
+    }
+    pub fn nil(o: &mut Vec<u8>) {
+        o.push(0xc0)
+    }
+    pub fn bool(b: bool, o: &mut Vec<u8>) {
+        o.push(if b { 0xc3 } else { 0xc2 })
+    }
+    /// the head of an array of `n` items (they follow)
+    pub fn arr(n: usize, o: &mut Vec<u8>) {
+        super::enc_len(n, 0x90, 0xdc, 0xdd, o)
+    }
+    /// the head of a map of `n` entries (key, value pairs follow)
+    pub fn map(n: usize, o: &mut Vec<u8>) {
+        super::enc_len(n, 0x80, 0xde, 0xdf, o)
+    }
+}
+
 fn enc(v: &Value, o: &mut Vec<u8>) {
     match v {
         Value::Null => o.push(0xc0),
@@ -711,6 +750,41 @@ mod pull_tests {
         Pull::new(&b).json_text(&mut s).unwrap();
         assert_eq!(s, r#"{"a":1,"l":[null,2]}"#);
         assert_eq!(s, serde_json::to_string(&decode(&b).unwrap()).unwrap());
+    }
+
+    #[test]
+    fn put_writes_what_encode_writes() {
+        use serde_json::json;
+        for v in [json!(null), json!(true), json!(false), json!(0), json!(-1), json!(127), json!(128), json!(-33), json!(65536), json!(-2147483649i64), json!(i64::MAX), json!(u64::MAX), json!(1.5), json!(3.0), json!(-0.0), json!(1e300), json!(""), json!("x".repeat(40)), json!("y".repeat(300)), json!("z".repeat(70000))] {
+            let mut o = Vec::new();
+            match &v {
+                serde_json::Value::Null => put::nil(&mut o),
+                serde_json::Value::Bool(b) => put::bool(*b, &mut o),
+                serde_json::Value::String(s) => put::str(s, &mut o),
+                serde_json::Value::Number(n) if n.is_i64() => put::int(n.as_i64().unwrap(), &mut o),
+                serde_json::Value::Number(n) if n.is_f64() => put::f64(n.as_f64().unwrap(), &mut o),
+                other => put::value(other, &mut o),
+            }
+            assert_eq!(o, encode(&v), "{v}");
+        }
+        for n in [0usize, 1, 15, 16, 65535, 65536] {
+            let a = serde_json::Value::Array(vec![json!(1); n]);
+            let mut o = Vec::new();
+            put::arr(n, &mut o);
+            for _ in 0..n {
+                put::int(1, &mut o);
+            }
+            assert_eq!(o, encode(&a), "{n}");
+            let m: serde_json::Map<String, serde_json::Value> = (0..n.min(70000)).map(|i| (format!("k{i}"), json!(i))).collect();
+            let mut o = Vec::new();
+            put::map(m.len(), &mut o);
+            for (k, v) in &m {
+                put::str(k, &mut o);
+                put::value(v, &mut o);
+            }
+            assert_eq!(o, encode(&serde_json::Value::Object(m)), "{n}");
+        }
+        assert_eq!({ let mut o = Vec::new(); put::f64(f64::NAN, &mut o); o }, encode(&json!(f64::NAN)));
     }
 
     #[test]

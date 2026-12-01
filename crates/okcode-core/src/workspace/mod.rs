@@ -36,7 +36,7 @@ pub mod fresh;
 pub mod state;
 pub mod needles;
 pub mod php_calls;
-mod refs;
+pub(crate) mod refs;
 
 use crate::error::{Error, Result};
 use crate::store::Store;

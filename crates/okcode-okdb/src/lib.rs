@@ -198,7 +198,11 @@ impl Handle {
 
     /// Many requests as ONE write group: one result per item (a failing item fails alone).
     pub fn batch(&self, reqs: &[Value]) -> Result<Vec<Result<Value>>> {
-        let r = wire::encode_array(reqs);
+        self.batch_encoded(&wire::encode_array(reqs))
+    }
+
+    /// [`batch`](Self::batch) of requests already encoded (`r` = the MessagePack array of them).
+    pub fn batch_encoded(&self, r: &[u8]) -> Result<Vec<Result<Value>>> {
         let (mut out, mut len) = (std::ptr::null_mut::<u8>(), 0usize);
         let st = unsafe { (self.b.t.dispatch_batch)(self.h, r.as_ptr(), r.len(), &mut out, &mut len) };
         let env = self.b.take(out, len).map_err(|e| BridgeError::new(st, "BAD_REPLY", e))?;
@@ -228,10 +232,14 @@ impl Handle {
 
     /// ABI 1.1: many requests as ONE write group from ANY thread; waits for the completion on the owner thread.
     pub fn submit_batch_wait(&self, reqs: &[Value]) -> Result<Vec<Result<Value>>> {
+        self.submit_batch_wait_encoded(&wire::encode_array(reqs))
+    }
+
+    /// [`submit_batch_wait`](Self::submit_batch_wait) of requests already encoded (`r` = the MessagePack array of them).
+    pub fn submit_batch_wait_encoded(&self, r: &[u8]) -> Result<Vec<Result<Value>>> {
         if !self.b.has_submit_batch() {
             return Err(BridgeError::new(ffi::OKDB_UNSUPPORTED, "ABI_UNSUPPORTED", "okdb bridge < 1.1: no submit_batch"));
         }
-        let r = wire::encode_array(reqs);
         let (tx, rx) = mpsc::sync_channel::<(i32, std::result::Result<Value, String>)>(1);
         let ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
         let st = unsafe { (self.b.t.submit_batch)(self.h, r.as_ptr(), r.len(), done_trampoline, ctx) };

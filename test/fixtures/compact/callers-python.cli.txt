@@ -1,0 +1,6 @@
+callers of py/mod.py#pyf: 3 site(s) — 1 bound, 2 ?
+  ? = name only, not bound to this definition (the only definition of the name)
+py/mod.py
+  8 K.m
+py/use.py  ?
+  5 u ×2

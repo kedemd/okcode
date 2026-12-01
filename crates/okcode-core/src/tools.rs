@@ -1109,11 +1109,16 @@ impl<'a> Cx<'a> {
         if truthy(get(a, "include_ambiguous")) {
             o["includeAmbiguous"] = json!(true);
         }
+        let view = self.view(a);
+        if !view.full {
+            // the name-only sites the compact answer may list (a bridged workspace may give fewer: it says so)
+            o["ambiguousLimit"] = json!(render::ambiguous_limit(&view));
+        }
         let r = self.call("callers", &[json!(sym), o])?;
         if !truthy(get(&r, "ok")) {
             return Ok(format!("(code_callers {sym}) — {}", sg(&r, "reason")));
         }
-        Ok(render::callers(&r, &self.view(a)))
+        Ok(render::callers(&r, &view))
     }
 
     /// code_callers direction subtypes / supertypes: the type graph, one type per line by depth.
@@ -1157,6 +1162,10 @@ impl<'a> Cx<'a> {
         if !get(a, "depth").is_null() {
             o["depth"] = get(a, "depth").clone();
         }
+        let view = self.view(a);
+        if !view.full {
+            o["ambiguousLimit"] = json!(render::ambiguous_limit(&view));
+        }
         let r = self.call("impact", &[o])?;
         if !truthy(get(&r, "ok")) {
             let mut lines = vec![format!("(code_impact {sym}) — {}", sg(&r, "reason"))];
@@ -1171,7 +1180,7 @@ impl<'a> Cx<'a> {
             // a host's own workspace object that only knows the change form
             return Ok(format!("(code_impact {sym}) — this workspace's impact takes no symbol"));
         }
-        Ok(render::impact_symbol(&r, &self.view(a)))
+        Ok(render::impact_symbol(&r, &view))
     }
 
     fn code_impact(&self, a: &Value) -> Result<String> {

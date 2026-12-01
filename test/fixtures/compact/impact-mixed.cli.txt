@@ -1,0 +1,11 @@
+impact of lib/util.ts#Repo.save (depth 2): 3 bound caller(s) (d1 1, d2 2), 2 ? site(s)
+  ? = name only, not bound to this definition (2 definitions share the name)
+app/main.ts
+  5 run
+  10 other ? (thing.)
+  11 other ? (box.)
+  12 other d2
+tests/main.test.ts
+  2 testRun d2
+tests (bound): tests/main.test.ts
+incomplete: 2 ? site(s), listed

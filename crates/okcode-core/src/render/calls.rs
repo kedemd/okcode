@@ -1,0 +1,282 @@
+//! The compact answers of callers and impact <symbol>: one list of sites (sites.rs), the counts in the header,
+//! a legend for the tags that occur, and what is not listed in one line each.
+use super::js::{get, js_str, list, n_or, sg, truthy};
+use super::sites::{breakdown, caller_units, legend, names_hint, page, site_units, Tag, Unit};
+use super::{Surface, View, LIST_CHARS, LIST_LINES};
+use serde_json::Value;
+
+/// Name-only sites are listed inline only up to this many (more: one line says how many).
+pub const INLINE_MAX_SITES: u64 = 30;
+/// ... and, when bound or `~` rows exist, only while at most this many definitions share the name.
+pub const INLINE_MAX_DEFS: u64 = 3;
+
+/// How many name-only sites a compact answer asks the workspace for (`ambiguousLimit`).
+pub fn ambiguous_limit(v: &View) -> usize {
+    v.offset + LIST_LINES
+}
+
+fn plus(v: &Value, k: &str) -> &'static str {
+    if truthy(get(v, k)) { "+" } else { "" }
+}
+
+/// Whether name-only sites are listed inline (else summarised in one line).
+fn inline_names(v: &View, others: bool, defs: u64, defs_more: bool, sites: u64, sites_more: bool) -> bool {
+    v.names || ((!others || (defs <= INLINE_MAX_DEFS && !defs_more)) && sites <= INLINE_MAX_SITES && !sites_more)
+}
+
+/// `N name-only site(s) not listed: D definitions share the name (--names lists them)`
+fn names_line(v: &View, sites: u64, sites_more: &str, defs: u64, defs_more: &str) -> String {
+    format!("{sites}{sites_more} name-only site(s) not listed: {defs}{defs_more} definitions share the name ({} lists them)", names_hint(v))
+}
+
+/// Header suffix of a continuation page.
+fn from(v: &View) -> String {
+    if v.offset > 0 { format!(" (from {})", v.offset) } else { String::new() }
+}
+
+/// The list part shared by callers and impact: legend lines, the page, its footer. `names` = the name-only
+/// sites the list holds in all (the units hold those handed over).
+fn list_lines(out: &mut Vec<String>, units: &[Unit], v: &View, budget: usize, defs: &str, names: u64) {
+    let single = units.first().is_some_and(|f| units.iter().all(|u| u.tag == f.tag));
+    let mut tags: Vec<Tag> = units.iter().map(|u| u.tag).filter(|t| *t != Tag::Bound).collect();
+    tags.sort();
+    tags.dedup();
+    for t in tags {
+        out.push(legend(t, defs));
+    }
+    let given = units.iter().filter(|u| u.tag == Tag::Name).count();
+    let total = units.len() - given + (names as usize).max(given);
+    let p = page(units, v, budget, single, total);
+    out.extend(p.lines);
+    out.extend(p.footer);
+    if v.offset > 0 && v.offset >= total {
+        out.push(format!("(past the end: {total} row(s) in all)"));
+    }
+}
+
+fn budget(v: &View) -> usize {
+    match v.surface {
+        Surface::Cli => LIST_CHARS,
+        Surface::Tool => (v.max_chars / 2).min(LIST_CHARS),
+    }
+}
+
+/// Where it is passed as a value (not calls), plain and by unique name: a heading and a row per function.
+fn value_lines(out: &mut Vec<String>, vals: &Value) {
+    for (g, what) in [(vals, "passed as a value (not calls, not followed)"), (get(vals, "uniqueName"), "passed as a value, ~ (not calls, not followed)")] {
+        let vl = list(g, "list");
+        if vl.is_empty() {
+            continue;
+        }
+        out.push(format!("{what}: {} site(s)", sg(g, "sites")));
+        for x in vl.iter().take(20) {
+            let n = n_or(x, "sites", 1);
+            let file = sg(x, "file");
+            let from = sg(x, "from");
+            let from = from.strip_prefix(&format!("{file}#")).unwrap_or(&from).replace("(top level)", "(top)");
+            out.push(format!("  {file}:{} {from}{}", sg(x, "line"), if n > 1 { format!(" ×{n}") } else { String::new() }));
+        }
+        let total = n_or(g, "total", vl.len() as u64);
+        if total > vl.len().min(20) as u64 {
+            out.push(format!("  … {} more function(s)", total - vl.len().min(20) as u64));
+        }
+    }
+}
+
+/// A list of names on one line: the first 20, then how many more.
+fn joined(v: &[Value], total: u64) -> String {
+    let mut s = v.iter().take(20).map(js_str).collect::<Vec<_>>().join(", ");
+    let shown = v.len().min(20) as u64;
+    if total > shown {
+        s += &format!(" … {} more", total - shown);
+    }
+    s
+}
+
+fn overrides_lines(out: &mut Vec<String>, r: &Value) {
+    let ov = list(r, "overrides");
+    if !ov.is_empty() {
+        out.push(format!("overridden in subtypes (a call through the base may land there): {}", joined(ov, ov.len() as u64)));
+    }
+}
+
+/// callers (direction callers): compact.
+pub fn callers(r: &Value, v: &View) -> String {
+    let targets = list(r, "targets").iter().map(js_str).collect::<Vec<_>>().join(", ");
+    let un = get(r, "uniqueName");
+    let amb = get(r, "ambiguous");
+    let bound = caller_units(list(r, "callers"), Tag::Bound);
+    let uniq = caller_units(list(un, "callers"), Tag::Unique);
+    let (sites, defs) = (n_or(amb, "sites", 0), n_or(amb, "candidates", 0));
+    let listed = sites > 0 && inline_names(v, !bound.is_empty() || !uniq.is_empty(), defs, truthy(get(amb, "candidatesAtLeast")), sites, truthy(get(amb, "atLeast")));
+    let shown = list(amb, "shown");
+    let mut units = bound;
+    units.extend(uniq);
+    if listed {
+        units.extend(site_units(shown));
+    }
+    let (bs, us) = (n_or(r, "sites", 0), n_or(un, "sites", 0));
+    let ns = if listed { sites } else { 0 };
+    let depth = n_or(r, "depth", 1);
+    // never "0 sites" while name-only sites exist (they are then in the line below)
+    let count = if bs + us + ns == 0 && sites > 0 {
+        "no bound call site".to_string()
+    } else {
+        format!("{}{} site(s){}", bs + us + ns, if listed { plus(amb, "atLeast") } else { "" }, breakdown(&[(bs, " bound", Tag::Bound), (us, " ~", Tag::Unique), (ns, " ?", Tag::Name)]))
+    };
+    let mut out = vec![format!(
+        "callers of {targets}{}: {count}{}{}{}",
+        if depth > 1 { format!(" (depth {depth})") } else { String::new() },
+        if truthy(get(r, "capped")) { format!(" [capped: ≥{} callers]", sg(r, "atLeast")) } else { String::new() },
+        if truthy(get(un, "capped")) { format!(" [~ capped: ≥{} callers]", sg(un, "atLeast")) } else { String::new() },
+        from(v),
+    )];
+    let defs_s = format!("{defs}{}", plus(amb, "candidatesAtLeast"));
+    list_lines(&mut out, &units, v, budget(v), &defs_s, if listed { sites } else { 0 });
+    if sites > 0 && !listed {
+        out.push(names_line(v, sites, plus(amb, "atLeast"), defs, plus(amb, "candidatesAtLeast")));
+    }
+    // --include-ambiguous: name-only callers followed past the first hop, as a group of their own
+    let no = get(r, "nameOnly");
+    if n_or(no, "total", 0) > 0 {
+        out.push(format!("followed by name alone (a lead, not counted): {} caller(s), {} site(s)", sg(no, "total"), sg(no, "sites")));
+        let units = caller_units(list(no, "callers"), Tag::Name);
+        let p = page(&units, &View { offset: 0, ..v.clone() }, budget(v), true, units.len());
+        out.extend(p.lines);
+        if units.len() > LIST_LINES {
+            out.push(format!("… {} more", units.len() - LIST_LINES));
+        }
+    }
+    value_lines(&mut out, get(r, "valueReferences"));
+    overrides_lines(&mut out, r);
+    out.join("\n")
+}
+
+/// The leading whole numbers of a sentence ("3 file(s) did not parse and 0 parsed partly" → [3, 0]).
+fn numbers(t: &str) -> Vec<String> {
+    t.split(|c: char| !c.is_ascii_digit() && c != '+').filter(|w| !w.is_empty() && w.chars().next().is_some_and(|c| c.is_ascii_digit())).map(String::from).collect()
+}
+
+/// `incomplete:` — what may be missing, one short clause per reason.
+fn incomplete(r: &Value, names_listed: bool) -> Option<String> {
+    let n = get(r, "nameOnly");
+    let deep = get(n, "deeper");
+    let un = get(r, "uniqueName");
+    let vals = get(r, "valueReferences");
+    let parts: Vec<String> = list(r, "reasons")
+        .iter()
+        .map(|x| {
+            let text = sg(x, "text");
+            let nums = numbers(&text);
+            let first = nums.first().cloned().unwrap_or_default();
+            match get(x, "code").as_str().unwrap_or("") {
+                "name-only" => format!("{}{} ? site(s), {}", sg(n, "sites"), plus(n, "atLeast"), if names_listed { "listed" } else { "not listed" }),
+                "name-only-deeper" => format!("{}{} ? site(s) of walked callers, not followed", sg(deep, "sites"), plus(deep, "atLeast")),
+                "unique-name" => format!("{}{} ~ caller(s), listed", list(un, "impacted").len(), plus(un, "capped")),
+                "value-reference" => format!("passed as a value at {} site(s), not followed", n_or(vals, "sites", 0) + n_or(get(vals, "uniqueName"), "sites", 0)),
+                "limit" => format!("the walk stopped at {first} callers (deeper name-only sites, overridden members, callers past the depth not looked at)"),
+                "depth" => format!("callers beyond depth {}", sg(r, "depth")),
+                "overridden" => format!("overrides {} base member(s), not followed", list(r, "overridden").len()),
+                "overridden-deeper" => format!("{first} walked caller(s) override a base member, not followed"),
+                "unresolved-base" => "a base type is not resolved here".into(),
+                "not-parsed" => format!("{} file(s) unparsed, {} partly", first, nums.get(1).cloned().unwrap_or_default()),
+                _ => text,
+            }
+        })
+        .collect();
+    if parts.is_empty() { None } else { Some(format!("incomplete: {}", parts.join("; "))) }
+}
+
+/// impact <symbol>: compact.
+pub fn impact_symbol(r: &Value, v: &View) -> String {
+    let n = get(r, "nameOnly");
+    let un = get(r, "uniqueName");
+    let deep = get(n, "deeper");
+    let bound = caller_units(list(r, "impacted"), Tag::Bound);
+    let uniq = caller_units(list(un, "impacted"), Tag::Unique);
+    let (sites, defs) = (n_or(n, "sites", 0), n_or(n, "definitions", 0));
+    let listed = sites > 0 && inline_names(v, !bound.is_empty() || !uniq.is_empty(), defs, truthy(get(n, "definitionsAtLeast")), sites, truthy(get(n, "atLeast")));
+    let shown = list(n, "shown");
+    let (bn, un_n) = (bound.len(), uniq.len());
+    let mut units = bound;
+    units.extend(uniq);
+    if listed {
+        units.extend(site_units(shown));
+    }
+    let mut parts = Vec::new();
+    if bn > 0 {
+        let levels: Vec<String> = list(r, "levels").iter().map(|l| format!("d{} {}", sg(l, "depth"), sg(l, "callers"))).collect();
+        parts.push(format!("{bn}{} bound caller(s){}", plus(r, "capped"), if levels.len() > 1 { format!(" ({})", levels.join(", ")) } else { String::new() }));
+    }
+    if un_n > 0 {
+        parts.push(format!("{un_n}{} ~ caller(s)", plus(un, "capped")));
+    }
+    if listed {
+        parts.push(format!("{sites}{} ? site(s)", plus(n, "atLeast")));
+    }
+    let mut out = vec![format!(
+        "impact of {} (depth {}): {}{}{}",
+        sg(r, "symbol"),
+        sg(r, "depth"),
+        if !parts.is_empty() {
+            parts.join(", ")
+        } else if sites > 0 {
+            "no bound caller".to_string()
+        } else {
+            "no callers found".to_string()
+        },
+        if truthy(get(r, "recursive")) { "; it also reaches itself" } else { "" },
+        from(v),
+    )];
+    if truthy(get(r, "note")) {
+        out.push(format!("  ({})", sg(r, "note")));
+    }
+    if n_or(r, "declarations", 1) > 1 {
+        let lines: Vec<String> = list(r, "lines").iter().take(10).map(js_str).collect();
+        out.push(format!("  ({} declarations taken together, lines {})", sg(r, "declarations"), lines.join(", ")));
+    }
+    let defs_s = format!("{defs}{}", plus(n, "definitionsAtLeast"));
+    list_lines(&mut out, &units, v, budget(v), &defs_s, if listed { sites } else { 0 });
+    if sites > 0 && !listed {
+        out.push(names_line(v, sites, plus(n, "atLeast"), defs, plus(n, "definitionsAtLeast")));
+    }
+    value_lines(&mut out, get(r, "valueReferences"));
+    overrides_lines(&mut out, r);
+    let up = list(r, "overridden");
+    if !up.is_empty() {
+        out.push(format!(
+            "overrides base member(s) (a call through the base may land here; not followed): {}",
+            up.iter().take(20).map(|x| format!("{} ({} caller(s))", sg(x, "symbol"), sg(x, "callers"))).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    let tests = list(r, "tests");
+    out.push(format!("tests (bound): {}", if tests.is_empty() { "none".to_string() } else { joined(tests, tests.len() as u64) }));
+    let maybe = |out: &mut Vec<String>, x: &Value, what: &str| {
+        let t = list(x, "tests");
+        if !t.is_empty() {
+            let total = n_or(x, "testsTotal", t.len() as u64);
+            out.push(format!("tests ({what}{}): {}", if truthy(get(x, "testsAtLeast")) { ", at least" } else { "" }, joined(t, total)));
+        }
+    };
+    maybe(&mut out, n, "?");
+    maybe(&mut out, deep, "? of callers");
+    maybe(&mut out, un, "~");
+    for x in up {
+        maybe(&mut out, x, &format!("calling {}", sg(x, "symbol")));
+    }
+    let docs = list(r, "docs");
+    if !docs.is_empty() {
+        let mut d = docs.iter().take(20).map(|d| format!("{}:{}", sg(d, "file"), sg(d, "line"))).collect::<Vec<_>>().join(", ");
+        if docs.len() > 20 {
+            d += &format!(" … {} more", docs.len() - 20);
+        }
+        out.push(format!("docs to update ({} file(s)): {d}", list(r, "docFiles").len()));
+    }
+    if truthy(get(deep, "skipped")) && !list(r, "reasons").iter().any(|x| get(x, "code").as_str() == Some("limit")) {
+        out.push("name-only sites of the walked callers: not looked at (the walk stopped at its limit)".into());
+    }
+    if let Some(l) = incomplete(r, listed) {
+        out.push(l);
+    }
+    out.join("\n")
+}

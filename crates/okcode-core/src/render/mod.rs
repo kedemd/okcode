@@ -5,9 +5,12 @@
 //! 'full' })`), which is okcode 1.x's text, kept line for line per surface (`full_cli`, `full_tool`). What
 //! differs by surface in the compact form is only how the next call is spelled (`--offset 8` vs `offset=8`).
 pub mod js;
+mod calls;
 mod full_cli;
 mod full_tool;
+mod sites;
 
+pub use calls::{ambiguous_limit, INLINE_MAX_DEFS, INLINE_MAX_SITES};
 pub(crate) use full_tool::push_capped;
 
 use serde_json::Value;
@@ -47,6 +50,9 @@ impl View {
 
 /// callers (direction callers): an ok result.
 pub fn callers(r: &Value, v: &View) -> String {
+    if !v.full {
+        return calls::callers(r, v);
+    }
     match v.surface {
         Surface::Cli => full_cli::callers(r),
         Surface::Tool => full_tool::callers(r),
@@ -55,6 +61,9 @@ pub fn callers(r: &Value, v: &View) -> String {
 
 /// impact of one symbol: an ok result.
 pub fn impact_symbol(r: &Value, v: &View) -> String {
+    if !v.full {
+        return calls::impact_symbol(r, v);
+    }
     match v.surface {
         Surface::Cli => full_cli::impact_symbol(r),
         Surface::Tool => full_tool::impact_symbol(r, v.max_chars),

@@ -1,0 +1,8 @@
+impact of lib/util.ts#helper (depth 2): 3 bound caller(s) (d1 1, d2 2)
+app/main.ts
+  6 run ×2
+  12 other d2
+tests/main.test.ts
+  2 testRun d2
+tests (bound): tests/main.test.ts
+docs to update (1 file(s)): README.md:3

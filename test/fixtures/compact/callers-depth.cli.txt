@@ -1,0 +1,6 @@
+callers of lib/util.ts#helper (depth 3): 2 site(s)
+app/main.ts
+  6 run ×2
+  12 other d2
+tests/main.test.ts
+  2 testRun d2

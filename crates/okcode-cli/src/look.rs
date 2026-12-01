@@ -550,6 +550,10 @@ pub fn callers(w: &Ws) -> R {
     if w.a.on("include-ambiguous") {
         o["includeAmbiguous"] = json!(true);
     }
+    let view = w.view();
+    if !w.json() && !view.full {
+        o["ambiguousLimit"] = json!(render::ambiguous_limit(&view));
+    }
     let r = w.call("callers", vec![json!(q), o])?;
     if w.json() {
         j(&plain(&r));
@@ -559,7 +563,7 @@ pub fn callers(w: &Ws) -> R {
         out(&u(&r, "reason"));
         return Err(Exit { code: 1, message: String::new() });
     }
-    out(&render::callers(&r, &w.view()));
+    out(&render::callers(&r, &view));
     Ok(())
 }
 
@@ -668,6 +672,10 @@ fn impact_symbol(w: &Ws, q: &str) -> R {
     if w.a.flags.contains_key("since") {
         o["since"] = json!(w.a.get("since"));
     }
+    let view = w.view();
+    if !w.json() && !view.full {
+        o["ambiguousLimit"] = json!(render::ambiguous_limit(&view));
+    }
     let r = w.call("impact", vec![json!(q), o])?;
     if w.json() {
         j(&plain(&r));
@@ -684,7 +692,7 @@ fn impact_symbol(w: &Ws, q: &str) -> R {
         }
         return Err(Exit { code: 1, message: String::new() });
     }
-    out(&render::impact_symbol(&r, &w.view()));
+    out(&render::impact_symbol(&r, &view));
     Ok(())
 }
 

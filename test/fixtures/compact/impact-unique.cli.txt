@@ -1,0 +1,10 @@
+impact of php/funcs.php#wp_thing (depth 2): 2 bound caller(s), 2 ~ caller(s)
+  ~ = bound only because one definition has this name (PHP; not proven)
+php/loose.php  ~
+  3 loose_user
+  7 Thing.go ×2
+php/use.php
+  4 use_it ×2
+  7 (top)
+tests (bound): none
+incomplete: 2 ~ caller(s), listed

@@ -1,0 +1,149 @@
+'use strict';
+// The compact answers (the default text of the look-up commands and code_* tools) against golden files in
+// test/fixtures/compact/: one fixture workspace, each answer through the CLI and through the tools.
+// OKCODE_UPDATE_GOLDEN=1 rewrites the golden files (review the diff before committing it).
+// The full form (--full / full: true) is okcode 1.x's text; the tests that assert it say so explicitly.
+
+const { describe, it, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const { spawnSync } = require('child_process');
+const OKDB = require('@kedem/okdb');
+const { openWorkspace } = require('../lib/workspace');
+const { openStore } = require('../lib/store');
+const { localFs } = require('../lib/access');
+const { createTools } = require('../lib/tools');
+const { tmpRoot } = require('./fixtures/code-fixture');
+
+const BIN = path.join(__dirname, '..', 'bin', 'okcode.js');
+const CLI = process.env.OKCODE_CLI_BIN ? [process.env.OKCODE_CLI_BIN] : [process.execPath, BIN];
+const GOLDEN = path.join(__dirname, 'fixtures', 'compact');
+const UPDATE = process.env.OKCODE_UPDATE_GOLDEN === '1';
+
+const FILES = {
+    'lib/util.ts': 'export function helper(x: number) {\n  return x + 1;\n}\nexport class Repo {\n  save() { return 1; }\n}\n',
+    'lib/store.ts': 'export class Store {\n  save() { return 2; }\n}\n',
+    'app/main.ts':
+        "import { helper } from '../lib/util';\nimport { Repo } from '../lib/util';\n" +
+        'export function run() {\n  const r = new Repo();\n  r.save();\n  helper(1);\n  return helper(2);\n}\n' +
+        'export function other(thing: any, box: any) {\n  thing.save();\n  box.save();\n  return run();\n}\n',
+    'app/cb.ts': "import { helper } from '../lib/util';\nexport const callbacks = [helper];\n",
+    'tests/main.test.ts': "import { run } from '../app/main';\nexport function testRun() { return run(); }\n",
+    'hub.ts': 'export class Hub {\n  hit() {\n    return 1;\n  }\n}\nexport class Other {\n  hit() { return 2; }\n}\nexport class Third {\n  hit() { return 3; }\n}\nexport class Fourth {\n  hit() { return 4; }\n}\n',
+    'php/funcs.php': '<?php\nfunction wp_thing($a) {\n  return $a;\n}\n',
+    'php/use.php': "<?php\nrequire 'funcs.php';\nfunction use_it() {\n  wp_thing(1);\n  return wp_thing(2);\n}\nwp_thing(3);\n",
+    'php/loose.php': '<?php\nfunction loose_user() {\n  return wp_thing(4);\n}\nclass Thing {\n  function go() {\n    wp_thing(5);\n    wp_thing(6);\n  }\n}\n',
+    'py/mod.py': 'def pyf(a, b=2):\n    """Add things."""\n    return a + b\n\n\nclass K:\n    def m(self):\n        return pyf(1)\n',
+    'py/use.py': 'from mod import pyf\n\n\ndef u():\n    return pyf(1) + pyf(2)\n',
+    'README.md': '# Fixture\n\nCall `helper` to add one.\n',
+};
+for (let i = 0; i < 110; i++) FILES[`tests/hub${String(i).padStart(3, '0')}.test.ts`] = `export function t${i}(x: any) {\n  return x.hit();\n}\n`;
+
+// [golden name, 'cli' | 'tool', args]
+const CASES = [
+    ['callers-bound', 'cli', ['callers', 'lib/util.ts#helper']],
+    ['callers-bound', 'tool', ['code_callers', { symbol: 'lib/util.ts#helper' }]],
+    ['callers-depth', 'cli', ['callers', 'lib/util.ts#helper', '--depth', '3']],
+    ['callers-mixed', 'cli', ['callers', 'lib/util.ts#Repo.save']],
+    ['callers-mixed', 'tool', ['code_callers', { symbol: 'lib/util.ts#Repo.save' }]],
+    ['callers-unique', 'cli', ['callers', 'wp_thing']],
+    ['callers-python', 'cli', ['callers', 'py/mod.py#pyf']],
+    ['callers-summarised', 'cli', ['callers', 'Hub.hit']],
+    ['callers-names-page2', 'cli', ['callers', 'Hub.hit', '--names', '--offset', '100']],
+    ['callers-names-page2', 'tool', ['code_callers', { symbol: 'Hub.hit', names: true, offset: 100 }]],
+    ['impact-bound', 'cli', ['impact', 'lib/util.ts#helper']],
+    ['impact-bound', 'tool', ['code_impact', { symbol: 'lib/util.ts#helper' }]],
+    ['impact-mixed', 'cli', ['impact', 'lib/util.ts#Repo.save']],
+    ['impact-unique', 'cli', ['impact', 'wp_thing']],
+    ['impact-summarised', 'cli', ['impact', 'Hub.hit']],
+];
+
+describe('compact answers (golden files)', () => {
+    let base;
+    let root;
+    let db;
+    let ws;
+    let tools;
+    let store;
+    before(async () => {
+        ({ base, root } = tmpRoot('compact'));
+        for (const [rel, text] of Object.entries(FILES)) {
+            fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+            fs.writeFileSync(path.join(root, rel), text);
+        }
+        const access = localFs(root);
+        db = new OKDB(path.join(base, 'okdb'), { auth: { open: true } });
+        await db.open();
+        const st = await openStore({ db, id: 'compact', access });
+        ws = await openWorkspace({ id: 'compact', access, store: st });
+        await ws.refresh();
+        tools = createTools({ workspace: async () => ws, workspaces: () => [{ id: 'compact', root }] });
+        store = path.join(base, 'cli');
+        if (UPDATE) fs.mkdirSync(GOLDEN, { recursive: true });
+    });
+    after(async () => {
+        await ws?.close();
+        await db?.close();
+        if (base) fs.rmSync(base, { recursive: true, force: true });
+    });
+
+    const cli = (args) => {
+        const r = spawnSync(CLI[0], [...CLI.slice(1), ...args, '--root', root, '--store', store, '--id', 'compact'], { encoding: 'utf8', timeout: 60000, env: { ...process.env, OKCODE_VERBOSE: '' } });
+        assert.equal(r.status, 0, `${args.join(' ')}: ${r.stderr}${r.stdout}`);
+        return r.stdout;
+    };
+    const golden = (name, text) => {
+        const f = path.join(GOLDEN, `${name}.txt`);
+        if (UPDATE) fs.writeFileSync(f, text);
+        assert.equal(text, fs.readFileSync(f, 'utf8'), `golden ${name}`);
+    };
+
+    for (const [name, surface, args] of CASES) {
+        it(`${surface} ${name}`, async () => {
+            if (surface === 'cli') golden(`${name}.cli`, cli(args));
+            else golden(`${name}.tool`, `${await tools.render(args[0], args[1])}\n`);
+        });
+    }
+
+    it('the full form stays the 1.x text; compact never prints the binding kind', async () => {
+        const full = cli(['callers', 'lib/util.ts#helper', '--full']);
+        assert.match(full, /caller\(s\) of lib\/util\.ts#helper within depth 1 — 1 direct, 2 call site\(s\)/);
+        assert.match(full, /app\/main\.ts#run {2}app\/main\.ts:\d+ {2}\[import\] {2}×2/);
+        assert.doesNotMatch(cli(['callers', 'lib/util.ts#helper']), /\[import\]|within depth/);
+        assert.match(await tools.render('code_callers', { symbol: 'lib/util.ts#helper', full: true }), /1 caller\(s\) of lib\/util\.ts#helper within depth 1/);
+        const fullTools = createTools({ workspace: async () => ws, workspaces: () => [{ id: 'compact', root }], verbosity: 'full' });
+        assert.match(await fullTools.render('code_callers', { symbol: 'lib/util.ts#helper' }), /within depth 1 — 1 direct/);
+        assert.doesNotMatch(await fullTools.render('code_callers', { symbol: 'lib/util.ts#helper', full: false }), /within depth/);
+    });
+
+    it('footers name the surface: --offset on the CLI, offset= in the tools; the legend is on every page', async () => {
+        const p1 = cli(['callers', 'Hub.hit', '--names']);
+        assert.match(p1, /\n… 10 more \? site\(s\) — --offset 100\n$/);
+        assert.equal(p1.split('\n').filter((l) => /^ {2}\d+ t\d+ \(x\.\)$/.test(l)).length, 100);
+        const t = await tools.render('code_callers', { symbol: 'Hub.hit', names: true });
+        assert.match(t, /\n… 10 more \? site\(s\) — offset=100$/);
+        assert.doesNotMatch(t, /--offset|--names/);
+        const p2 = cli(['callers', 'Hub.hit', '--names', '--offset', '10']);
+        assert.match(p2, /\n {2}\? = name only, not bound to this definition \(4 definitions share the name\)\n/);
+        assert.match(cli(['callers', 'Hub.hit']), /110 name-only site\(s\) not listed: 4 definitions share the name \(--names lists them\)/);
+        assert.match(await tools.render('code_callers', { symbol: 'Hub.hit' }), /\(names: true lists them\)/);
+    });
+
+    it('a size cut drops ? before ~ before bound, and the offset continues it', async () => {
+        const small = createTools({ workspace: async () => ws, workspaces: () => [{ id: 'compact', root }], grepMaxChars: 2000 });
+        const t = await small.render('code_impact', { symbol: 'Hub.hit', names: true });
+        assert.ok(t.length <= 2000, `${t.length}`);
+        const more = /… (\d+) more \? site\(s\) — offset=(\d+)/.exec(t);
+        assert.ok(more, t);
+        assert.equal(Number(more[1]) + Number(more[2]), 110);
+        const next = await small.render('code_impact', { symbol: 'Hub.hit', names: true, offset: Number(more[2]) });
+        assert.match(next, /\(from \d+\)/);
+        assert.match(next, /\? = name only/);
+    });
+
+    it('JSON is unchanged by the compact form', () => {
+        const j = JSON.parse(cli(['callers', 'Hub.hit', '--json']));
+        assert.deepEqual([j.ambiguous.sites, j.ambiguous.shown.length], [110, 8]);
+    });
+});

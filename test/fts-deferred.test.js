@@ -10,7 +10,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const OKDB = require('@kedem/okdb');
 const oc = require('../lib/okcode');
 const { openWorkspace } = require('../lib/workspace');
@@ -199,5 +199,37 @@ describe('content indexes of a fresh local store: built after the initial scan',
                 assert.ok(via.trigram >= 1, JSON.stringify(via));
             } finally { await b.close(); }
         }
+    });
+    it('CLI: kill -9 during the build; status says building; the next command rebuilds it before it answers', { timeout: 300000 }, async (t) => {
+        const bin = process.env.OKCODE_CLI_BIN || path.join(__dirname, '..', 'native', 'linux-x64-gnu', 'okcode');
+        if (!fs.existsSync(bin)) return t.skip(`no standalone binary (${bin})`);
+        const c = corpus(3000);
+        const cli = (...a) => spawnSync(bin, [...a, '--root', c.root, '--store', c.store], { encoding: 'utf8', timeout: 120000 });
+        const fts = () => {
+            const r = cli('status', '--json');
+            try { return JSON.parse(r.stdout).workspaces[0].fts; } catch { return null; }
+        };
+        const k = spawn(bin, ['sync', '--root', c.root, '--store', c.store], { env: { ...process.env, OKCODE_FTS_STEP_MS: '400' }, stdio: 'ignore' });
+        kids.add(k);
+        const exit = new Promise((r) => k.on('exit', () => { kids.delete(k); r(); }));
+        // the word index's build is running (built after the symbol index)
+        const live = (s) => s && s.files && s.files.status === 'building' && !s.files.reason;
+        assert.ok(await until(() => live(fts()), 'the build runs', 120000));
+        k.kill('SIGKILL');
+        await exit;
+        const after = fts();
+        const states = [after.symbols, after.files, after.trigram];
+        // (one not registered yet is absent: the next open builds it too)
+        assert.ok(states.every((x) => ['ready', 'building', 'absent'].includes(x.status)), JSON.stringify(after));
+        assert.ok(states.some((x) => x.status === 'building' && /interrupted/.test(x.reason || '')), JSON.stringify(after));
+        // a plain command rebuilds what was interrupted before it answers
+        const f = cli('find', 'handler_31', '--json');
+        assert.equal(f.status, 0, f.stderr);
+        const hits = JSON.parse(f.stdout);
+        assert.ok(!hits.contentEyeSkipped, f.stdout.slice(0, 300));
+        const done = fts();
+        assert.deepEqual([done.symbols.status, done.files.status, done.trigram.status], ['ready', 'ready', 'ready'], JSON.stringify(done));
+        const g = cli('grep', 'handler_31(', '--json');
+        assert.equal(JSON.parse(g.stdout).via, 'trigram', g.stdout.slice(0, 300));
     });
 });

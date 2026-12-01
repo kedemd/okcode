@@ -110,6 +110,7 @@ impl Builder {
                 if !urgent {
                     std::thread::sleep(START_DELAY);
                 }
+                let all: Vec<(&'static str, &'static str)> = wanted.iter().map(|(t, n, _)| (*t, *n)).collect();
                 for (ty, name, config) in wanted {
                     if stop() {
                         return;
@@ -122,13 +123,48 @@ impl Builder {
                         None => me.db.raw_call("fts", None, "ensure", vec![json!(ty), json!(name), config, json!(me.env)]),
                         Some(_) => me.db.raw_call("fts", None, "reset", vec![json!(ty), json!(name), json!(true), json!(me.env)]),
                     };
+                    let code = |r: &crate::error::Result<Value>| match r {
+                        Ok(_) => "ok".to_string(),
+                        Err(e) => e.code.clone().unwrap_or_default(),
+                    };
+                    crate::trace_mark(&format!("build {ty}/{name}: first {}", code(&first)));
                     let r = match first {
+                        // a reset can answer at once and leave its build to later steps: stepped here until READY
+                        Ok(_) if !me.ready_of(ty, name) => crate::db::drive_build_until(&me.db, ty, name, &me.env, None, &stop),
                         Ok(_) => Ok(()),
                         Err(e) if matches!(e.code.as_deref(), Some("FTS_BUILD_CONTINUE")) || crate::db::build_parked(&e) => {
                             crate::db::drive_build_until(&me.db, ty, name, &me.env, None, &stop)
                         }
                         Err(e) => Err(e),
                     };
+                    crate::trace_mark(&format!("build {ty}/{name}: stepped {}", r.as_ref().map_or_else(|e| e.code.clone().unwrap_or_default(), |_| "ok".into())));
+                    // A finished build is published READY on a later turn of okdb's owner: waited for here (a short-lived
+                    // process would end before it, and leave the index looking interrupted to the next one).
+                    // (taken over: by okdb's own processor in this process, or another process — READY is waited for all
+                    // the same: an urgent build is not done until then)
+                    let r = match r {
+                        Err(e) if e.code.as_deref() == Some("FTS_BUILD_TAKEN_OVER") && !stop() => Ok(()),
+                        r => r,
+                    };
+                    let r = match r {
+                        Ok(()) => {
+                            let end = Instant::now() + Duration::from_secs(60);
+                            let mut got = Ok(());
+                            while !stop() && !me.ready_of(ty, name) && Instant::now() < end {
+                                match me.db.call("fts", None, "ready", vec![json!(ty), json!(name), json!(me.env), json!(200)]) {
+                                    Err(e) if e.code.as_deref() == Some("FTS_READY_TIMEOUT") => {}
+                                    Err(e) => {
+                                        got = Err(e);
+                                        break;
+                                    }
+                                    Ok(_) => {}
+                                }
+                            }
+                            got
+                        }
+                        e => e,
+                    };
+                    crate::trace_mark(&format!("build {ty}/{name}: done {} ready={}", r.as_ref().map_or_else(|e| e.code.clone().unwrap_or_default(), |_| "ok".into()), me.ready_of(ty, name)));
                     match r {
                         // another process (or a reset) took the build over: it is theirs now
                         Err(e) if e.code.as_deref() == Some("FTS_BUILD_TAKEN_OVER") => {}
@@ -138,6 +174,16 @@ impl Builder {
                         }
                         _ => {}
                     }
+                }
+                // okdb may have scheduled a rebuild of its own of an index it found interrupted at its open (after this
+                // build began): stepped to the end too — left parked, it is abandoned at close and leaves the index
+                // `resetting` for the next process.
+                for (ty, name) in &all {
+                    if stop() {
+                        return;
+                    }
+                    let r = crate::db::drive_build_until(&me.db, ty, name, &me.env, None, &stop);
+                    crate::trace_mark(&format!("build {ty}/{name}: final step {} ready={}", r.as_ref().map_or_else(|e| e.code.clone().unwrap_or_default(), |_| "ok".into()), me.ready_of(ty, name)));
                 }
             })
             .ok();

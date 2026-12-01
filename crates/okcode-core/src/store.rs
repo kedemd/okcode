@@ -873,6 +873,11 @@ fn fts_config(fields: &[&str]) -> Value {
     json!({ "fields": fields, "tokenizer": { "stopwords": STOPWORDS } })
 }
 
+/// An fts.list entry whose build was interrupted: neither READY nor being built (nor failed for good).
+pub(crate) fn interrupted(e: &Value) -> bool {
+    !matches!(e.get("status").and_then(Value::as_str), Some("ready") | Some("error")) && e.get("building") != Some(&Value::Bool(true))
+}
+
 /// The symbol index: name, path, doc and signature.
 fn sym_fts_config() -> Value {
     fts_config(&["name", "path", "doc", "signature"])
@@ -1191,13 +1196,14 @@ impl Store {
         // A fresh store over the native local filesystem builds its symbol index after the initial scan too (as the
         // content indexes below): updated file by file it commits after every batch of the scan.
         let early_caps = fts_caps(&db);
-        let sym_deferred = !has_files
-            && opts.defer_content
-            && access.local()
-            && drains
-            && early_caps.is_some_and(|c| c.parks)
-            && builder.entry_of(SYMBOLS, FTS_NAME).is_none();
-        let fts = sym_deferred || ensure_fts(&db, &env_name, SYMBOLS, &sym_fts_config(), drains, &log);
+        let sym_entry = builder.entry_of(SYMBOLS, FTS_NAME);
+        let sym_bg = drains && early_caps.is_some_and(|c| c.parks);
+        let sym_deferred = !has_files && opts.defer_content && access.local() && sym_bg && sym_entry.is_none();
+        // An interrupted build of it (neither READY nor being built): rebuilt by the background builder at once, as an
+        // absent one would be (an `ensure` here would build it on the open's thread).
+        let sym_interrupted = sym_bg
+            && sym_entry.as_ref().is_some_and(|e| interrupted(e) && shape(e.get("config").filter(|c| !c.is_null())) == shape(Some(&sym_fts_config())));
+        let fts = sym_deferred || sym_interrupted || ensure_fts(&db, &env_name, SYMBOLS, &sym_fts_config(), drains, &log);
         crate::trace_mark("store: symbol fts");
         // `fts: 'symbols'` drops the full-text index over file CONTENT; 'full' builds it if absent.
         // Flipping the option on a workspace that already has one takes effect on this very open.
@@ -1223,8 +1229,13 @@ impl Store {
             let config = fts_config(&["rel", CONTENT]);
             match builder.entry(FTS_NAME) {
                 // In place: READY, or being (re)built — never waited for here (`fts.ready` waits for EVERY index
-                // of the type, so for `tri` too). A broken one is rebuilt in the background below.
-                Some(e) if shape(e.get("config").filter(|c| !c.is_null())) == shape(Some(&config)) => {}
+                // of the type, so for `tri` too). A broken one is rebuilt in the background below: at once (urgent)
+                // when its build was interrupted, as an absent one.
+                Some(e) if shape(e.get("config").filter(|c| !c.is_null())) == shape(Some(&config)) => {
+                    if background && interrupted(&e) {
+                        urgent = true;
+                    }
+                }
                 found => {
                     if found.is_some() {
                         // another shape: dropped, then built as an absent one
@@ -1256,11 +1267,21 @@ impl Store {
         if tri_supported && !has_files && !deferred && builder.entry(TRI_NAME).is_none() {
             ensure_fts_named(&db, &env_name, FILES, TRI_NAME, &tri_config(), false, &log);
         }
+        if tri_supported && background && builder.entry(TRI_NAME).is_some_and(|e| interrupted(&e)) {
+            urgent = true;
+        }
+        let mut wanted = Vec::new();
+        if sym_interrupted {
+            wanted.push((SYMBOLS, FTS_NAME, sym_fts_config()));
+            urgent = true;
+        }
         if content_fts && background && !deferred {
-            let mut wanted = vec![(FILES, FTS_NAME, fts_config(&["rel", CONTENT]))];
+            wanted.push((FILES, FTS_NAME, fts_config(&["rel", CONTENT])));
             if tri_supported {
                 wanted.push((FILES, TRI_NAME, tri_config()));
             }
+        }
+        if !wanted.is_empty() {
             builder.start(wanted, urgent);
         }
 

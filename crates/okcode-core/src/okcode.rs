@@ -773,6 +773,14 @@ impl Okcode {
         match self.db.call("fts", None, "list", vec![json!(ty), json!(env)]) {
             Ok(Value::Array(a)) => match a.iter().find(|x| x["name"] == FTS_NAME) {
                 None => json!({ "status": "absent" }),
+                // not READY and not failed: being (re)built, or an interrupted build the next open rebuilds (`building`)
+                Some(x) if !matches!(x.get("status").and_then(Value::as_str), Some("ready") | Some("error")) => {
+                    let mut o = json!({ "status": "building", "lag": Value::Null, "error": Value::Null });
+                    if crate::store::interrupted(x) {
+                        o["reason"] = json!("an interrupted build; the next open rebuilds it");
+                    }
+                    o
+                }
                 Some(x) => json!({
                     "status": x.get("status").filter(|v| truthy(Some(v))).cloned().unwrap_or(Value::Null),
                     "lag": x.get("lag").cloned().unwrap_or(Value::Null),
@@ -785,9 +793,9 @@ impl Okcode {
         }
     }
 
-    /// grep's trigram index: `{ kind, status, reason? }`. status: 'ready' (grep asks it) | 'building' (some process) |
-    /// 'pending' (an interrupted build) | 'error' | 'absent' | 'unsupported' (this okdb has no trigram index grep may
-    /// build). Anything but 'ready': grep uses its other paths.
+    /// grep's trigram index: `{ kind, status, reason? }`. status: 'ready' (grep asks it) | 'building' (some process, or
+    /// an interrupted build the next open rebuilds: with a `reason`) | 'error' | 'absent' | 'unsupported' (this okdb has
+    /// no trigram index grep may build). Anything but 'ready': grep uses its other paths.
     fn trigram_status(&self, env: &str, store: Option<&Arc<Store>>) -> Value {
         let mut out = json!({ "kind": "trigram" });
         if store.is_some_and(|s| !s.tri_supported()) {
@@ -803,22 +811,23 @@ impl Okcode {
             }
         };
         let st = entry.get("status").and_then(Value::as_str).unwrap_or("");
-        let building = entry.get("building") == Some(&json!(true)) || store.is_some_and(|s| s.builder().active() || s.content_building());
+        // (a READY index is ready whatever this process's builder is still doing)
+        let building = entry.get("building") == Some(&json!(true)) || (st != "ready" && store.is_some_and(|s| s.builder().active() || s.content_building()));
         out["status"] = json!(match st {
             _ if building => "building",
             "" => "absent",
             "ready" => "ready",
             "error" => "error",
-            // an interrupted build nobody owns: rebuilt by okdb, or by the next open that indexes
-            _ => "pending",
+            // an interrupted build nobody owns: rebuilt by okdb, or by the next open that indexes (at once)
+            _ => "building",
         });
         if st == "ready" && !building {
             out["lag"] = entry.get("lag").cloned().unwrap_or(Value::Null);
         }
         if let Some(m) = entry.get("error").and_then(|e| e.get("message")).filter(|_| st == "error") {
             out["reason"] = m.clone();
-        } else if out["status"] == "pending" {
-            out["reason"] = json!("an interrupted build; okdb or the next open rebuilds it");
+        } else if out["status"] == "building" && !building {
+            out["reason"] = json!("an interrupted build; the next open rebuilds it");
         }
         out
     }

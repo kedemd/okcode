@@ -180,6 +180,18 @@ describe('compact answers (golden files)', () => {
         assert.match(cli(['grep', 'hit', '--max', '3', '--full']), /^code_grep "hit"/);
     });
 
+    it('CLI glob, ask and the grep miss speak CLI', () => {
+        const g = cli(['glob', 'tests/*', '--limit', '3']);
+        assert.match(g, /\n\[rows 1-3 of \d+; more: --offset 3\]\n$/);
+        assert.doesNotMatch(g, /offset=/);
+        const miss = spawnSync(CLI[0], [...CLI.slice(1), 'grep', 'zzzNowhere', '--root', root, '--store', store, '--id', 'compact'], { encoding: 'utf8' });
+        assert.equal(miss.status, 1, 'a miss still exits 1 (its line still starts with "(code_grep")');
+        assert.match(miss.stdout, /^\(code_grep "zzzNowhere"\) — .* or okcode ask to search by meaning\.\n$/);
+        const ask = spawnSync(CLI[0], [...CLI.slice(1), 'ask', 'how', 'numbers', '--root', root, '--store', store, '--id', 'compact'], { encoding: 'utf8' });
+        assert.equal(ask.status, 1);
+        assert.match(ask.stdout, /Use okcode find for names and doc prose, or okcode grep for exact text\./);
+    });
+
     it('every cut answer has its bracketed line and a header with its rows', async () => {
         const answers = [
             cli(['callers', 'Hub.hit', '--names']), cli(['callers', 'Hub.hit', '--names', '--offset', '100']), cli(['impact', 'Hub.hit', '--names', '--limit', '5']),

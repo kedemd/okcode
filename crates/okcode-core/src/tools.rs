@@ -843,6 +843,11 @@ impl<'a> Cx<'a> {
         self.ws.id()
     }
 
+    /// The CLI's compact answer: follow-ups are spelled as okcode commands and flags, not tool calls.
+    fn cli_text(&self, a: &Value) -> bool {
+        self.t.opts.surface == Surface::Cli && !self.view(a).full
+    }
+
     /// How to render this call's answer: the tools' verbosity, unless the call says `full`.
     fn view(&self, a: &Value) -> View {
         let o = &self.t.opts;
@@ -989,10 +994,14 @@ impl<'a> Cx<'a> {
             Err(err) => {
                 if code_of(&err) == "OKCODE_LIBRARY_NOT_INDEXED" {
                     let lp = lib_path.clone().unwrap_or_else(|| "null".into());
+                    if self.cli_text(a) {
+                        return Ok(format!("(code_ask \"{q}\") — {lp} is library code, which is never embedded: searching it by meaning is not supported. Use okcode grep <text> --path {lp} for its text."));
+                    }
                     return Ok(format!("(code_ask \"{q}\") — {lp} is library code, which is never embedded: searching it by meaning is not supported. Use code_grep with paths: [\"{lp}\"] for its text, or code_find {{query, path: \"{lp}\"}} for a name."));
                 }
                 if code_of(&err) == "OKCODE_NO_EMBEDDINGS" {
-                    return Ok(format!("(code_ask \"{q}\") — {} has no semantic index (no embedder configured). Use code_find for names and doc prose, or code_grep for exact text.", self.id()));
+                    let (find, grep) = if self.cli_text(a) { ("okcode find", "okcode grep") } else { ("code_find", "code_grep") };
+                    return Ok(format!("(code_ask \"{q}\") — {} has no semantic index (no embedder configured). Use {find} for names and doc prose, or {grep} for exact text.", self.id()));
                 }
                 return Err(err);
             }
@@ -1040,7 +1049,7 @@ impl<'a> Cx<'a> {
             "Answering {head} from {}:\n{}{}{}{}",
             self.id(),
             rows.join("\n"),
-            if truthy(get(h.props, "truncated")) { format!("\n  [top {} match(es) — raise limit to search deeper]", h.items.len()) } else { String::new() },
+            if truthy(get(h.props, "truncated")) { format!("\n  [top {} match(es) — raise {} to search deeper]", h.items.len(), if self.cli_text(a) { "--limit" } else { "limit" }) } else { String::new() },
             if truthy(get(h.props, "contentEyeSkipped")) {
                 if get(h.props, "contentIndex").as_str() == Some("building") {
                     format!("\n  [{}'s file-text index is still being built — no file-text eye yet; names/doc/meaning only]", self.id())
@@ -1416,9 +1425,10 @@ impl<'a> Cx<'a> {
         let ws_id = self.id();
         if t_lines == 0 {
             return Ok(with_cap(format!(
-                "(code_grep \"{q}\") — {} in {ws_id} ({searched} files searched; {scope}).{} If you expected it to exist, it does not as written: try a shorter distinctive fragment, the other case, or code_ask to search by meaning.",
+                "(code_grep \"{q}\") — {} in {ws_id} ({searched} files searched; {scope}).{} If you expected it to exist, it does not as written: try a shorter distinctive fragment, the other case, or {} to search by meaning.",
                 if truthy(get(&r, "regex")) { "no line matches that expression" } else { "that text appears nowhere" },
-                if glob.is_some() || paths.is_some() { " Check the glob/paths filter, or drop it." } else { "" }
+                if glob.is_some() || paths.is_some() { if self.cli_text(a) { " Check the --glob/--path filter, or drop it." } else { " Check the glob/paths filter, or drop it." } } else { "" },
+                if self.cli_text(a) { "okcode ask" } else { "code_ask" }
             )));
         }
         let plural = |n: i64| if n == 1 { "" } else { "s" };
@@ -1664,7 +1674,11 @@ impl<'a> Cx<'a> {
                 ))
                 .collect::<Vec<_>>()
                 .join("\n"),
-            if truthy(get(&r, "truncated")) && !get(&r, "next").is_null() {
+            if truthy(get(&r, "truncated")) && !get(&r, "next").is_null() && !self.view(a).full {
+                let view = self.view(a);
+                let start = get(&r, "offset").as_u64().unwrap_or(0) as usize;
+                format!("\n{}", render::paged(&view, start, rows.len(), get(&r, "total"), false, get(&r, "next")).0.unwrap_or_default())
+            } else if truthy(get(&r, "truncated")) && !get(&r, "next").is_null() {
                 format!("\n  [showing {} of {} from offset {} — continue with offset={}]", rows.len(), sg(&r, "total"), sg(&r, "offset"), sg(&r, "next"))
             } else {
                 String::new()

@@ -2041,7 +2041,13 @@ impl<'a> Cx<'a> {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        Ok(format!("{} of \"{q}\" in {where_}:\n{lib}{rows}{continuation}", if uses { "Uses" } else { "Definitions" }))
+        let building = match (get(hp, "symbolIndex").as_str() == Some("building"), get(hp, "contentIndex").as_str() == Some("building")) {
+            (true, true) => "\n  [the full-text indexes are still being built: names match by substring only, no prose or file-text hits yet]",
+            (true, false) => "\n  [the symbol index is still being built: names match by substring only, no prose hits yet]",
+            (false, true) => "\n  [the file-text index is still being built: no file-text hits yet]",
+            _ => "",
+        };
+        Ok(format!("{} of \"{q}\" in {where_}:\n{lib}{rows}{continuation}{building}", if uses { "Uses" } else { "Definitions" }))
     }
 
     fn code_read(&self, a: &Value) -> Result<String> {

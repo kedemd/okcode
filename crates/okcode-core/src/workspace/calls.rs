@@ -1135,7 +1135,9 @@ fn sync_state(store: &crate::store::Store, state: &str) -> Result<()> {
     store.calls_replace(&[(SYNC_ROW.to_string(), Vec::new(), (state.to_string(), String::new()))], &[], true)
 }
 
-/// Test hook: OKCODE_TEST_KILL_SYNC=n kills this process (SIGKILL) at the n-th step of its first sync that writes.
+/// Test hook: OKCODE_TEST_KILL_SYNC=n kills this process (SIGKILL) at the n-th write step of a sync. Each sync counts its
+/// own steps from 0 (its state rows, the module-lines row, every written batch of rows — one per round under
+/// OKCODE_TEST_SYNC_CHUNK, WRITE_CHUNKS rounds otherwise — and the removals): the first sync that reaches n dies there.
 fn kill_point(n: &mut usize) {
     *n += 1;
     if std::env::var("OKCODE_TEST_KILL_SYNC").ok().and_then(|v| v.parse::<usize>().ok()) == Some(*n) {
@@ -1310,7 +1312,7 @@ impl Workspace {
             return;
         }
         let Some(store) = self.store.as_ref() else { return };
-        let never_built = store.callfiles().is_ok_and(|d| d.is_empty());
+        let never_built = store.callfiles_empty().unwrap_or(false);
         if !never_built || !self.read_ix().files.values().any(|f| f.indexed) {
             return;
         }

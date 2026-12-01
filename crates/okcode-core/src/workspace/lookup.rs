@@ -1400,6 +1400,10 @@ impl Workspace {
             props.push(("contentEyeSkipped", json!(true)));
             props.push(("contentIndex", json!("building")));
         }
+        // and the symbol index: names still match by substring, prose in docs / signatures does not
+        if self.store.as_ref().is_some_and(|st| st.fts() && !st.sym_ready()) {
+            props.push(("symbolIndex", json!("building")));
+        }
         Ok(lk_arr(results.into_iter().map(Value::Object).collect(), props))
     }
 

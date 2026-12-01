@@ -99,6 +99,7 @@ describe('content indexes of a fresh local store: built after the initial scan',
             if (!ready(a.entry('tri'))) assert.equal(st.trigram.status, 'building', JSON.stringify(st));
             const f = await a.ws.find('payload_3');
             if (!ready(a.entry('text'))) assert.deepEqual([f.contentEyeSkipped, f.contentIndex], [true, 'building'], 'find says the content eye was skipped');
+            if (!symReady()) assert.equal(f.symbolIndex, 'building', 'find says the symbol index is not there yet');
             const cc = a.ws.store.contentCandidates('payload_3');
             if (!ready(a.entry('text'))) assert.equal(cc, null, 'the word index is not asked before it is READY');
             await sameAsScan(a.ws, c.root);

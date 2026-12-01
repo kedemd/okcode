@@ -2188,6 +2188,11 @@ impl Store {
     // ── the caller index (see workspace/calls.rs) ─────────────────────────
 
     /// Every `callfiles` row: rel → (hash, symbol signature) the file's call rows were resolved from.
+    /// The link table has no row at all (never built): one key read, not the table.
+    pub fn callfiles_empty(&self) -> Result<bool> {
+        Ok(self.env_call("getKeys", vec![json!(CALLFILES), json!({ "limit": 1 })])?.as_array().is_none_or(|a| a.is_empty()))
+    }
+
     pub fn callfiles(&self) -> Result<HashMap<String, (String, String)>> {
         let mut out = HashMap::new();
         self.ids_ensure();

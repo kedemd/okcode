@@ -19,11 +19,17 @@ created outside okcode are seen without a sync, and the first call-graph query a
   surfaces live in `okcode-core` `render::`; `callers` / `impact(symbol)` take `ambiguousLimit` / `ambiguousOffset`;
   the tool schemas gain `full` (look-ups), `names` and `offset` (`code_callers`, `code_impact`), and their
   descriptions say what the compact answers hold. See UPGRADING.
-  Every omission is one bracketed line under its list (`[rows 1-8 of 14; not shown: 6 ?; more: --offset 8]`,
-  `[not shown: 110 ? sites (name only; 4 definitions share the name); list them: --names]`, `[rows 5-9 of 9; end]`)
-  and a cut or continued list says its rows in the header (`(rows 101-110)`). A compact callers / impact page holds
-  100 rows; an explicit CLI `--limit N` sets it, up to 500 (`--full` is unpaged). `impact` of the current changes is
-  compact too. CLI `grep` words its footers as flags. Signature cleanup keeps a member constant's or property's kind
+  What a list (callers, impact, find, refs, importers, outline, glob, grep) leaves out is one bracketed line under it
+  (`[rows 1-8 of 14 ? sites; not shown: 6 ?; more: --offset 8]`, `[not shown: 110 ? sites (name only; 4 definitions
+  share the name); list them: --names]`, `[rows 5-9 of 9; end]`, `[capped: the walk stopped at 500 callers; more:
+  --limit 1000]`, `[offset N is past the end; …]`), and a cut or continued list says its rows in the header
+  (`(rows 101-110)`); inner lists end in `… N more (all: --json)` / `(all: --names)` / `, not listed`. A compact
+  callers / impact page holds 100 rows; **`--limit N` on callers / impact now also sets that page size** (up to
+  500), without lowering the walk below 500 callers or the page's end (`--json` / `--full` keep `--limit` as the
+  walk's cap only); a capped walk prints `N+` and the call that lifts it, and `code_callers` / `code_impact` take
+  `limit`. `impact` of the current changes is compact too. CLI `grep` and `glob` word their footers as flags.
+  **One-line spans print as `a.js:1`**, not `a.js:1-1`. Error lines and exit codes are unchanged (the CLI's exit 1
+  on a miss still keys on the `(code_grep …)` prefix); their hints name `okcode` commands on the CLI. Signature cleanup keeps a member constant's or property's kind
   and qualified name (`prop Author.name  name = …`) and was checked against ~707k signatures of Rust, Python, PHP,
   TS/JS, Go, Java, C#, C and C++ code (an opt-in differential test).
   Measured on the 44 django and WordPress questions of the ADCode comparison (CLI text, tokens = chars/4): median

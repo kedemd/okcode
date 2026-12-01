@@ -12,9 +12,9 @@ compact by default** (JSON and the library's return values are unchanged).
     `~` = a PHP call bound only because one definition has the name, `?` = a call site bound by name only. The header
     counts sites per tag and a legend line explains each tag that occurs. Name-only sites are listed when they are few
     (at most 30, and while bound or `~` rows exist only if at most 3 definitions share the name), else one line counts
-    them; `--names` / `names=true` lists them anyway. A long list pages with `--offset N` / `offset=N` (100 rows a
-    page; an explicit CLI `--limit N` sets the page size, up to 500), cutting `?`
-    rows before `~` before bound ones. The binding kind (`[import]`, `[this]`, …) and `file#` caller prefixes are
+    them; `--names` / `names=true` lists them anyway. A long list pages with `--offset N` / `offset=N`, 100 rows a
+    page, cutting `?` rows before `~` before bound ones; a row is a caller (bound or `~`) or one `?` site, and the
+    page's bracketed line says which (`[rows 1-100 of 215 callers and ? sites; …]`). The binding kind (`[import]`, `[this]`, …) and `file#` caller prefixes are
     `--full` only; `×n` is on every row. impact keeps its tests per tier and ends with one `incomplete:` line of
     counts; the `scope:` prose is `--full` only.
   - find: `fn Class.method(params)  file:a-b`, rank order kept, a file's consecutive hits under one path line; docs,
@@ -22,10 +22,26 @@ compact by default** (JSON and the library's return values are unchanged).
     count of importers instead of the list, no docs, `at=` or read hint. importers: a directory shared by consecutive
     rows printed once, the kind only when it is not `import`. refs: per file its label once and per enclosing symbol
     its lines, text only for textual hits in code. grep and ask drop `at=` (read and the edit receipts keep it).
-  - Every omission is one bracketed line directly under its list, starting `[rows` or `[not shown`
-    (`[rows 1-2 of 9; more: --offset 2]`, `[rows 5-9 of 9; end]`, `[not shown: 110 ? sites (name only; 4 definitions
-    share the name); list them: --names]`), and the header of a cut or continued list carries `(rows a-b)`. The CLI
-    says `--offset N` / `--names`, the tools `offset=N` / `names=true`; CLI `grep` names its flags too.
+  - **`--limit` on callers / impact also sets the compact page size** (a behaviour change): it stays the walk's cap
+    on distinct callers, at most 500 rows go on a page, and a page never lowers the walk (it reaches at least 500
+    callers and the end of the page asked for, so `--offset 5 --limit 5` lists callers 6-10). `--json` and `--full`
+    keep `--limit` as the walk's cap only. A capped walk prints its total as `N+` and a line naming the call that lifts
+    it: `[capped: the walk stopped at 500 callers; more: --limit 1000]` (`code_callers` / `code_impact` take `limit`,
+    `limit=1000`).
+  - What a list leaves out is said by one bracketed line directly under that list: `[rows a-b of N …; more: …]` for
+    a cut page (`[rows 1-2 of 9; more: --offset 2]`), `[rows a-b of N …; end]` for the last page of a continuation,
+    `[not shown: …]` for rows that are not listed (`[not shown: 110 ? sites (name only; 4 definitions share the
+    name); list them: --names]`, a workspace that lists fewer sites, lines over grep's `--max-per-file`),
+    `[capped: …]` for a stopped walk, and `[offset N is past the end; M rows in all]` (grep: `[page N is past the
+    end; …]`). The header of a cut or continued list carries `(rows a-b)`. This covers callers, impact, find, refs,
+    importers, outline, glob and grep. Inner lists (tests, docs, value sites, overrides, the changed symbols) end in
+    `… N more (all: --json)` where the JSON holds them all, `… N more (all: --names)` for the tests of the `?` sites,
+    else `… N more, not listed`. The CLI says `--offset N` / `--names` (and repeats `--names` in `more:` on a page
+    that listed `?` sites by it), the tools `offset=N` / `names=true`; CLI `grep` and `glob` name their flags too.
+  - **One-line spans print as `a.js:1`**, not `a.js:1-1` (find, outline): a script that matched `:N-N` must match
+    `:N` too.
+  - **Error lines and exit codes are unchanged**, including the `(code_grep "…")` / `(code_ask "…")` prefix of a
+    miss: the CLI's exit 1 keys on it. Only their hint text speaks CLI on the CLI (`okcode ask`, `--glob/--path`).
   - `impact` of the current changes (no symbol) answers with the same one list, its changed symbols on one line.
 - **`callers` / `impact(symbol)` take `ambiguousLimit` and `ambiguousOffset`**: how many name-only sites
   `ambiguous.shown` / `nameOnly.shown` list (default 8 / 100, as before) and from where. A bridged workspace (a host's own

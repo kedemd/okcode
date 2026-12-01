@@ -277,7 +277,7 @@ pub fn find(w: &Ws) -> R {
         out(&format!("no match for \"{q}\""));
         return Ok(());
     }
-    out(&render::find_cli(&hits, &w.view()));
+    out(&render::find_cli(&hits, &q, &w.view()));
     Ok(())
 }
 

@@ -1,8 +1,8 @@
-11 uses of "helper" in compact: on this page 1 imported, 3 textual  (c = call)
+11 uses of "helper" in compact (rows 5-8): on this page 1 imported, 3 textual  (c = call)
 app/main.ts  imported
   run 7c
 README.md  textual: 3
 docs/guide.md  textual: 3
 lib/notes.ts  textual
   (top)  comments 1
-[5-8 of 11 — offset=8]
+[rows 5-8 of 11; more: offset=8]

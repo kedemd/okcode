@@ -1,4 +1,5 @@
+definitions of "hit" (rows 1-2)
 hub.ts
   7 fn Other.hit()
   2-4 fn Hub.hit()
-[2 of 9 — --offset 2]
+[rows 1-2 of 9; more: --offset 2]

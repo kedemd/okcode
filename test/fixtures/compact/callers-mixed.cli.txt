@@ -1,5 +1,5 @@
 callers of lib/util.ts#Repo.save: 3 site(s) — 1 bound, 2 ?
-  ? = name only, not bound to this definition (2 definitions share the name)
+  ? = name only, not bound to this definition (2 definitions share the name); (x.) = receiver
 app/main.ts
   5 run
   10 other ? (thing.)

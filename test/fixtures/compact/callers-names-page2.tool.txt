@@ -1,5 +1,5 @@
-callers of hub.ts#Hub.hit: 110 site(s) — 110 ? (from 100)
-  ? = name only, not bound to this definition (4 definitions share the name)
+callers of hub.ts#Hub.hit: 110 site(s) — 110 ? (rows 101-110)
+  ? = name only, not bound to this definition (4 definitions share the name); (x.) = receiver
 tests/hub100.test.ts
   2 t100 (x.)
 tests/hub101.test.ts
@@ -20,3 +20,4 @@ tests/hub108.test.ts
   2 t108 (x.)
 tests/hub109.test.ts
   2 t109 (x.)
+[rows 101-110 of 110; end]

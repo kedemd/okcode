@@ -3,6 +3,7 @@
 //! something — a textual hit in code — as about 56 characters around the match; comment lines become
 //! `comments 173 178`; a doc / non-code file, or one that only imports it, becomes `path label: lines`.
 use super::js::{get, items, js_str, prop, sg, truthy};
+use super::sites::rows_note;
 use super::View;
 use serde_json::Value;
 
@@ -116,9 +117,10 @@ fn file_rows(out: &mut Vec<String>, file: &str, hs: &[&Value], q: &str) {
     }
 }
 
-/// The body: header counts, then each file (first-seen order, as ranked). `scope` follows the query in the
-/// header (" in <workspace>" for the tools).
-pub fn body(hits: &Value, q: &str, scope: &str) -> Vec<String> {
+/// The answer: header counts (with the page's rows when the list is cut or continued), each file
+/// (first-seen order, as ranked), the bracketed paging line. `scope` follows the query in the header
+/// (" in <workspace>" for the tools); `start` = the offset this page begins at.
+pub fn answer(hits: &Value, q: &str, scope: &str, v: &View, start: usize) -> Vec<String> {
     let list = items(hits);
     let mut counts: Vec<(String, usize)> = Vec::new();
     for h in list {
@@ -129,15 +131,16 @@ pub fn body(hits: &Value, q: &str, scope: &str) -> Vec<String> {
         }
     }
     let calls = list.iter().any(|h| truthy(get(h, "call")));
-    let truncated = truthy(prop(hits, "truncated"));
-    let total = match if truthy(prop(hits, "capped")) { prop(hits, "atLeast") } else { prop(hits, "total") } {
-        t if truncated && !t.is_null() => js_str(t),
-        _ => list.len().to_string(),
-    };
+    let capped = truthy(prop(hits, "capped"));
+    let total_v = if capped { prop(hits, "atLeast") } else { prop(hits, "total") };
+    let next = if truthy(prop(hits, "truncated")) { prop(hits, "next") } else { &super::js::NULL };
+    let (foot, range) = super::defs::paged(v, start, list.len(), total_v, capped, next);
+    let total = if total_v.is_null() { (start + list.len()).to_string() } else { js_str(total_v) };
     let mut out = vec![format!(
-        "{total}{} uses of \"{q}\"{scope}: {}{}{}",
-        if truthy(prop(hits, "capped")) { "+" } else { "" },
-        if truncated { "on this page " } else { "" },
+        "{total}{} uses of \"{q}\"{scope}{}: {}{}{}",
+        if capped { "+" } else { "" },
+        rows_note(range),
+        if range.is_some() { "on this page " } else { "" },
         counts.iter().map(|(l, n)| format!("{n} {l}")).collect::<Vec<_>>().join(", "),
         if calls { "  (c = call)" } else { "" }
     )];
@@ -152,17 +155,13 @@ pub fn body(hits: &Value, q: &str, scope: &str) -> Vec<String> {
     for (f, hs) in &by_file {
         file_rows(&mut out, f, hs, q);
     }
+    out.extend(foot);
     out
 }
 
 /// refs, CLI: a non-empty result.
 pub fn refs_cli(hits: &Value, q: &str, v: &View) -> String {
-    let mut out = body(hits, q, "");
-    if truthy(prop(hits, "truncated")) {
-        let total = if truthy(prop(hits, "capped")) { prop(hits, "atLeast") } else { prop(hits, "total") };
-        out.extend(super::defs::paged(v, v.offset, items(hits).len(), total, truthy(prop(hits, "capped")), prop(hits, "next")));
-    }
-    out.join("\n")
+    answer(hits, q, "", v, v.offset).join("\n")
 }
 
 #[cfg(test)]

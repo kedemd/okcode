@@ -98,10 +98,38 @@ pub fn site_units(list: &[Value]) -> Vec<Unit> {
 pub fn legend(tag: Tag, defs: &str) -> String {
     match tag {
         Tag::Unique => "  ~ = bound only because one definition has this name (PHP; not proven)".into(),
-        Tag::Name if defs == "1" => "  ? = name only, not bound to this definition (the only definition of the name)".into(),
-        Tag::Name => format!("  ? = name only, not bound to this definition ({defs} definitions share the name)"),
+        Tag::Name => format!("  ? = name only, not bound to this definition ({}); (x.) = receiver", defs_phrase(defs)),
         Tag::Bound => String::new(),
     }
+}
+
+/// "4 definitions share the name" / "the only definition of the name"
+pub fn defs_phrase(defs: &str) -> String {
+    if defs == "1" { "the only definition of the name".into() } else { format!("{defs} definitions share the name") }
+}
+
+/// The header suffix of a list that is cut or continued: `(rows 101-110)`.
+pub fn rows_note(range: Option<(usize, usize)>) -> String {
+    range.map(|(a, b)| format!(" (rows {a}-{b})")).unwrap_or_default()
+}
+
+/// The one line under a paged list (find, outline, importers, refs): `[rows 1-2 of 9; more: --offset 2]`,
+/// `[rows 5-9 of 9; end]` on the last page of a continuation; None when the list is whole on one page.
+/// Also gives the header's range.
+pub fn paged_line(v: &View, start: usize, shown: usize, total: &str, next: Option<usize>) -> (Option<String>, Option<(usize, usize)>) {
+    let range = (start + 1, start + shown);
+    match next {
+        Some(n) => (Some(format!("[rows {}-{} of {total}; more: {}]", range.0, range.1, offset_hint(v, n))), Some(range)),
+        None if start > 0 && shown > 0 => (Some(format!("[rows {}-{} of {total}; end]", range.0, range.1)), Some(range)),
+        None if start > 0 => (Some(format!("[offset {start} is past the end; {total} rows in all]")), None),
+        None => (None, None),
+    }
+}
+
+/// An inner list's tail (tests, docs, value sites, overrides): `… 90 more (all: --json)` when the JSON holds
+/// the whole list (the CLI), else `… 90 more, not listed`.
+pub fn more_tail(v: &View, n: u64, json_has_all: bool) -> String {
+    if v.surface == Surface::Cli && json_has_all { format!("… {n} more (all: --json)") } else { format!("… {n} more, not listed") }
 }
 
 /// How the follow-up of a cut is spelled.
@@ -115,7 +143,7 @@ pub fn offset_hint(v: &View, n: usize) -> String {
 pub fn names_hint(v: &View) -> &'static str {
     match v.surface {
         Surface::Cli => "--names",
-        Surface::Tool => "names: true",
+        Surface::Tool => "names=true",
     }
 }
 
@@ -123,14 +151,16 @@ pub fn names_hint(v: &View) -> &'static str {
 /// `budget` characters.
 pub struct Page {
     pub lines: Vec<String>,
-    /// the footer, when something is left out
+    /// the one bracketed line under the list, when something is left out or the page continues a list
     pub footer: Option<String>,
+    /// 1-based rows of this page, when the list is cut or continued (the header says it)
+    pub range: Option<(usize, usize)>,
 }
 
 /// Render the page. `single_tag`: every unit of the whole answer has one tag (said in the header, never on a
 /// file or a row). `total`: the units of the whole list; more than `units` holds when the name-only sites
 /// were handed over only in part (the rest are always `?`, at the end of tier order).
-pub fn page(units: &[Unit], v: &View, budget: usize, single_tag: bool, total: usize) -> Page {
+pub fn page(units: &[Unit], v: &View, budget: usize, single_tag: bool, total: usize, total_more: bool) -> Page {
     let start = v.offset.min(units.len());
     // Rows are formatted per unit first, to know what fits; merging happens below on what was taken.
     let mut taken: Vec<&Unit> = Vec::new();
@@ -207,21 +237,26 @@ pub fn page(units: &[Unit], v: &View, budget: usize, single_tag: bool, total: us
         }
         i = j;
     }
-    let footer = if end < total {
+    let range = Some((start + 1, end)).filter(|_| end > start && (start > 0 || end < total));
+    let footer = if v.offset >= total && v.offset > 0 {
+        Some(format!("[offset {} is past the end; {total} rows in all]", v.offset))
+    } else if end < total {
         let tier_end = |t: Tag| units.iter().filter(|u| u.tag <= t).count();
         let (b, u) = (tier_end(Tag::Bound), tier_end(Tag::Unique));
-        let rest = [(b.saturating_sub(end), "bound caller(s)"), (u.saturating_sub(end.max(b)), "~ caller(s)"), (total - end.max(u), "? site(s)")];
-        let parts: Vec<String> = rest.iter().filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} more {w}")).collect();
+        let rest = [(b.saturating_sub(end), "bound"), (u.saturating_sub(end.max(b)), "~"), (total - end.max(u), "?")];
+        let parts: Vec<String> = rest.iter().filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect();
         if end < units.len() || taken.len() >= v.page {
-            Some(format!("… {} — {}", parts.join(", "), offset_hint(v, end)))
+            Some(format!("[rows {}-{end} of {total}{more}; not shown: {}; more: {}]", start + 1, parts.join(", "), offset_hint(v, end), more = if total_more { "+" } else { "" }))
         } else {
             // the page ran out of what was handed over, not out of room: a next page would come back empty
-            Some(format!("… {} not listed (this workspace lists the first {})", parts.join(", "), units.len() - u))
+            Some(format!("[not shown: {} ? sites; this workspace lists only the first {}, no further page]", total - end.max(u), units.len() - u))
         }
+    } else if start > 0 {
+        Some(format!("[rows {}-{end} of {total}; end]", start + 1))
     } else {
         None
     };
-    Page { lines, footer }
+    Page { lines, footer, range }
 }
 
 /// "a site(s) — 2 bound, 14 ?" counts: (count, tag) pairs with a count; the breakdown is only said when a

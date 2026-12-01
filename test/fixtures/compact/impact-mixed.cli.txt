@@ -1,5 +1,5 @@
 impact of lib/util.ts#Repo.save (depth 2): 3 bound caller(s) (d1 1, d2 2), 2 ? site(s)
-  ? = name only, not bound to this definition (2 definitions share the name)
+  ? = name only, not bound to this definition (2 definitions share the name); (x.) = receiver
 app/main.ts
   5 run
   10 other ? (thing.)

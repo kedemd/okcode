@@ -1,7 +1,7 @@
 //! The compact answers of callers and impact <symbol>: one list of sites (sites.rs), the counts in the header,
 //! a legend for the tags that occur, and what is not listed in one line each.
 use super::js::{get, js_str, list, n_or, sg, truthy};
-use super::sites::{breakdown, caller_units, legend, names_hint, page, site_units, Tag, Unit};
+use super::sites::{breakdown, caller_units, defs_phrase, legend, more_tail, names_hint, page, rows_note, site_units, Tag, Unit};
 use super::{Surface, View, LIST_CHARS, LIST_LINES};
 use serde_json::Value;
 
@@ -24,19 +24,15 @@ fn inline_names(v: &View, others: bool, defs: u64, defs_more: bool, sites: u64, 
     v.names || ((!others || (defs <= INLINE_MAX_DEFS && !defs_more)) && sites <= INLINE_MAX_SITES && !sites_more)
 }
 
-/// `N name-only site(s) not listed: D definitions share the name (--names lists them)`
-fn names_line(v: &View, sites: u64, sites_more: &str, defs: u64, defs_more: &str) -> String {
-    format!("{sites}{sites_more} name-only site(s) not listed: {defs}{defs_more} definitions share the name ({} lists them)", names_hint(v))
+/// `[not shown: 110 ? sites (name only; 4 definitions share the name); list them: --names]`
+fn names_line(v: &View, sites: u64, sites_more: &str, defs: &str) -> String {
+    format!("[not shown: {sites}{sites_more} ? sites (name only; {}); list them: {}]", defs_phrase(defs), names_hint(v))
 }
 
-/// Header suffix of a continuation page.
-fn from(v: &View) -> String {
-    if v.offset > 0 { format!(" (from {})", v.offset) } else { String::new() }
-}
-
-/// The list part shared by callers and impact: legend lines, the page, its footer. `names` = the name-only
-/// sites the list holds in all (the units hold those handed over).
-fn list_lines(out: &mut Vec<String>, units: &[Unit], v: &View, budget: usize, defs: &str, names: u64) {
+/// The list shared by callers and impact: legend lines, the page and its bracketed line, and the page's rows
+/// for the header. `names` = the name-only sites the list holds in all (the units hold those handed over).
+fn list_lines(units: &[Unit], v: &View, budget: usize, defs: &str, names: u64, names_more: bool) -> (Vec<String>, Option<(usize, usize)>) {
+    let mut out = Vec::new();
     let single = units.first().is_some_and(|f| units.iter().all(|u| u.tag == f.tag));
     let mut tags: Vec<Tag> = units.iter().map(|u| u.tag).filter(|t| *t != Tag::Bound).collect();
     tags.sort();
@@ -46,12 +42,10 @@ fn list_lines(out: &mut Vec<String>, units: &[Unit], v: &View, budget: usize, de
     }
     let given = units.iter().filter(|u| u.tag == Tag::Name).count();
     let total = units.len() - given + (names as usize).max(given);
-    let p = page(units, v, budget, single, total);
+    let p = page(units, v, budget, single, total, names_more);
     out.extend(p.lines);
     out.extend(p.footer);
-    if v.offset > 0 && v.offset >= total {
-        out.push(format!("(past the end: {total} row(s) in all)"));
-    }
+    (out, p.range)
 }
 
 fn budget(v: &View) -> usize {
@@ -62,7 +56,7 @@ fn budget(v: &View) -> usize {
 }
 
 /// Where it is passed as a value (not calls), plain and by unique name: a heading and a row per function.
-fn value_lines(out: &mut Vec<String>, vals: &Value) {
+fn value_lines(out: &mut Vec<String>, vals: &Value, v: &View) {
     for (g, what) in [(vals, "passed as a value (not calls, not followed)"), (get(vals, "uniqueName"), "passed as a value, ~ (not calls, not followed)")] {
         let vl = list(g, "list");
         if vl.is_empty() {
@@ -78,25 +72,25 @@ fn value_lines(out: &mut Vec<String>, vals: &Value) {
         }
         let total = n_or(g, "total", vl.len() as u64);
         if total > vl.len().min(20) as u64 {
-            out.push(format!("  … {} more function(s)", total - vl.len().min(20) as u64));
+            out.push(format!("  {}", more_tail(v, total - vl.len().min(20) as u64, total <= vl.len() as u64)));
         }
     }
 }
 
-/// A list of names on one line: the first 20, then how many more.
-fn joined(v: &[Value], total: u64) -> String {
-    let mut s = v.iter().take(20).map(js_str).collect::<Vec<_>>().join(", ");
-    let shown = v.len().min(20) as u64;
+/// A list of names on one line: the first 20, then how many more (and whether the JSON holds them all).
+fn joined(v: &View, items: &[Value], total: u64) -> String {
+    let mut s = items.iter().take(20).map(js_str).collect::<Vec<_>>().join(", ");
+    let shown = items.len().min(20) as u64;
     if total > shown {
-        s += &format!(" … {} more", total - shown);
+        s += &format!(" {}", more_tail(v, total - shown, total <= items.len() as u64));
     }
     s
 }
 
-fn overrides_lines(out: &mut Vec<String>, r: &Value) {
+fn overrides_lines(out: &mut Vec<String>, r: &Value, v: &View) {
     let ov = list(r, "overrides");
     if !ov.is_empty() {
-        out.push(format!("overridden in subtypes (a call through the base may land there): {}", joined(ov, ov.len() as u64)));
+        out.push(format!("overridden in subtypes (a call through the base may land there): {}", joined(v, ov, ov.len() as u64)));
     }
 }
 
@@ -124,31 +118,33 @@ pub fn callers(r: &Value, v: &View) -> String {
     } else {
         format!("{}{} site(s){}", bs + us + ns, if listed { plus(amb, "atLeast") } else { "" }, breakdown(&[(bs, " bound", Tag::Bound), (us, " ~", Tag::Unique), (ns, " ?", Tag::Name)]))
     };
+    let defs_s = format!("{defs}{}", plus(amb, "candidatesAtLeast"));
+    let (body, range) = list_lines(&units, v, budget(v), &defs_s, if listed { sites } else { 0 }, listed && truthy(get(amb, "atLeast")));
     let mut out = vec![format!(
         "callers of {targets}{}: {count}{}{}{}",
         if depth > 1 { format!(" (depth {depth})") } else { String::new() },
         if truthy(get(r, "capped")) { format!(" [capped: ≥{} callers]", sg(r, "atLeast")) } else { String::new() },
         if truthy(get(un, "capped")) { format!(" [~ capped: ≥{} callers]", sg(un, "atLeast")) } else { String::new() },
-        from(v),
+        rows_note(range),
     )];
-    let defs_s = format!("{defs}{}", plus(amb, "candidatesAtLeast"));
-    list_lines(&mut out, &units, v, budget(v), &defs_s, if listed { sites } else { 0 });
     if sites > 0 && !listed {
-        out.push(names_line(v, sites, plus(amb, "atLeast"), defs, plus(amb, "candidatesAtLeast")));
+        out.push(names_line(v, sites, plus(amb, "atLeast"), &defs_s));
     }
+    out.extend(body);
     // --include-ambiguous: name-only callers followed past the first hop, as a group of their own
     let no = get(r, "nameOnly");
     if n_or(no, "total", 0) > 0 {
         out.push(format!("followed by name alone (a lead, not counted): {} caller(s), {} site(s)", sg(no, "total"), sg(no, "sites")));
         let units = caller_units(list(no, "callers"), Tag::Name);
-        let p = page(&units, &View { offset: 0, ..v.clone() }, budget(v), true, units.len());
+        let shown = units.len().min(LIST_LINES);
+        let p = page(&units[..shown], &View { offset: 0, ..v.clone() }, budget(v), true, shown, false);
         out.extend(p.lines);
-        if units.len() > LIST_LINES {
-            out.push(format!("… {} more", units.len() - LIST_LINES));
+        if units.len() > shown {
+            out.push(more_tail(v, (units.len() - shown) as u64, true));
         }
     }
-    value_lines(&mut out, get(r, "valueReferences"));
-    overrides_lines(&mut out, r);
+    value_lines(&mut out, get(r, "valueReferences"), v);
+    overrides_lines(&mut out, r, v);
     out.join("\n")
 }
 
@@ -214,6 +210,8 @@ pub fn impact_symbol(r: &Value, v: &View) -> String {
     if listed {
         parts.push(format!("{sites}{} ? site(s)", plus(n, "atLeast")));
     }
+    let defs_s = format!("{defs}{}", plus(n, "definitionsAtLeast"));
+    let (body, range) = list_lines(&units, v, budget(v), &defs_s, if listed { sites } else { 0 }, listed && truthy(get(n, "atLeast")));
     let mut out = vec![format!(
         "impact of {} (depth {}): {}{}{}",
         sg(r, "symbol"),
@@ -226,8 +224,11 @@ pub fn impact_symbol(r: &Value, v: &View) -> String {
             "no callers found".to_string()
         },
         if truthy(get(r, "recursive")) { "; it also reaches itself" } else { "" },
-        from(v),
+        rows_note(range),
     )];
+    if sites > 0 && !listed {
+        out.push(names_line(v, sites, plus(n, "atLeast"), &defs_s));
+    }
     if truthy(get(r, "note")) {
         out.push(format!("  ({})", sg(r, "note")));
     }
@@ -235,13 +236,9 @@ pub fn impact_symbol(r: &Value, v: &View) -> String {
         let lines: Vec<String> = list(r, "lines").iter().take(10).map(js_str).collect();
         out.push(format!("  ({} declarations taken together, lines {})", sg(r, "declarations"), lines.join(", ")));
     }
-    let defs_s = format!("{defs}{}", plus(n, "definitionsAtLeast"));
-    list_lines(&mut out, &units, v, budget(v), &defs_s, if listed { sites } else { 0 });
-    if sites > 0 && !listed {
-        out.push(names_line(v, sites, plus(n, "atLeast"), defs, plus(n, "definitionsAtLeast")));
-    }
-    value_lines(&mut out, get(r, "valueReferences"));
-    overrides_lines(&mut out, r);
+    out.extend(body);
+    value_lines(&mut out, get(r, "valueReferences"), v);
+    overrides_lines(&mut out, r, v);
     let up = list(r, "overridden");
     if !up.is_empty() {
         out.push(format!(
@@ -250,12 +247,12 @@ pub fn impact_symbol(r: &Value, v: &View) -> String {
         ));
     }
     let tests = list(r, "tests");
-    out.push(format!("tests (bound): {}", if tests.is_empty() { "none".to_string() } else { joined(tests, tests.len() as u64) }));
+    out.push(format!("tests (bound): {}", if tests.is_empty() { "none".to_string() } else { joined(v, tests, tests.len() as u64) }));
     let maybe = |out: &mut Vec<String>, x: &Value, what: &str| {
         let t = list(x, "tests");
         if !t.is_empty() {
             let total = n_or(x, "testsTotal", t.len() as u64);
-            out.push(format!("tests ({what}{}): {}", if truthy(get(x, "testsAtLeast")) { ", at least" } else { "" }, joined(t, total)));
+            out.push(format!("tests ({what}{}): {}", if truthy(get(x, "testsAtLeast")) { ", at least" } else { "" }, joined(v, t, total)));
         }
     };
     maybe(&mut out, n, "?");
@@ -268,7 +265,7 @@ pub fn impact_symbol(r: &Value, v: &View) -> String {
     if !docs.is_empty() {
         let mut d = docs.iter().take(20).map(|d| format!("{}:{}", sg(d, "file"), sg(d, "line"))).collect::<Vec<_>>().join(", ");
         if docs.len() > 20 {
-            d += &format!(" … {} more", docs.len() - 20);
+            d += &format!(" {}", more_tail(v, (docs.len() - 20) as u64, true));
         }
         out.push(format!("docs to update ({} file(s)): {d}", list(r, "docFiles").len()));
     }

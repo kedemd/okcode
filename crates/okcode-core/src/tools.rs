@@ -1772,9 +1772,13 @@ impl<'a> Cx<'a> {
         };
         let view = self.view(a);
         let compact = !view.full;
-        let continuation = if compact && truthy(get(hp, "truncated")) && !get(hp, "next").is_null() {
-            let total = if truthy(get(hp, "capped")) { coalesce(hp, &["atLeast", "total"]) } else { get(hp, "total") };
-            format!("\n{}", render::paged(&view, offset.max(0.0) as usize, h.items.len(), total, truthy(get(hp, "capped")), get(hp, "next")).unwrap_or_default())
+        let continuation = if compact {
+            // the paging line is the renderer's; only a scan cap without a next page is said here
+            if truthy(get(hp, "capped")) && !truthy(get(hp, "truncated")) {
+                format!("\n[not shown: the scan stopped at {} matches; search a more specific name{}]", at_least(), if uses { "" } else { " or pass a path" })
+            } else {
+                String::new()
+            }
         } else if truthy(get(hp, "truncated")) && !get(hp, "next").is_null() {
             format!(
                 "\n  [showing {} of {} — continue with offset={}]",
@@ -1795,12 +1799,20 @@ impl<'a> Cx<'a> {
         };
         if compact && uses {
             // its header line counts the uses and says where; a library note goes right under it
-            let body = render::uses_tool(&res, &q, &format!(" in {where_}"));
+            let body = render::uses_tool(&res, &q, &format!(" in {where_}"), &view);
             let body = match body.split_once('\n') {
                 Some((head, rest)) if !lib.is_empty() => format!("{head}\n{lib}{rest}"),
                 _ => body,
             };
             return Ok(format!("{body}{continuation}{building}"));
+        }
+        if compact {
+            let next = if truthy(get(hp, "truncated")) { get(hp, "next") } else { &NULL };
+            let total = if truthy(get(hp, "capped")) { coalesce(hp, &["atLeast", "total"]) } else { get(hp, "total") };
+            let (foot, range) = render::paged(&view, view.offset, h.items.len(), total, truthy(get(hp, "capped")), next);
+            let rows = render::find_rows_tool(h.items, false, &view);
+            let foot = foot.map(|f| format!("\n{f}")).unwrap_or_default();
+            return Ok(format!("Definitions of \"{q}\" in {where_}{}:\n{lib}{rows}{foot}{continuation}{building}", render::rows_note(range)));
         }
         let rows = render::find_rows_tool(h.items, uses, &view);
         Ok(format!("{} of \"{q}\" in {where_}:\n{lib}{rows}{continuation}{building}", if uses { "Uses" } else { "Definitions" }))

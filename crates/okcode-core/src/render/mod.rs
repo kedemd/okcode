@@ -14,6 +14,7 @@ mod sig;
 mod sites;
 
 pub use defs::paged;
+pub use sites::rows_note;
 pub use sig::clean as clean_signature;
 
 pub use calls::{ambiguous_limit, INLINE_MAX_DEFS, INLINE_MAX_SITES};
@@ -81,9 +82,9 @@ pub fn impact_symbol(r: &Value, v: &View) -> String {
 }
 
 /// find (definitions), CLI: a non-empty result.
-pub fn find_cli(hits: &Value, v: &View) -> String {
+pub fn find_cli(hits: &Value, q: &str, v: &View) -> String {
     if !v.full {
-        return defs::find_cli(hits, v);
+        return defs::find_cli(hits, q, v);
     }
     full_cli::find(hits)
 }
@@ -97,8 +98,8 @@ pub fn refs_cli(hits: &Value, q: &str, v: &View) -> String {
 }
 
 /// code_find { uses: true }, compact: the header line (with `scope`) and the rows.
-pub fn uses_tool(hits: &Value, q: &str, scope: &str) -> String {
-    refs::body(hits, q, scope).join("\n")
+pub fn uses_tool(hits: &Value, q: &str, scope: &str, v: &View) -> String {
+    refs::answer(hits, q, scope, v, v.offset).join("\n")
 }
 
 /// importers, CLI: an ok result with importers.

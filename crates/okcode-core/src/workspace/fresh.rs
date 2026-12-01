@@ -60,11 +60,17 @@ pub struct FreshState {
 
 /// When the calls of this process arrived, if its host says so (the CLI: its one command arrived when the process
 /// started, so the walk of its own open is a check that began after the call). None: each call arrives when made.
+///
+/// PROCESS-GLOBAL and set once: only for a host that runs ONE command and exits. A long-lived mode of the CLI (a
+/// server, a REPL, a watch loop, an MCP stdio server) must not set it: every later call would count a check from its
+/// first moments as its own, and grep/glob would stop seeing new files after the first `freshnessWindowMs`. Such a mode
+/// leaves it unset (each call arrives when made).
 static ARRIVAL: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
-/// The host's calls all arrived at `t` (a one-command process: see `ARRIVAL`).
+/// The host's calls all arrived at `t` (a one-command process: see `ARRIVAL`). Debug builds assert it is set once.
 pub fn set_call_arrival(t: Instant) {
-    let _ = ARRIVAL.set(t);
+    let fresh = ARRIVAL.set(t).is_ok();
+    debug_assert!(fresh, "set_call_arrival: a one-command process sets it once (see ARRIVAL)");
 }
 
 thread_local! {

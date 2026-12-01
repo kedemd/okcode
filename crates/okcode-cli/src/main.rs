@@ -133,7 +133,8 @@ fn main() -> ExitCode {
 
 fn run(a: &Args, no_args: bool) -> Result<(), Exit> {
     okcode_core::trace_mark("start");
-    // One command per process: it arrived now, so the walk of its own open is a freshness check of it.
+    // One command per process: it arrived now, so the walk of its own open is a freshness check of it. (Every command
+    // here runs once and exits; a long-lived mode — server, REPL, watch — must NOT set this: see fresh::ARRIVAL.)
     okcode_core::workspace::fresh::set_call_arrival(std::time::Instant::now());
     let cmd = a.cmd.as_deref();
     if cmd.is_none() || cmd == Some("help") || a.flags.contains_key("help") || a.flags.contains_key("h") {

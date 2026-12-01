@@ -18,6 +18,10 @@ changes the shape of `callers`, and the CLI is the native binary (some error tex
 - **Threads.** Calls that may wait on JavaScript run on okcode's own threads, not libuv's pool: at most
   `OKCODE_MAX_THREADS` (default 256, a soft cap) live, idle ones exit after `OKCODE_THREAD_IDLE_MS` (default 5000);
   `nativeThreads()` reports them. A call waiting on your JS facade or embedder no longer holds a libuv pool thread.
+- **A refresh (or the open's walk) counts as a freshness check.** For `freshnessWindowMs` (default 2000) after a
+  `refresh()` / `sync()` or the walk of an open, lookups (find, ask, callers, …) do not check the tree again: a file
+  created in that window is seen by the first lookup after it ends (grep and glob still check every call). Set
+  `freshnessWindowMs: 0` to check before every lookup.
 - **New files are seen without a sync.** Lookups check the workspace's directories first (at most one check per
   `freshnessWindowMs`, default 2000; grep and glob every time). A facade without `statTree` / `listDirs` works as
   before. `trackNewFiles: false` turns it off (for example on a network filesystem whose server clock lags by minutes;

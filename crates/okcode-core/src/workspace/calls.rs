@@ -594,7 +594,15 @@ impl<'a> Ctx<'a> {
             .filter(|((kind, name, status), at)| *kind != "call" || *status != "ambiguous" || php_fn(name, at) || self.defined.map_or(true, |d| d(name)))
             .map(|((kind, name, status), mut at)| {
                 at.sort_by_key(|x| x[0].as_i64().unwrap_or(0));
-                json!({ "kind": kind, "file": f.rel, "line": at[0][0], "name": name, "status": status, "at": at })
+                // (built by hand: `json!` would serialize a copy of `at`)
+                let mut m = Map::with_capacity(6);
+                m.insert("kind".into(), json!(kind));
+                m.insert("file".into(), json!(f.rel));
+                m.insert("line".into(), at[0][0].clone());
+                m.insert("name".into(), Value::String(name));
+                m.insert("status".into(), json!(status));
+                m.insert("at".into(), Value::Array(at));
+                Value::Object(m)
             })
             .collect();
         out.extend(bound

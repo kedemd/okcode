@@ -79,6 +79,9 @@ describe('content indexes of a fresh local store: built after the initial scan',
     it('none during the scan; built after it; grep = scan throughout; an edit during the build is indexed; sync waits', { timeout: 240000 }, async () => {
         const c = corpus(3000); // big enough for a build of several steps (a small one is done inside okdb's ensure)
         process.env.OKCODE_FTS_STEP_MS = '1500'; // read when a build starts: a pause after each of its steps
+        // okdb's build slice (default 50 ms) holds this whole corpus on a fast, quiet machine: the build was READY before
+        // the edit; 10 ms gives it several steps (1 ms: hundreds, each paused above)
+        process.env.OKDB_FTS_BUILD_SLICE_MS = '10';
         const a = await open(c);
         try {
             // the open (addWorkspace's walk) is done and written; the indexes are being built in the background
@@ -125,7 +128,7 @@ describe('content indexes of a fresh local store: built after the initial scan',
             const via = await sameAsScan(a.ws, c.root);
             assert.ok(via.trigram >= 1, JSON.stringify(via));
             assert.deepEqual(a.warns.filter((w) => /index/.test(w)), []);
-        } finally { delete process.env.OKCODE_FTS_STEP_MS; await a.close(); }
+        } finally { delete process.env.OKCODE_FTS_STEP_MS; delete process.env.OKDB_FTS_BUILD_SLICE_MS; await a.close(); }
     });
 
     it('flush() waits for the build too, and the next open finds both READY (nothing rebuilt)', { timeout: 240000 }, async () => {

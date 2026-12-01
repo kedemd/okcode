@@ -11,6 +11,10 @@ pub struct Arena<'t> {
     pub n: Vec<Node<'t>>,
     /// each node's kind, read once
     k: Vec<&'static str>,
+    /// each node's kind id (`Node::kind_id`)
+    pub id: Vec<u16>,
+    /// the field each node is in its parent's (0: none)
+    pub f: Vec<u16>,
     /// parent index (NONE for the root)
     pub p: Vec<usize>,
     /// one past the last index of the node's subtree
@@ -21,7 +25,7 @@ pub struct Arena<'t> {
 
 impl<'t> Arena<'t> {
     pub fn new(root: Node<'t>) -> Self {
-        let mut a = Arena { n: vec![], k: vec![], p: vec![], z: vec![], fields: RefCell::new(Vec::new()) };
+        let mut a = Arena { n: vec![], k: vec![], id: vec![], f: vec![], p: vec![], z: vec![], fields: RefCell::new(Vec::new()) };
         let mut open: Vec<usize> = Vec::new(); // NONE for an anonymous node on the path
         let mut cur = root.walk();
         loop {
@@ -31,6 +35,8 @@ impl<'t> Arena<'t> {
                 let i = a.n.len();
                 a.n.push(node);
                 a.k.push(node.kind());
+                a.id.push(node.kind_id());
+                a.f.push(cur.field_id().map_or(0, |f| f.get()));
                 a.p.push(parent);
                 a.z.push(i + 1);
                 open.push(i);

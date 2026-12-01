@@ -158,11 +158,11 @@ fn rebinds(p: &Py, i: usize) -> bool {
 }
 
 /// (byte, name, of)
-pub fn facts(root: Node, s: &[u8]) -> Vec<(usize, String, String)> {
+pub fn facts<'t>(root: Node<'t>, a: Arena<'t>, s: &[u8]) -> Vec<(usize, String, String)> {
     if root.has_error() {
         return Vec::new(); // a recovered tree may hide a binding
     }
-    let p = Py { a: Arena::new(root), s };
+    let p = Py { a, s };
     let a = &p.a;
     let mut dropped: HashSet<&str> = HashSet::new();
     let mut patched: HashSet<&str> = HashSet::new();
@@ -309,7 +309,7 @@ mod tests {
         ];
         for (what, text) in cases {
             crate::php::tests::scales_on(what, tree_sitter_python::LANGUAGE.into(), 2500, &*text, |r, s| {
-                super::facts(r, s);
+                super::facts(r, crate::arena::Arena::new(r), s);
             });
         }
     }

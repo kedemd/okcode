@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{OnceLock, RwLock};
+use crate::arena::Arena;
 use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator};
 
 // ── per-language data ──────────────────────────────────────────────────────
@@ -762,55 +763,73 @@ struct Ref {
     of: Option<String>,
 }
 
-fn build_symbols(cfg: &Cfg, src: &Src, root: Node, query: &Query) -> (Vec<Value>, Vec<Ref>) {
+/// One match of a tags query, by capture role (all build_symbols reads of it).
+#[derive(Default)]
+pub(crate) struct TagCaps<'q, 't> {
+    /// `@definition.KIND`: (KIND, node)
+    pub def: Option<(&'q str, Node<'t>)>,
+    pub name: Option<Node<'t>>,
+    pub parent: Option<Node<'t>>,
+    /// `@reference.KIND`: (KIND, node)
+    pub rf: Option<(&'q str, Node<'t>)>,
+    pub recv: Option<Node<'t>>,
+    pub of: Option<Node<'t>>,
+    pub docs: Vec<Node<'t>>,
+}
+
+/// The tags query's matches, in the cursor's order.
+fn query_tags<'q, 't>(query: &'q Query, root: Node<'t>, src: &[u8]) -> Vec<TagCaps<'q, 't>> {
     let names = query.capture_names();
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(query, root, src);
+    let mut out = Vec::new();
+    while let Some(m) = matches.next() {
+        let mut t = TagCaps::default();
+        for c in m.captures {
+            let cn: &'q str = names[c.index as usize];
+            if let Some(k) = cn.strip_prefix("definition.") {
+                t.def = Some((k, c.node));
+            } else if cn == "name" {
+                t.name = Some(c.node);
+            } else if cn == "doc" {
+                t.docs.push(c.node);
+            } else if cn == "parent" {
+                t.parent = Some(c.node);
+            } else if let Some(k) = cn.strip_prefix("reference.") {
+                t.rf = Some((k, c.node));
+            } else if cn == "recv" {
+                t.recv = Some(c.node);
+            } else if cn == "of" {
+                t.of = Some(c.node);
+            }
+        }
+        out.push(t);
+    }
+    out
+}
+
+fn build_symbols(cfg: &Cfg, src: &Src, matches: Vec<TagCaps>) -> (Vec<Value>, Vec<Ref>) {
     let style = cfg.comment;
     let sre = StyleRe::get(&style);
-    let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(query, root, src.b);
 
     let mut raw: Vec<Raw> = Vec::new();
     let mut standalone: Vec<(usize, usize, String)> = Vec::new();
     let mut refs: Vec<Ref> = Vec::new();
 
     let mut ref_at: HashMap<(usize, usize, String), usize> = HashMap::new();
-    while let Some(m) = matches.next() {
-        let mut def: Option<(&str, Node)> = None;
-        let mut name: Option<Node> = None;
-        let mut parent: Option<Node> = None;
-        let mut rf: Option<(&str, Node)> = None;
-        let mut recv: Option<Node> = None;
-        let mut of: Option<Node> = None;
-        let mut docs: Vec<Node> = Vec::new();
-        for c in m.captures {
-            let cn = names[c.index as usize];
-            if cn.starts_with("definition.") {
-                def = Some((cn, c.node));
-            } else if cn == "name" {
-                name = Some(c.node);
-            } else if cn == "doc" {
-                docs.push(c.node);
-            } else if cn == "parent" {
-                parent = Some(c.node);
-            } else if cn.starts_with("reference.") {
-                rf = Some((cn, c.node));
-            } else if cn == "recv" {
-                recv = Some(c.node);
-            } else if cn == "of" {
-                of = Some(c.node);
-            }
-        }
+    for m in matches {
+        let TagCaps { def, name, parent, rf, recv, of, docs } = m;
         let doc_texts = |docs: &[Node]| -> Vec<String> { docs.iter().map(|n| text_of(*n, src.b).into_owned()).collect() };
-        if let Some((cn, node)) = def {
+        if let Some((kind, node)) = def {
             raw.push(Raw {
-                kind: cn["definition.".len()..].to_string(),
+                kind: kind.to_string(),
                 name: name.map(|n| text_of(n, src.b).into_owned()),
                 node,
                 doc: if docs.is_empty() { None } else { Some(clean_doc_text(&doc_texts(&docs), &style, sre)) },
                 parent: parent.map(|n| text_of(n, src.b).into_owned()),
             });
-        } else if let Some((cn, node)) = rf {
-            let kind = cn["reference.".len()..].to_string();
+        } else if let Some((kind, node)) = rf {
+            let kind = kind.to_string();
             let recv = recv.map(|n| text_of(n, src.b).into_owned());
             // Two patterns over the same node (upstream's and the local one with a receiver) are one
             // reference: keep the first, add the receiver the other one saw.
@@ -1018,33 +1037,53 @@ struct ImportGroup {
     names: Vec<(String, String)>,
 }
 
-fn build_imports(src: &Src, root: Node, query: &Option<Query>) -> Vec<(usize, Value)> {
+/// One match of an imports query: the statement and its family, `@F.source`, `@F.name`, `@F.importedName`.
+pub(crate) struct ImportCaps<'q, 't> {
+    pub stmt: (Node<'t>, &'q str),
+    pub source: Option<Node<'t>>,
+    pub local: Option<Node<'t>>,
+    pub imported: Option<Node<'t>>,
+}
+
+/// The imports query's matches that have a statement, in the cursor's order.
+fn query_imports<'q, 't>(query: &'q Option<Query>, root: Node<'t>, src: &[u8]) -> Vec<ImportCaps<'q, 't>> {
     let Some(query) = query else { return vec![] };
     let cn = query.capture_names();
     let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(query, root, src.b);
-    let mut groups: Vec<ImportGroup> = Vec::new();
-    let mut index: HashMap<(String, usize, usize), usize> = HashMap::new();
+    let mut matches = cursor.matches(query, root, src);
+    let mut out = Vec::new();
     while let Some(m) = matches.next() {
-        let mut stmt: Option<(Node, String)> = None;
+        let mut stmt: Option<(Node, &'q str)> = None;
         let mut source: Option<Node> = None;
         let mut local: Option<Node> = None;
         let mut imported: Option<Node> = None;
         for c in m.captures {
-            let name = cn[c.index as usize];
+            let name: &'q str = cn[c.index as usize];
             let (fam, role) = match name.rfind('.') {
                 Some(d) => (&name[..d], &name[d + 1..]),
                 None => (name, name),
             };
             match role {
-                "stmt" => stmt = Some((c.node, fam.to_string())),
+                "stmt" => stmt = Some((c.node, fam)),
                 "source" => source = Some(c.node),
                 "name" => local = Some(c.node),
                 "importedName" => imported = Some(c.node),
                 _ => {}
             }
         }
-        let Some((snode, family)) = stmt else { continue };
+        if let Some(stmt) = stmt {
+            out.push(ImportCaps { stmt, source, local, imported });
+        }
+    }
+    out
+}
+
+fn build_imports(src: &Src, matches: Vec<ImportCaps>) -> Vec<(usize, Value)> {
+    let mut groups: Vec<ImportGroup> = Vec::new();
+    let mut index: HashMap<(String, usize, usize), usize> = HashMap::new();
+    for m in matches {
+        let ImportCaps { stmt: (snode, family), source, local, imported } = m;
+        let family = family.to_string();
         let mut names = Vec::new();
         if let Some(l) = local {
             let lt = text_of(l, src.b).into_owned();
@@ -1083,8 +1122,14 @@ fn build_imports(src: &Src, root: Node, query: &Option<Query>) -> Vec<(usize, Va
 
 /// Everything read from one parse: (symbols, imports, references).
 fn read_tree(id: &str, cfg: &Cfg, src: &Src, root: Node, g: &Grammar) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
-    let (symbols, mut refs) = build_symbols(cfg, src, root, &g.query);
-    let mut imports = build_imports(src, root, &g.import_query);
+    // Python: both queries and the scope pass from one walk (pytags.rs); the other languages run the queries.
+    let py = (id == "python" && !query_python()).then(|| Arena::new(root));
+    let (tags, import_matches) = match &py {
+        Some(a) => (crate::pytags::tags(a), crate::pytags::imports(a)),
+        None => (query_tags(&g.query, root, src.b), query_imports(&g.import_query, root, src.b)),
+    };
+    let (symbols, mut refs) = build_symbols(cfg, src, tags);
+    let mut imports = build_imports(src, import_matches);
     let mut binds: Vec<(usize, String, String)> = Vec::new();
     match id {
         "php" => {
@@ -1110,7 +1155,7 @@ fn read_tree(id: &str, cfg: &Cfg, src: &Src, root: Node, g: &Grammar) -> (Vec<Va
                 binds.push((0, "php".into(), format!("=php:{}", f.table.json(&path_of))));
             }
         }
-        "python" => binds = crate::pyvalues::facts(root, src.b),
+        "python" => binds = crate::pyvalues::facts(root, py.unwrap_or_else(|| Arena::new(root)), src.b),
         _ => {}
     }
     refs.extend(binds.into_iter().map(|(at, name, of)| Ref { at: (at, at), name, kind: "bind".into(), line: src.line_of(at), recv: None, of: Some(of) }));
@@ -1132,6 +1177,23 @@ fn ref_json(r: &Ref) -> Value {
 }
 
 // ── public entry points ────────────────────────────────────────────────────
+
+thread_local! {
+    static QUERY_PYTHON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+fn query_python() -> bool {
+    QUERY_PYTHON.with(|q| q.get())
+}
+
+/// `extract_for` with Python read by the query cursors, as the other languages are, instead of pytags.rs: what
+/// tests/pytags.rs holds the two to.
+#[doc(hidden)]
+pub fn extract_for_by_queries(id: &str, path: &str, text: &str) -> Result<Value, String> {
+    QUERY_PYTHON.with(|q| q.set(true));
+    let r = extract_for(id, path, text);
+    QUERY_PYTHON.with(|q| q.set(false));
+    r
+}
 
 /// `extractFor`: the symbols/imports/exports/references/analyzerVersion object.
 pub fn extract_for(id: &str, path: &str, text: &str) -> Result<Value, String> {

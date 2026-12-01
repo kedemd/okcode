@@ -7,6 +7,9 @@ created outside okcode are seen without a sync, and the first call-graph query a
 
 **Changes**
 
+- Requires `@kedem/okdb` ^3.4.0 (was ^3.3.1): its builds park (`buildParks`), so the trigram index, the deferred
+  full-text builds and `containsQuery` are on by default. The whole suite passes on the published 3.4.0 (licence tests
+  skip there: the published bundle trusts only the vendor key; two 3-profile tests skip on its free-tier pipeline limit).
 - grep narrows with okdb's trigram index over file content (`tri`) when okdb supports it and parks its builds
   (`capabilities().buildParks`; an older okdb, including 3.3.1: the previous word-index / scan path, unchanged).
 - Upgrade cost: an existing workspace builds `tri` ONCE, in the background, after the first open. The open does not

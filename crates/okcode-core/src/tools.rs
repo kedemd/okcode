@@ -12,6 +12,7 @@
 //! (UTF-16 code units).
 use crate::error::{Error, Result};
 use crate::host::{ToolHost, ToolWorkspace};
+use crate::render::{self, Surface, View, LIST_CHARS};
 use okcode_analysis::grep as g;
 use regex::Regex;
 use serde::Deserialize;
@@ -638,11 +639,24 @@ fn resolve_find_edits(ws: &dyn ToolWorkspace, file: &str, edits: &[Value]) -> Re
 #[serde(default, rename_all = "camelCase")]
 pub struct ToolOptions {
     pub grep_max_chars: usize,
+    /// "compact" (default) or "full": the form of the look-up answers; a call's own `full` wins
+    pub verbosity: Verbosity,
+    /// who reads the answers (the CLI renders its grep/glob/outline/ask through the tools)
+    #[serde(skip)]
+    pub surface: Surface,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Verbosity {
+    #[default]
+    Compact,
+    Full,
 }
 
 impl Default for ToolOptions {
     fn default() -> Self {
-        ToolOptions { grep_max_chars: 12000 }
+        ToolOptions { grep_max_chars: 12000, verbosity: Verbosity::Compact, surface: Surface::Tool }
     }
 }
 
@@ -827,6 +841,17 @@ impl<'a> Cx<'a> {
     }
     fn id(&self) -> String {
         self.ws.id()
+    }
+
+    /// How to render this call's answer: the tools' verbosity, unless the call says `full`.
+    fn view(&self, a: &Value) -> View {
+        let o = &self.t.opts;
+        let full = match get(a, "full") {
+            Value::Bool(b) => *b,
+            Value::String(s) if s == "true" || s == "false" => s == "true",
+            _ => o.verbosity == Verbosity::Full,
+        };
+        View { surface: o.surface, full, names: truthy(get(a, "names")), offset: num_or_zero(get(a, "offset")).max(0.0) as usize, max_chars: o.grep_max_chars.max(2000) }
     }
 
     fn root_of(&self) -> Option<String> {
@@ -1037,24 +1062,6 @@ impl<'a> Cx<'a> {
         ))
     }
 
-    /// `rows` as lines, at most LIST_LINES of them and within what is left of the answer's budget; what is
-    /// left out is counted. Headings are never cut.
-    fn push_capped(lines: &mut Vec<String>, budget: &mut usize, rows: impl ExactSizeIterator<Item = String>) {
-        let total = rows.len();
-        let mut shown = 0;
-        for r in rows.take(LIST_LINES) {
-            if r.len() + 1 > *budget {
-                break;
-            }
-            *budget -= r.len() + 1;
-            lines.push(r);
-            shown += 1;
-        }
-        if shown < total {
-            lines.push(format!("  … {} more", total - shown));
-        }
-    }
-
     fn code_callers(&self, a: &Value) -> Result<String> {
         let sym = js_str(get(a, "symbol"));
         if sym.is_empty() {
@@ -1106,66 +1113,7 @@ impl<'a> Cx<'a> {
         if !truthy(get(&r, "ok")) {
             return Ok(format!("(code_callers {sym}) — {}", sg(&r, "reason")));
         }
-        let mut lines = vec![format!(
-            "{} caller(s) of {} within depth {} — {} direct, {} call site(s){}",
-            sg(&r, "total"),
-            list(&r, "targets").iter().map(js_str).collect::<Vec<_>>().join(", "),
-            sg(&r, "depth"),
-            sg(&r, "direct"),
-            sg(&r, "sites"),
-            if truthy(get(&r, "capped")) { format!(" [CAPPED: at least {}]", sg(&r, "atLeast")) } else { String::new() }
-        )];
-        let budget = &mut { LIST_CHARS };
-        Self::push_capped(&mut lines, budget, list(&r, "callers").iter().map(|c| {
-            let ind = "  ".repeat(get(c, "depth").as_u64().unwrap_or(1) as usize);
-            let late = if sg(c, "via") == "late-bound" { "  [late-bound]" } else { "" };
-            format!("{ind}{}  {}:{}{late}", sg(c, "caller"), sg(c, "file"), sg(c, "line"))
-        }));
-        let amb = get(&r, "ambiguous").clone();
-        let n = get(&amb, "sites").as_u64().unwrap_or(0);
-        if n > 0 {
-            lines.push(format!(
-                "{n}{} more call site(s) bound only by name (not counted; {}{} definitions share the name):",
-                if truthy(get(&amb, "atLeast")) { "+" } else { "" },
-                sg(&amb, "candidates"),
-                if truthy(get(&amb, "candidatesAtLeast")) { "+" } else { "" }
-            ));
-            for x in list(&amb, "shown") {
-                lines.push(format!("  {}:{}", sg(x, "file"), sg(x, "line")));
-            }
-        }
-        for (key, what) in [("uniqueName", "bound because the workspace has one definition of the name (PHP; not proven, not counted above)"), ("nameOnly", "by name alone, followed (include_ambiguous; a lead, not counted above)")] {
-            let t = get(&r, key).clone();
-            if get(&t, "total").as_u64().unwrap_or(0) > 0 {
-                lines.push(format!("{} caller(s) {what} — {} direct, {} call site(s){}:", sg(&t, "total"), sg(&t, "direct"), sg(&t, "sites"), if truthy(get(&t, "capped")) { format!(" [CAPPED: at least {}]", sg(&t, "atLeast")) } else { String::new() }));
-                Self::push_capped(&mut lines, budget, list(&t, "callers").iter().map(|c| {
-                    let ind = "  ".repeat(get(c, "depth").as_u64().unwrap_or(1) as usize);
-                    format!("{ind}{}  {}:{}  [{}]", sg(c, "caller"), sg(c, "file"), sg(c, "line"), sg(c, "via"))
-                }));
-            }
-        }
-        let vals = get(&r, "valueReferences").clone();
-        if get(&vals, "total").as_u64().unwrap_or(0) > 0 {
-            lines.push(format!("{} value reference(s) (passed as a value, not called here; not counted as callers):", sg(&vals, "sites")));
-            Self::push_capped(&mut lines, budget, list(&vals, "list").iter().map(|x| {
-                let n = get(x, "sites").as_u64().unwrap_or(1);
-                format!("  {}  {}:{}{}", sg(x, "from"), sg(x, "file"), sg(x, "line"), if n > 1 { format!("  ({n} sites)") } else { String::new() })
-            }));
-            if truthy(get(&vals, "capped")) {
-                lines.push(format!("  … {} functions in all", sg(&vals, "total")));
-            }
-        }
-        let uv = get(&vals, "uniqueName").clone();
-        if get(&uv, "total").as_u64().unwrap_or(0) > 0 {
-            lines.push(format!("{} value reference(s) by unique name (PHP; not proven):", sg(&uv, "sites")));
-            Self::push_capped(&mut lines, budget, list(&uv, "list").iter().map(|x| format!("  {}  {}:{}  [{}]", sg(x, "from"), sg(x, "file"), sg(x, "line"), sg(x, "via"))));
-        }
-        let ov = list(&r, "overrides");
-        if !ov.is_empty() {
-            lines.push(format!("{} override(s) in subtypes (a call through the base may land there):", ov.len()));
-            Self::push_capped(&mut lines, budget, ov.iter().map(|o| format!("  {}", js_str(o))));
-        }
-        Ok(lines.join("\n"))
+        Ok(render::callers(&r, &self.view(a)))
     }
 
     /// code_callers direction subtypes / supertypes: the type graph, one type per line by depth.
@@ -1223,156 +1171,7 @@ impl<'a> Cx<'a> {
             // a host's own workspace object that only knows the change form
             return Ok(format!("(code_impact {sym}) — this workspace's impact takes no symbol"));
         }
-        let mut lines = vec![format!(
-            "{} caller(s) of {} within depth {}{}",
-            sg(&r, "total"),
-            sg(&r, "symbol"),
-            sg(&r, "depth"),
-            if truthy(get(&r, "capped")) { format!(" [CAPPED: at least {}]", sg(&r, "atLeast")) } else { String::new() }
-        )];
-        if truthy(get(&r, "note")) {
-            lines.push(format!("  ({})", sg(&r, "note")));
-        }
-        if get(&r, "declarations").as_u64().unwrap_or(1) > 1 {
-            lines.push(format!("  ({} declarations of this path taken together, lines {})", sg(&r, "declarations"), list(&r, "lines").iter().take(10).map(js_str).collect::<Vec<_>>().join(", ")));
-        }
-        let mut callers: Vec<String> = Vec::new();
-        let mut level = 0;
-        for c in list(&r, "impacted") {
-            let d = get(c, "depth").as_u64().unwrap_or(1);
-            if d != level {
-                level = d;
-                callers.push(format!("level {d}:"));
-            }
-            callers.push(format!("  {}  {}:{}{}", sg(c, "caller"), sg(c, "file"), sg(c, "line"), if truthy(get(c, "test")) { "  [test]" } else { "" }));
-        }
-        // Callers take at most half of the size budget, so the rest is always there.
-        let max = self.t.opts.grep_max_chars.max(2000);
-        let mut used = 0;
-        let mut shown_callers = 0;
-        for l in &callers {
-            used += l.len() + 1;
-            if used > max / 2 {
-                break;
-            }
-            shown_callers += usize::from(l.starts_with("  "));
-            lines.push(l.clone());
-        }
-        let all = list(&r, "impacted").len();
-        if shown_callers < all {
-            lines.push(format!("  [showing {shown_callers} of {all} callers: pass a smaller depth]"));
-        }
-        let n = get(&r, "nameOnly").clone();
-        if get(&n, "sites").as_u64().unwrap_or(0) > 0 {
-            let shown: Vec<&Value> = list(&n, "shown").iter().take(20).collect();
-            lines.push(format!(
-                "{}{} call site(s) by NAME ONLY (not counted above; {}{} definition(s) carry the name):",
-                sg(&n, "sites"),
-                if truthy(get(&n, "atLeast")) { "+" } else { "" },
-                sg(&n, "definitions"),
-                if truthy(get(&n, "definitionsAtLeast")) { "+" } else { "" }
-            ));
-            lines.extend(shown.iter().map(|x| format!("  {}  {}:{}  [name only]", sg(x, "caller"), sg(x, "file"), sg(x, "line"))));
-            if get(&n, "sites").as_u64().unwrap_or(0) > shown.len() as u64 {
-                lines.push(format!("  [showing {} of {}]", shown.len(), sg(&n, "sites")));
-            }
-        }
-        let deep = get(&n, "deeper").clone();
-        if truthy(get(&deep, "skipped")) {
-            lines.push("call sites by name only of the walked callers: not looked at (the walk stopped at its limit)".to_string());
-        } else if get(&deep, "sites").as_u64().unwrap_or(0) > 0 {
-            lines.push(format!(
-                "{}{} call site(s) by NAME ONLY of {} walked caller(s) (not followed)",
-                sg(&deep, "sites"),
-                if truthy(get(&deep, "atLeast")) { "+" } else { "" },
-                sg(&deep, "callers")
-            ));
-        }
-        let un = get(&r, "uniqueName").clone();
-        let ui = list(&un, "impacted");
-        if !ui.is_empty() {
-            lines.push(format!("{}{} more caller(s) by unique name (PHP; not proven, not counted above):", ui.len(), if truthy(get(&un, "capped")) { "+" } else { "" }));
-            lines.extend(ui.iter().take(20).map(|c| {
-                let ind = "  ".repeat(get(c, "depth").as_u64().unwrap_or(1) as usize);
-                format!("{ind}{}  {}:{}  [{}]{}", sg(c, "caller"), sg(c, "file"), sg(c, "line"), sg(c, "via"), if truthy(get(c, "test")) { "  [test]" } else { "" })
-            }));
-            if ui.len() > 20 {
-                lines.push(format!("  [showing 20 of {}]", ui.len()));
-            }
-        }
-        let vals = get(&r, "valueReferences").clone();
-        for (g, what) in [(vals.clone(), "passed as a value"), (get(&vals, "uniqueName").clone(), "passed as a value, by unique name (PHP; not proven)")] {
-            let vl = list(&g, "list");
-            if vl.is_empty() {
-                continue;
-            }
-            lines.push(format!("{} site(s) {what} — not calls, not followed:", sg(&g, "sites")));
-            lines.extend(vl.iter().take(20).map(|x| format!("  {}  {}:{}", sg(x, "from"), sg(x, "file"), sg(x, "line"))));
-            if get(&g, "total").as_u64().unwrap_or(0) > vl.len().min(20) as u64 {
-                lines.push(format!("  [showing {} of {} functions]", vl.len().min(20), sg(&g, "total")));
-            }
-        }
-        let ov = list(&r, "overrides");
-        if !ov.is_empty() {
-            lines.push(format!("{} override(s) in subtypes (a call through the base may land there):", ov.len()));
-            lines.extend(ov.iter().take(20).map(|o| format!("  {}", js_str(o))));
-            if ov.len() > 20 {
-                lines.push(format!("  [showing 20 of {}]", ov.len()));
-            }
-        }
-        let up = list(&r, "overridden");
-        if !up.is_empty() {
-            lines.push(format!("overrides {} base member(s) (a call through the base may land here; not followed):", up.len()));
-            lines.extend(up.iter().take(20).map(|o| format!("  {}  {} caller(s)", sg(o, "symbol"), sg(o, "callers"))));
-        }
-        let tests = list(&r, "tests");
-        let join = |v: &[Value]| v.iter().map(js_str).collect::<Vec<_>>().join(", ");
-        lines.push(if tests.is_empty() {
-            "tests: no test file among these resolved callers — tests may still reach it (see incomplete / scope)".to_string()
-        } else {
-            format!("tests to run ({}): {}{}", tests.len(), join(&tests[..tests.len().min(20)]), if tests.len() > 20 { " … [first 20]" } else { "" })
-        });
-        let mut maybe = |x: &Value, what: &str| {
-            let t = list(x, "tests");
-            let total = get(x, "testsTotal").as_u64().unwrap_or(t.len() as u64);
-            if !t.is_empty() {
-                let plus = if truthy(get(x, "testsAtLeast")) { "+" } else { "" };
-                lines.push(format!("{what} ({total}{plus}): {}{}", join(t), if total > t.len() as u64 { format!(" … [first {}]", t.len()) } else { String::new() }));
-            }
-        };
-        maybe(&n, "tests with name-only calls");
-        maybe(&deep, "tests with name-only calls of its callers");
-        maybe(&un, "tests among the callers by unique name");
-        for x in up {
-            maybe(x, &format!("tests calling {}", sg(x, "symbol")));
-        }
-        let docs = list(&r, "docs");
-        if !docs.is_empty() {
-            lines.push(format!("docs to update ({}):", list(&r, "docFiles").len()));
-            if docs.len() > 20 {
-                lines.push(format!("  [showing 20 of {} mentions]", docs.len()));
-            }
-            for d in docs.iter().take(20) {
-                let sec = if truthy(get(d, "section")) { format!("  § {}", sg(d, "section")) } else { String::new() };
-                lines.push(format!("  {}:{}{sec}  → {}", sg(d, "file"), sg(d, "line"), sg(d, "target")));
-            }
-        }
-        // The scope and the reasons are never what is cut.
-        let mut tail = vec![format!("scope: {}", sg(get(&r, "scope"), "text"))];
-        tail.extend(list(&r, "reasons").iter().map(|x| format!("  incomplete: {}", sg(x, "text"))));
-        let room = max.saturating_sub(tail.iter().map(|l| l.len() + 1).sum::<usize>() + 60);
-        let mut used = 0;
-        let keep = lines.iter().take_while(|l| {
-            used += l.len() + 1;
-            used <= room
-        });
-        let keep = keep.count();
-        if keep < lines.len() {
-            lines.truncate(keep);
-            lines.push("[cut at the size limit: pass a smaller depth]".to_string());
-        }
-        lines.extend(tail);
-        Ok(lines.join("\n"))
+        Ok(render::impact_symbol(&r, &self.view(a)))
     }
 
     fn code_impact(&self, a: &Value) -> Result<String> {
@@ -1406,7 +1205,7 @@ impl<'a> Cx<'a> {
             if truthy(get(&r, "capped")) { format!(" [CAPPED: at least {}]", sg(&r, "atLeast")) } else { String::new() }
         ));
         let budget = &mut { LIST_CHARS };
-        Self::push_capped(&mut lines, budget, imp.iter().map(|c| {
+        render::push_capped(&mut lines, budget, imp.iter().map(|c| {
             let ind = "  ".repeat(get(c, "depth").as_u64().unwrap_or(1) as usize);
             format!("{ind}{}  {}:{}{}", sg(c, "caller"), sg(c, "file"), sg(c, "line"), if truthy(get(c, "test")) { "  [test]" } else { "" })
         }));
@@ -1415,7 +1214,7 @@ impl<'a> Cx<'a> {
         let u = get(&r, "uniqueName").clone();
         if !list(&u, "impacted").is_empty() {
             lines.push(format!("{} more caller(s) by unique name (PHP; not proven){}:", list(&u, "impacted").len(), if truthy(get(&u, "capped")) { " [CAPPED]" } else { "" }));
-            Self::push_capped(&mut lines, budget, list(&u, "impacted").iter().map(|c| {
+            render::push_capped(&mut lines, budget, list(&u, "impacted").iter().map(|c| {
                 let ind = "  ".repeat(get(c, "depth").as_u64().unwrap_or(1) as usize);
                 format!("{ind}{}  {}:{}  [{}]{}", sg(c, "caller"), sg(c, "file"), sg(c, "line"), sg(c, "via"), if truthy(get(c, "test")) { "  [test]" } else { "" })
             }));
@@ -1887,52 +1686,12 @@ impl<'a> Cx<'a> {
             "symbol" => "symbols",
             _ => "chunks (no parser structure)",
         };
-        let mut importer_line = String::new();
-        if !truthy(get(&o, "library")) && self.ws.has("importers") {
-            let imp = self.call("importers", &[get(&o, "file").clone(), json!({"limit": 8})])?;
-            if truthy(get(&imp, "ok")) && !list(&imp, "importers").is_empty() {
-                let l = list(&imp, "importers");
-                let shown = l
-                    .iter()
-                    .map(|i| format!("{}:{}{}", sg(i, "file"), sg(i, "line"), if truthy(get(i, "via")) { format!(" (via {})", sg(i, "via")) } else { String::new() }))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                importer_line = format!(
-                    "\n  used by: {shown}{}",
-                    if truthy(get(&imp, "truncated")) { format!(", … {} more", ni(get(&imp, "total")) - l.len() as i64) } else { String::new() }
-                );
-            }
-        }
-        let symbols = list(&o, "symbols");
-        Ok(format!(
-            "{} — {} lines in {} {what}{}\n{}{}{importer_line}{}",
-            sg(&o, "file"),
-            sg(&o, "lines"),
-            sg(&o, "total"),
-            if truthy(get(&o, "library")) { "  (library code, read directly — not indexed)".to_string() } else { format!("  at={}", sg(&o, "at")) },
-            symbols
-                .iter()
-                .map(|s| format!(
-                    "  {}L  {}  {}{}{}",
-                    pad_start(sg(s, "span"), 4),
-                    sg(s, "path"),
-                    sg(s, "name"),
-                    if truthy(get(s, "signature")) { format!(" {}", sg(s, "signature")) } else { String::new() },
-                    if truthy(get(s, "doc")) { format!("  — {}", sg(s, "doc")) } else { String::new() }
-                ))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            if truthy(get(&o, "truncated")) && !get(&o, "next").is_null() {
-                format!("\n  [{} pieces, showing {} from offset {} — continue with offset={}]", sg(&o, "total"), symbols.len(), sg(&o, "offset"), sg(&o, "next"))
-            } else {
-                String::new()
-            },
-            if by == "section" {
-                "\n  [read any one with code_read \"<file>:<from>-<to>\", a heading also as \"<file>#<heading>\"]"
-            } else {
-                "\n  [read any one with code_read \"<file>:<from>-<to>\"]"
-            }
-        ))
+        let importers = if !truthy(get(&o, "library")) && self.ws.has("importers") {
+            Some(self.call("importers", &[get(&o, "file").clone(), json!({"limit": 8})])?)
+        } else {
+            None
+        };
+        Ok(render::outline(&o, importers.as_ref(), what, &self.view(a)))
     }
 
     fn code_find(&self, a: &Value) -> Result<String> {
@@ -2012,35 +1771,7 @@ impl<'a> Cx<'a> {
         } else {
             String::new()
         };
-        let rows = h
-            .items
-            .iter()
-            .map(|x| {
-                if uses {
-                    format!(
-                        "  {}:{}  in {}  [{}{}]  — {}",
-                        sg(x, "file"),
-                        sg(x, "line"),
-                        sg(x, "symbol"),
-                        sg(x, "label"),
-                        if truthy(get(x, "call")) { ", call" } else { "" },
-                        sg(x, "text")
-                    )
-                } else {
-                    format!(
-                        "  {} {}  {}:{}  ({} lines){}{}",
-                        sg(x, "kind"),
-                        if truthy(get(x, "path")) { sg(x, "path") } else { sg(x, "name") },
-                        sg(x, "file"),
-                        sg(x, "lines"),
-                        sg(x, "span"),
-                        if truthy(get(x, "signature")) { format!("\n      {}", sg(x, "signature")) } else { String::new() },
-                        if truthy(get(x, "doc")) { format!("\n      {}", sg(x, "doc")) } else { String::new() }
-                    )
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let rows = render::find_rows_tool(h.items, uses, &self.view(a));
         let building = match (get(hp, "symbolIndex").as_str() == Some("building"), get(hp, "contentIndex").as_str() == Some("building")) {
             (true, true) => "\n  [the full-text indexes are still being built: names match by substring only, no prose or file-text hits yet]",
             (true, false) => "\n  [the symbol index is still being built: names match by substring only, no prose hits yet]",
@@ -2331,8 +2062,6 @@ fn coverage_line(c: &Value) -> String {
 }
 
 /// What one list of a callers / impact answer shows, and all its lists together.
-const LIST_LINES: usize = 100;
-const LIST_CHARS: usize = 24_000;
 
 const SCHEMA_BASE: &str = r####"[{"name":"code_map","description":"Shape of a workspace: files, languages, dependencies, biggest symbols. Start here when you do not yet know a project.","properties":{},"required":[]},{"name":"code_find","description":"Where a symbol or phrase is DEFINED (default) or USED (uses: true): name, kind, file, line range, signature per hit. Searches names, doc comments and file text. Use code_ask when you know what the code does but not its name; code_grep when the exact text must appear.","properties":{"query":{"type":"string","description":"A symbol name or a descriptive phrase"},"uses":{"type":"boolean","description":"true = every use, by enclosing symbol; default = the definition"},"kind":{"type":"string","description":"Only this symbol kind (function, class, method, const, …)"},"path":{"type":"string","description":"Only under this directory or file. A library path (\"node_modules/<pkg>\") looks names up in that package, parsed directly (by name, not by meaning)"},"limit":{"type":"number","description":"Max hits (default 15; 30 for uses)"},"offset":{"type":"number","description":"Resume at this position in the ranked list — use the offset a cut-off answer names"}},"required":["query"]},{"name":"code_callers","description":"The CALL GRAPH of a function or method: who calls it (direction 'callers', default) or what it calls ('callees'); and the TYPE GRAPH of a class or interface: who extends / implements it ('subtypes', with each subtype's override when the symbol is a method) or what it extends ('supertypes'). Resolved through definitions, imports, this./self., module and class receivers and local `x = new C()` bindings — no text matching. depth walks callers of callers (impact of a change). Each caller is a function with its file:line; call sites bound only by name are listed apart as ambiguous, with how many definitions share the name — never counted as callers; where it is passed as a value (a callback) is listed apart too. PHP calls bound only because one definition of the name exists in the workspace are a group of their own. direction 'docs' lists the documentation that names it.","properties":{"symbol":{"type":"string","description":"A function or method: a name, Class.method, or file#path"},"direction":{"type":"string","enum":["callers","callees","docs","subtypes","supertypes"],"description":"'callers' (default): who calls it; 'callees': what it calls; 'subtypes': who extends/implements it; 'supertypes': what it extends/implements; 'docs': the docs that name it, by section and line"},"depth":{"type":"number","description":"Hops for callers / subtypes / supertypes (default 1, max 5)"},"include_ambiguous":{"type":"boolean","description":"Also list and follow call sites bound only by name, from the first hop on, as a group of their own (default false)"}},"required":["symbol"]},{"name":"code_impact","description":"What a CHANGE touches, before you run anything: the uncommitted edits (or everything since a git ref) mapped to the functions they are in, every caller of those through the call graph, and the TEST FILES among them — which tests to run and which code to re-check. Use after editing. Before changing a function, pass symbol instead: its callers by level and the tests among them, no edit needed; call sites bound only by name, PHP callers bound by a unique name and the places it is passed as a value are listed apart, what may be missing is stated (only resolved calls are walked: not a function passed or stored as a value), and a name several definitions share comes back as candidates to pick from (file#symbol).","properties":{"symbol":{"type":"string","description":"One definition to ask about instead of the current edits: a name, Class.method, or file#symbol (not together with since)"},"since":{"type":"string","description":"Git ref to compare against (default HEAD: the uncommitted changes)"},"depth":{"type":"number","description":"Caller hops (default 2, max 5)"}},"required":[]},{"name":"code_grep","description":"Search file CONTENTS like ripgrep: every matching line as `line: text`, grouped by file, with optional context lines. Literal text by default (case-insensitive); regex: true for a JavaScript regular expression; glob/paths to restrict which files. Use this INSTEAD of shelling out to grep/rg/sed: it is faster (index-accelerated, and on a remote workspace it searches where the files live), covers exactly the project (no node_modules, .gitignored or secret files), and every hit is a file:line code_read and code_edit accept. code_find/code_ask match by meaning. To search an INSTALLED LIBRARY, pass its path (paths: [\"node_modules/<pkg>\"], or any folder/file inside node_modules, vendor, dist…): searched directly as it is on disk now, not indexed — never fetch library source from elsewhere. Pick the output for the question: 'lines' (default) = WHERE, the lines themselves; 'files' = which files and how many matching lines each (rg -c); 'matches' = the DISTINCT matched strings with counts (rg -o | sort | uniq -c) — use it to ENUMERATE (\"every OKDB_[A-Z_]+ env var\", \"all event names\"): one call, the complete list. Counts in the heading are always exact; a capped answer ends with a line saying what was not shown and the page/offset that continues it — never report a partial list as complete.","properties":{"pattern":{"type":"string","description":"The text to find (literal), or a JS regex when regex is true. One line."},"regex":{"type":"boolean","description":"Treat pattern as a regular expression (default false)"},"case_sensitive":{"type":"boolean","description":"true = match case exactly; default false = ignore case"},"glob":{"type":"array","items":{"type":"string"},"description":"Only files matching these globs: \"*.js\", \"src/**/*.ts\", \"*.{css,html}\"; \"!pattern\" excludes (\"!*.test.js\", \"!dist\"). A glob without \"/\" matches a name at any depth."},"paths":{"type":"array","items":{"type":"string"},"description":"Only under these workspace-relative directories or files (\"src\", \"lib/util.js\"). A path inside node_modules/vendor/dist (\"node_modules/@scope/pkg\") searches that library directly — the only way to reach it"},"context":{"type":"number","description":"Lines of context before and after each match (default 0)"},"output":{"type":"string","enum":["lines","files","matches"],"description":"'lines' (default): matching lines with text; 'files': files with match counts; 'matches': distinct matched strings with occurrence counts — for enumerating names/values"},"page":{"type":"number","description":"Which page of a capped answer (default 1); the answer says when there is a next one"},"offset":{"type":"number","description":"Resume at this position (a matching line, file or distinct match, 0-based) — use the offset a cut-off answer names"},"max_matches":{"type":"number","description":"Page size: matching lines (default 100), or distinct strings for output:'matches' (default 500)"},"max_per_file":{"type":"number","description":"Max matching lines shown per file per page (default 10)"},"max_files":{"type":"number","description":"Max files per page (default unlimited; 500 for output:'files')"}},"required":["pattern"]},{"name":"code_glob","description":"List workspace files whose PATHS match a glob — \"src/**/*.ts\", \"*.test.js\", \"components\", \"!dist\" — with line counts, from the index (no file is read). Use instead of find/ls in a shell to see what exists before reading.","properties":{"pattern":{"type":"array","items":{"type":"string"},"description":"One or more globs; \"!pattern\" excludes. Without \"/\" a glob matches a name at any depth; a glob matching a directory lists everything under it."},"limit":{"type":"number","description":"Max files listed (default 200)"},"offset":{"type":"number","description":"Resume at this position — use the offset a cut-off answer names"}},"required":["pattern"]},{"name":"code_outline","description":"Split ONE file into named pieces (symbols, structural regions, or chunks) with line ranges and the file's \"at\". Ask before code_read when you do not yet know which part of a file you want. An installed library's folder or file (\"node_modules/<pkg>\", \"node_modules/<pkg>/src/x.js\") is parsed directly, not indexed: a folder lists its files with their top-level names.","properties":{"file":{"type":"string","description":"Workspace-relative path (as the other tools report it); a library folder such as \"node_modules/<pkg>\" too"},"limit":{"type":"number","description":"Max pieces (default 60)"},"offset":{"type":"number","description":"Resume at this piece position — use the offset a cut-off answer names"}},"required":["file"]},{"name":"code_read","description":"Read source, verified against the file as it is now: a symbol (\"store.js#openStore.saveFiles\", or a bare name), a whole file, or a range (\"public/dashboard.html:269-339\"). Every read returns at=<token>: the file's version, which code_edit and code_write require. An installed library file is read by its path (\"node_modules/<pkg>/src/x.js\", a range, or \"<file>#name\") — directly from disk, not indexed, read-only.","properties":{"symbol":{"type":"string","description":"A symbol, a file path, or file:from-to"},"from":{"type":"number","description":"First line of a range"},"to":{"type":"number","description":"Last line"}},"required":["symbol"]},{"name":"code_package","description":"A dependency's surface — version, description, entry, exported names — without reading its source. No name = list every declared dependency.","properties":{"name":{"type":"string","description":"Package name, e.g. \"react\" or \"@scope/pkg\""}},"required":[]},{"name":"code_ask","description":"Ask a workspace a question in your own words and get the symbols and files that answer it, with the region around each hit — when you know what the code DOES but not what it is called. Combines names, file text and semantic (embedding) search; each hit says which one found it.","properties":{"question":{"type":"string"},"embedder":{"type":"string","description":"Embedding profile to query (default: the active one)"},"limit":{"type":"number","description":"Max hits (default 10)"}},"required":["question"]},{"name":"code_edit","description":"Change code in ONE file. PREFERRED form: {file, find, body} — `find` is the EXACT current text being replaced, copied verbatim (it is located uniquely; line numbers are never trusted). Also: {symbol, body, at} for a named symbol or a range (\"file.js:10-20\"), or {edits: [...], at?} for several non-overlapping changes to one file. Symbol/range forms need the \"at\" of the code_read that supplied the body; a stale at is refused (with the current at), never rebased. The candidate is validated before the write; one that adds a new syntax/structure error is refused. Answers applied (with the new at and a diff) or refused (with why, and the current text to retry against).","properties":{"at":{"type":"string","description":"\"at\" from the code_read that supplied the body; stale is refused. Optional with `find` — a fresh read anchors it."},"file":{"type":"string","description":"With `find`: the file to edit"},"find":{"type":"string","description":"The EXACT current text being replaced, verbatim from the file (whitespace included). Include a line or two of surrounding context so a twin of the text elsewhere in the file cannot collide; for repetitive files, add `within` too."},"within":{"type":"string","description":"Disambiguator for repetitive files: a short DISTINCTIVE text from ABOVE the edit site — an enclosing signature, a section header — copied verbatim. It must occur exactly once in the file; if `find` has twins, the first match at/after this landmark is edited. Never a line number."},"symbol":{"type":"string","description":"A symbol (store.js#openStore.saveFiles) or a file range (file.html:919-931)"},"body":{"type":"string","description":"The complete replacement for what find matched / the symbol / the range"},"edits":{"type":"array","description":"Batch form: several edits to one file — each {find, body} or {target, body}","items":{"type":"object","properties":{"find":{"type":"string","description":"Exact current text being replaced (preferred)"},"within":{"type":"string","description":"Unique landmark text above the edit site, verbatim"},"target":{"type":"string","description":"A symbol or a file range"},"body":{"type":"string","description":"Complete replacement"}},"required":["body"]}}},"required":[]},{"name":"code_write","description":"Create a new file, or replace an existing one ENTIRELY. Without `at` it creates (refused if the file exists); with `at` (from a code_read of that file) it replaces, refused if the file changed since. Validated before writing; published atomically. For part of a file prefer code_edit.","properties":{"path":{"type":"string","description":"Workspace-relative path"},"content":{"type":"string","description":"The complete new file text"},"at":{"type":"string","description":"Required to replace an existing file: the at from reading it"}},"required":["path","content"]}]"####;
 

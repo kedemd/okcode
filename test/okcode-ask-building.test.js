@@ -68,7 +68,7 @@ describe('ask() while the vectors are still building', () => {
             assert.ok(early.every((h) => h.via !== 'vector'), 'no vector hits yet');
 
             const tools = createTools({ workspace: async () => ws, workspaces: () => [{ id: 'app', root }] });
-            const text = await tools.render('code_ask', { question: 'add two numbers', vector, identity });
+            const text = await tools.render('code_ask', { full: true, question: 'add two numbers', vector, identity });
             assert.match(text, new RegExp(`meaning is still being indexed \\(${vb.done} of \\d+ files embedded\\)`));
 
             open();
@@ -76,7 +76,7 @@ describe('ask() while the vectors are still building', () => {
             const later = await ws.ask({ text: 'add two numbers', vector, identity }, { limit: 5 });
             assert.equal(later.vectorsBuilding, undefined, 'the mark is gone once the indexer drained');
             assert.ok(later.some((h) => h.via === 'vector'));
-            assert.doesNotMatch(await tools.render('code_ask', { question: 'add two numbers', vector, identity }), /still being indexed/);
+            assert.doesNotMatch(await tools.render('code_ask', { full: true, question: 'add two numbers', vector, identity }), /still being indexed/);
         } finally {
             await oc.close();
         }

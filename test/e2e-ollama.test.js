@@ -104,7 +104,7 @@ describe('e2e: okcode + okdb + Ollama, local and over ssh', async () => {
             JSON.stringify(byName.slice(0, 3)),
         );
 
-        const grep = await tools.render('code_grep', { workspace: 'local', text: 'restale' });
+        const grep = await tools.render('code_grep', { full: true, workspace: 'local', text: 'restale' });
         assert.match(grep, /workspace\.js/);
 
         // Semantic: phrased the way a person asks, sharing few tokens with the code.

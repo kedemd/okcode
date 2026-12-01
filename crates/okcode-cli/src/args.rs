@@ -17,7 +17,7 @@ pub struct Args {
     pub positional: Vec<String>,
 }
 
-const BOOL: &[&str] = &["json", "refresh", "force", "create", "all", "help", "h", "regex", "case-sensitive", "smart-case", "no-wait", "include-ambiguous", "substring"];
+const BOOL: &[&str] = &["json", "refresh", "force", "create", "all", "help", "h", "regex", "case-sensitive", "smart-case", "no-wait", "include-ambiguous", "substring", "full", "names"];
 const REPEAT: &[&str] = &["glob", "path"];
 
 impl Args {

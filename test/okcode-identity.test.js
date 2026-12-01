@@ -227,9 +227,9 @@ describe('vector store identity', () => {
                 workspace: async () => ws,
                 workspaces: () => [{ id: 'app', root }],
             });
-            const text = await tools.render('code_ask', { question: 'patience', vector, identity: q.identity });
+            const text = await tools.render('code_ask', { full: true, question: 'patience', vector, identity: q.identity });
             assert.match(text, /lib\/retry\.js/);
-            const vectorOnly = await tools.render('code_ask', { vector });
+            const vectorOnly = await tools.render('code_ask', { full: true, vector });
             assert.match(vectorOnly, /^Answering a query vector from app:\n {2}\[meaning\] .*lib\/retry\.js/);
             assert.equal(calls.n, 0, 'the query was never embedded');
 

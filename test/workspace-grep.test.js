@@ -798,24 +798,24 @@ for (const fac of FACADES) {
         it('tools: code_grep renders rg-style with context; code_glob lists; old args still work', async () => {
             const { ws } = await setup();
             const tools = createTools({ workspace: async () => ws, workspaces: () => [{ id: ws.id }] });
-            const out = await tools.render('code_grep', { pattern: 'hello', glob: ['src/app.js'], context: 1 });
+            const out = await tools.render('code_grep', { full: true, pattern: 'hello', glob: ['src/app.js'], context: 1 });
             assert.match(out, /^code_grep "hello" in grep-\d+ — 6 matching lines in 1 file/);
             assert.match(out, /── src\/app\.js \(6 matching lines; at=[0-9A-F]{40}\)/);
             assert.match(out, /\nsrc\/app\.js:4: {5}return 'hello ' \+ name;/);
             assert.match(out, /\nsrc\/app\.js-5- \}/);
             assert.match(out, /\nsrc\/app\.js-10- \n/);
             assert.doesNotMatch(out, /\n--\n/, 'one contiguous stretch');
-            const gaps = await tools.render('code_grep', { pattern: 'add', paths: 'lib/math.js', context: 1 });
+            const gaps = await tools.render('code_grep', { full: true, pattern: 'add', paths: 'lib/math.js', context: 1 });
             assert.match(gaps, /\nlib\/math\.js-6- {5}return a \+ b;\n--\nlib\/math\.js-12- \n/, 'separated stretches');
-            const flat = await tools.render('code_grep', { pattern: 'add', paths: 'lib/math.js' });
+            const flat = await tools.render('code_grep', { full: true, pattern: 'add', paths: 'lib/math.js' });
             assert.doesNotMatch(flat, /\n--\n/, 'no separators without context');
             // The historical form: { text, limit (files) }.
-            const old = await tools.render('code_grep', { text: 'TAX_RATE = 0.17', limit: 5 });
+            const old = await tools.render('code_grep', { full: true, text: 'TAX_RATE = 0.17', limit: 5 });
             assert.match(old, /lib\/math\.js:9: const TAX_RATE = 0\.17;/);
-            const regex = await tools.render('code_grep', { pattern: 'a +b', regex: true });
+            const regex = await tools.render('code_grep', { full: true, pattern: 'a +b', regex: true });
             assert.match(regex, /no line matches that expression/);
-            assert.match(await tools.render('code_grep', { pattern: '(', regex: true }), /invalid regular expression/);
-            const capped = await tools.render('code_grep', { pattern: 'hello', max_per_file: 1 });
+            assert.match(await tools.render('code_grep', { full: true, pattern: '(', regex: true }), /invalid regular expression/);
+            const capped = await tools.render('code_grep', { full: true, pattern: 'hello', max_per_file: 1 });
             assert.match(capped, /6 matching lines, showing 1/);
             const globbed = await tools.render('code_glob', { pattern: 'lib/*.js,!lib/unicode.js' });
             assert.match(
@@ -835,21 +835,21 @@ for (const fac of FACADES) {
             await ws.refresh({ sync: true });
             const tools = createTools({ workspace: async () => ws, workspaces: () => [{ id: ws.id }] });
             if (process.env.GREP_SHOW)
-                console.log(await tools.render('code_grep', { pattern: 'needle', max_matches: 5 }));
+                console.log(await tools.render('code_grep', { full: true, pattern: 'needle', max_matches: 5 }));
 
             // matches: the enumeration in one call, exact.
-            const en = await tools.render('code_grep', { pattern: 'OKDB_[A-Z_0-9]+', regex: true, output: 'matches' });
+            const en = await tools.render('code_grep', { full: true, pattern: 'OKDB_[A-Z_0-9]+', regex: true, output: 'matches' });
             assert.match(en, /— 20 distinct matches \(60 occurrences on 60 matching lines in 1 file;/);
             assert.match(en, /\n {2}3 {2}OKDB_VAR_00 {2}\(src\/many\.js\)/);
             assert.doesNotMatch(en, /more distinct/);
-            const enPaged = await tools.render('code_grep', {
+            const enPaged = await tools.render('code_grep', { full: true,
                 pattern: 'OKDB_[A-Z_0-9]+',
                 regex: true,
                 output: 'matches',
                 max_matches: 15,
             });
             assert.match(enPaged, /\[5 more distinct match\(es\) not shown — .*continue with page=2\]/);
-            const enP2 = await tools.render('code_grep', {
+            const enP2 = await tools.render('code_grep', { full: true,
                 pattern: 'OKDB_[A-Z_0-9]+',
                 regex: true,
                 output: 'matches',
@@ -860,19 +860,19 @@ for (const fac of FACADES) {
             assert.equal((enP2.match(/\n {2}3 {2}OKDB_VAR_/g) || []).length, 5);
 
             // files: rg -c.
-            const files = await tools.render('code_grep', { pattern: 'hello', output: 'files' });
+            const files = await tools.render('code_grep', { full: true, pattern: 'hello', output: 'files' });
             assert.match(files, /10 matching lines in 4 files/);
             assert.match(files, /\n {2}src\/app\.js: 6\n/);
 
             // lines, capped by count: exact totals and the way on.
-            const capped = await tools.render('code_grep', { pattern: 'needle', max_matches: 5 });
+            const capped = await tools.render('code_grep', { full: true, pattern: 'needle', max_matches: 5 });
             assert.match(capped, /— 60 matching lines in 1 file/);
             assert.match(
                 capped,
                 /\[55 more matching line\(s\) in 1 file\(s\) not shown — narrow with glob\/paths, use output:'files' or output:'matches' for the whole picture in one answer, or continue with page=2\]/,
             );
             // The per-file cap names its own remedy.
-            const perFile = await tools.render('code_grep', { pattern: 'needle' });
+            const perFile = await tools.render('code_grep', { full: true, pattern: 'needle' });
             assert.match(
                 perFile,
                 /60 matching lines, showing 10 — raise max_per_file for the rest \(with paths:\["src\/many\.js"\]/,
@@ -881,17 +881,17 @@ for (const fac of FACADES) {
 
             // Capped by SIZE: whole lines only, the continuation inside the
             // budget, and offset= resumes exactly at the first line not shown.
-            const big = { pattern: 'needle', max_per_file: 100, max_chars: 1500 };
+            const big = { full: true, pattern: 'needle', max_per_file: 100, max_chars: 1500 };
             const cut = await tools.render('code_grep', big);
             assert.ok(cut.length <= 1500, `${cut.length} chars`);
             const off = Number(/continue with offset=(\d+)\]/.exec(cut)[1]);
             const lastShown = Number(/needle (\d+)\n(?![\s\S]*needle \d+\n)/.exec(cut)[1]);
             assert.equal(off, lastShown, 'the stream index of the next line = lines shown so far');
-            const rest = await tools.render('code_grep', { ...big, offset: off });
+            const rest = await tools.render('code_grep', { full: true, ...big, offset: off });
             assert.match(rest, new RegExp(`src/many\\.js:${off + 1}: .*needle ${off + 1}\\n`));
             assert.match(rest, /showing \d+ \(matches \d+-\d+\)/);
 
-            assert.match(await tools.render('code_grep', { pattern: 'x', output: 'bogus' }), /output must be one of/);
+            assert.match(await tools.render('code_grep', { full: true, pattern: 'x', output: 'bogus' }), /output must be one of/);
             const schema = tools.schemas().find((x) => x.name === 'code_grep');
             const props = JSON.stringify(schema);
             for (const k of ['"output"', '"page"', '"offset"', 'ENUMERATE']) assert.ok(props.includes(k), k);

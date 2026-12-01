@@ -99,14 +99,14 @@ describe('cli', () => {
     });
 
     it('find: human table and --json', { skip }, () => {
-        const r = run(['find', 'add']);
+        const r = run(['find', 'add', '--full']);
         assert.equal(r.code, 0, r.stderr);
         assert.match(r.stdout, /function\s+add\s+lib\/math\.js:5-7\s+3 lines/);
         const j = run(['find', 'add', '--json']);
         assert.equal(j.code, 0, j.stderr);
         const hits = JSON.parse(j.stdout);
         assert.ok(hits.some((h) => h.name === 'add' && h.file === 'lib/math.js' && /^[0-9A-F]{40}$/.test(h.at)));
-        const miss = run(['find', 'zzzNoSuchThing']);
+        const miss = run(['find', 'zzzNoSuchThing', '--full']);
         assert.match(miss.stdout, /no match/);
     });
 
@@ -126,14 +126,14 @@ describe('cli', () => {
     });
 
     it('grep, outline, refs, packages, structure, stats', { skip }, () => {
-        assert.match(run(['grep', 'TAX_RATE = 0.17']).stdout, /lib\/math\.js:9: const TAX_RATE = 0\.17;/);
-        const g = run(['grep', '^function \\w+', '--regex', '--glob', 'lib/*.js', '--glob', '!factory.js', '--context', '1']);
+        assert.match(run(['grep', 'TAX_RATE = 0.17', '--full']).stdout, /lib\/math\.js:9: const TAX_RATE = 0\.17;/);
+        const g = run(['grep', '^function \\w+', '--regex', '--glob', 'lib/*.js', '--glob', '!factory.js', '--context', '1', '--full']);
         assert.equal(g.code, 0, g.stderr);
         assert.match(g.stdout, /lib\/math\.js:5: function add\(a, b\) \{\nlib\/math\.js-6- {5}return a \+ b;/);
         assert.doesNotMatch(g.stdout, /lib\/factory\.js:/);
         const gj = JSON.parse(run(['grep', 'add', '--path', 'lib', '--max-per-file', '1', '--json']).stdout);
         assert.deepEqual([gj.matches.length, gj.files[0].count], [1, 5]);
-        const gm = run(['grep', 'ad+', '--regex', '--path', 'lib', '--output', 'matches']);
+        const gm = run(['grep', 'ad+', '--regex', '--path', 'lib', '--output', 'matches', '--full']);
         assert.equal(gm.code, 0, gm.stderr);
         assert.match(gm.stdout, /distinct match/);
         assert.match(gm.stdout, /\n {2}\d+ {2}add {2}\(/);
@@ -147,15 +147,15 @@ describe('cli', () => {
         );
         assert.match(run(['glob', 'lib/*.js,!lib/unicode.js']).stdout, /2 files:\n {2}lib\/factory\.js/);
         assert.deepEqual(JSON.parse(run(['glob', '*.mjs', '--json']).stdout).files.map((f) => f.file), ['lib/esm.mjs']);
-        const o = run(['outline', 'lib/factory.js']);
+        const o = run(['outline', 'lib/factory.js', '--full']);
         assert.equal(o.code, 0, o.stderr);
         assert.match(o.stdout, /makeCounter/);
         assert.match(o.stdout, /at=[0-9A-F]{40}/);
-        assert.match(run(['refs', 'add']).stdout, /in twice/);
+        assert.match(run(['refs', 'add', '--full']).stdout, /in twice/);
         assert.match(run(['packages']).stdout, /widget/);
         assert.match(run(['packages', 'widget']).stdout, /widget@2\.3\.1/);
         assert.match(run(['structure']).stdout, /LARGEST SYMBOLS/);
-        const ask = run(['ask', 'how', 'are', 'numbers', 'added']);
+        const ask = run(['ask', 'how', 'are', 'numbers', 'added', '--full']);
         assert.equal(ask.code, 1);
         assert.match(ask.stdout, /no semantic index/);
         const st = JSON.parse(run(['stats', '--json']).stdout);
@@ -266,7 +266,7 @@ describe('cli', () => {
         const sy = run(['sync', '--force']);
         assert.equal(sy.code, 0, sy.stderr);
         assert.match(sy.stdout, /synced fx: \d+ scanned/);
-        assert.match(run(['find', 'lateComer']).stdout, /lib\/late\.js/);
+        assert.match(run(['find', 'lateComer', '--full']).stdout, /lib\/late\.js/);
 
         const ws = JSON.parse(run(['workspaces', '--json'], { withRoot: false }).stdout);
         assert.ok(ws.some((w) => w.id === 'fx'));

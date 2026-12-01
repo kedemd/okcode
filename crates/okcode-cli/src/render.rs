@@ -89,58 +89,7 @@ fn num(n: &serde_json::Number) -> String {
     js_num(n.as_f64().unwrap_or(f64::NAN))
 }
 
-/// JS Number → string (String(1.0) is "1", 1e21 is "1e+21", 1e-7 is "1e-7").
-pub fn js_num(f: f64) -> String {
-    if f.is_nan() {
-        return "NaN".into();
-    }
-    if f.is_infinite() {
-        return if f > 0.0 { "Infinity" } else { "-Infinity" }.into();
-    }
-    if f == 0.0 {
-        return "0".into();
-    }
-    let a = f.abs();
-    if (1e-7..1e21).contains(&a) {
-        // Rust's shortest round-trip repr matches JS's in this range, minus a trailing ".0"
-        let s = format!("{f}");
-        return s.strip_suffix(".0").map(String::from).unwrap_or(s);
-    }
-    // exponent form: Rust `{:e}` gives "1e21" / "1.5e-8"; JS "1e+21" / "1.5e-8"
-    let s = format!("{f:e}");
-    match s.split_once('e') {
-        Some((m, e)) if !e.starts_with('-') => format!("{m}e+{e}"),
-        _ => s,
-    }
-}
-
-/// `${v}` / String(v) for a JSON value as the CLI prints it (undefined is handled by callers).
-pub fn js_str(v: &Value) -> String {
-    match v {
-        Value::Null => "null".into(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => num(n),
-        Value::String(s) => s.clone(),
-        Value::Array(a) => a.iter().map(join_item).collect::<Vec<_>>().join(","),
-        Value::Object(_) => "[object Object]".into(),
-    }
-}
-
-/// Array.join element: null/undefined join as ''.
-fn join_item(v: &Value) -> String {
-    if v.is_null() { String::new() } else { js_str(v) }
-}
-
-/// pad(s, n): String(s ?? '').padEnd(n), lengths in UTF-16 units
-pub fn pad(v: &Value, n: usize) -> String {
-    let s = if v.is_null() { String::new() } else { js_str(v) };
-    pad_str(&s, n)
-}
-
-pub fn pad_str(s: &str, n: usize) -> String {
-    let len = s.encode_utf16().count();
-    if len >= n { s.to_string() } else { format!("{s}{}", " ".repeat(n - len)) }
-}
+pub use okcode_core::render::js::{join_item, js_num, js_str, pad, pad_str};
 
 /// tree(o): the readable view of a management result.
 pub fn tree(o: &Value, indent: &str) -> String {

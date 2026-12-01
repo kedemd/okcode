@@ -125,7 +125,7 @@ for (const fac of facades()) {
                 await ws.packages();
                 c.reset();
                 const tools = createTools({ workspace: async () => ws, workspaces: () => [{ id: 'app' }] });
-                assert.match(await tools.render('code_outline', { file: 'lib/math.js' }), /add/);
+                assert.match(await tools.render('code_outline', { full: true, file: 'lib/math.js' }), /add/);
                 assert.match(await tools.render('code_map', {}), /files/);
                 await ws.outline('lib/factory.js');
                 await ws.structure();

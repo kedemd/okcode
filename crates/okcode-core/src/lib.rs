@@ -17,6 +17,7 @@ pub mod host_analysis;
 pub mod okcode;
 pub mod pure;
 pub mod record;
+pub mod render;
 pub mod store;
 pub mod tools;
 pub mod workspace;

@@ -162,7 +162,7 @@ impl Drop for BridgedWs {
     }
 }
 
-/// toolsCreate({ grepMaxChars }, host)
+/// toolsCreate({ grepMaxChars, verbosity }, host)
 #[napi]
 pub fn tools_create(env: Env, options: Option<Value>, host: JsFunction) -> napi::Result<ToolsHandle> {
     let mut tsfn: ThreadsafeFunction<Req, ErrorStrategy::Fatal> = host.create_threadsafe_function(0, |ctx: ThreadSafeCallContext<Req>| {
@@ -178,6 +178,10 @@ pub fn tools_create(env: Env, options: Option<Value>, host: JsFunction) -> napi:
         if n.is_finite() && n >= 0.0 {
             opts.grep_max_chars = n as usize;
         }
+    }
+    // 'full': okcode 1.x's text for the look-up answers; anything else is the compact default
+    if options.as_ref().and_then(|o| o["verbosity"].as_str()) == Some("full") {
+        opts.verbosity = okcode_core::tools::Verbosity::Full;
     }
     let h = Arc::new(JsHost { tsfn, main: std::thread::current().id(), life: crate::blocking::Life::watch(&env)? });
     Ok(ToolsHandle { tools: Arc::new(Tools::new(Arc::new(HostRef(h)), opts)) })

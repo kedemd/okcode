@@ -77,7 +77,7 @@ describe('impact of one symbol', () => {
         await db.close();
         fs.rmSync(base, { recursive: true, force: true });
     });
-    const cli = (...a) => spawnSync(CLI[0], [...CLI.slice(1), 'impact', ...a, '--root', root, '--store', path.join(base, 'cli')], { encoding: 'utf8', timeout: 60000, env: { ...process.env, OKCODE_VERBOSE: '' } });
+    const cli = (...a) => spawnSync(CLI[0], [...CLI.slice(1), 'impact', ...a, '--full', '--root', root, '--store', path.join(base, 'cli')], { encoding: 'utf8', timeout: 60000, env: { ...process.env, OKCODE_VERBOSE: '' } });
     const at = (r, d) => r.impacted.filter((c) => c.depth === d).map((c) => c.caller).sort();
 
     it('callers by level through aliased imports and a re-export, with the tests and docs', async () => {
@@ -175,7 +175,7 @@ describe('impact of one symbol', () => {
         assert.doesNotMatch(out, /incomplete:/);
         assert.doesNotMatch(out, /none found|0 test/);
         const tools = createTools({ workspace: async () => ws, workspaces: () => [{ id: 'impact', root }] });
-        const t = await tools.render('code_impact', { symbol: 'alone' });
+        const t = await tools.render('code_impact', { full: true, symbol: 'alone' });
         assert.match(t, /no test file among these resolved callers[^]*scope: resolved call edges within depth 2; not a function/);
         assert.doesNotMatch(t, /incomplete:/);
         assert.doesNotMatch(t, /none found|tests to run/);
@@ -202,11 +202,11 @@ describe('impact of one symbol', () => {
         assert.match(cli('hubFn', '--limit', '3').stdout, /not looked at \(the walk stopped at its limit\)/);
         const tools = createTools({ workspace: async () => ws, workspaces: () => [{ id: 'impact', root }], grepMaxChars: 3000 });
         for (const symbol of ['hubFn', 'Hub.hit', 'hubMid']) {
-            const t = await tools.render('code_impact', { symbol });
+            const t = await tools.render('code_impact', { full: true, symbol });
             assert.ok(t.length <= 3000, `${symbol} ${t.length}`);
             assert.match(t, /\nscope: resolved call edges/);
         }
-        assert.match(await tools.render('code_impact', { symbol: 'hubFn' }), /\[showing \d+ of 60 callers/);
+        assert.match(await tools.render('code_impact', { full: true, symbol: 'hubFn' }), /\[showing \d+ of 60 callers/);
     });
 
     it('ambiguousLimit / ambiguousOffset page the name-only sites listed; the counts stay whole', async () => {
@@ -273,14 +273,14 @@ describe('impact of one symbol', () => {
 
     it('code_impact { symbol }: levels, candidates, labels; its schema', async () => {
         const tools = createTools({ workspace: async () => ws, workspaces: () => [{ id: 'impact', root }] });
-        const t = await tools.render('code_impact', { symbol: 'helper', depth: 3 });
+        const t = await tools.render('code_impact', { full: true, symbol: 'helper', depth: 3 });
         assert.match(t, /^5 caller\(s\) of lib\/util\.ts#helper within depth 3\nlevel 1:\n {2}alias/);
         assert.match(t, /level 3:\n {2}top\.ts#topFn/);
         assert.match(t, /tests to run \(1\): tests\/alias\.test\.ts/);
-        const d = await tools.render('code_impact', { symbol: 'dup' });
+        const d = await tools.render('code_impact', { full: true, symbol: 'dup' });
         assert.match(d, /^\(code_impact dup\) — "dup" is 3 definitions/);
         assert.match(d, /b\/dup\.ts#Box\.dup/);
-        assert.match(await tools.render('code_impact', { symbol: 'Repo.save', since: '' }), /NAME ONLY[^]*\[name only\][^]*tests with name-only calls \(1\): tests\/loose\.test\.ts/);
+        assert.match(await tools.render('code_impact', { full: true, symbol: 'Repo.save', since: '' }), /NAME ONLY[^]*\[name only\][^]*tests with name-only calls \(1\): tests\/loose\.test\.ts/);
         const s = tools.schemas().find((x) => (x.name || (x.function && x.function.name)) === 'code_impact');
         const text = JSON.stringify(s);
         assert.match(text, /"symbol":\{"type":"string"/);
@@ -289,7 +289,7 @@ describe('impact of one symbol', () => {
     });
 
     it('okcode impact <symbol>: levels, --json, exit codes', () => {
-        const run = (...a) => spawnSync(CLI[0], [...CLI.slice(1), 'impact', ...a, '--root', root, '--store', path.join(base, 'cli')], { encoding: 'utf8', timeout: 60000, env: { ...process.env, OKCODE_VERBOSE: '' } });
+        const run = (...a) => spawnSync(CLI[0], [...CLI.slice(1), 'impact', ...a, '--full', '--root', root, '--store', path.join(base, 'cli')], { encoding: 'utf8', timeout: 60000, env: { ...process.env, OKCODE_VERBOSE: '' } });
         const r = run('helper', '--depth', '3');
         assert.equal(r.status, 0, r.stderr);
         assert.match(r.stdout, /5 caller\(s\) of lib\/util\.ts#helper within depth 3\n\n {2}level 1 — 2 caller\(s\)\n/);

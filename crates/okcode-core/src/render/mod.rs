@@ -1,0 +1,87 @@
+//! The text answers of the look-up commands, shared by the CLI (`okcode callers …`) and the model-facing
+//! tools (`code_callers` …): one renderer per answer, over the workspace call's result.
+//!
+//! Two forms: the compact default, and the full form (`--full` / `full: true` / `createTools({ verbosity:
+//! 'full' })`), which is okcode 1.x's text, kept line for line per surface (`full_cli`, `full_tool`). What
+//! differs by surface in the compact form is only how the next call is spelled (`--offset 8` vs `offset=8`).
+pub mod js;
+mod full_cli;
+mod full_tool;
+
+pub(crate) use full_tool::push_capped;
+
+use serde_json::Value;
+
+/// Rows a listing shows at most (the rest is counted, with the offset that continues it).
+pub const LIST_LINES: usize = 100;
+/// Characters a listing's rows take at most.
+pub const LIST_CHARS: usize = 24_000;
+
+/// Who reads the answer: how a follow-up call is spelled in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Surface {
+    Cli,
+    #[default]
+    Tool,
+}
+
+/// How to render one answer.
+#[derive(Clone, Debug)]
+pub struct View {
+    pub surface: Surface,
+    /// okcode 1.x's full text
+    pub full: bool,
+    /// list name-only call sites even where they would be summarised
+    pub names: bool,
+    /// where a paged listing resumes
+    pub offset: usize,
+    /// the size budget of an answer (a tool's grepMaxChars)
+    pub max_chars: usize,
+}
+
+impl View {
+    pub fn new(surface: Surface) -> View {
+        View { surface, full: false, names: false, offset: 0, max_chars: 12_000 }
+    }
+}
+
+/// callers (direction callers): an ok result.
+pub fn callers(r: &Value, v: &View) -> String {
+    match v.surface {
+        Surface::Cli => full_cli::callers(r),
+        Surface::Tool => full_tool::callers(r),
+    }
+}
+
+/// impact of one symbol: an ok result.
+pub fn impact_symbol(r: &Value, v: &View) -> String {
+    match v.surface {
+        Surface::Cli => full_cli::impact_symbol(r),
+        Surface::Tool => full_tool::impact_symbol(r, v.max_chars),
+    }
+}
+
+/// find (definitions), CLI: a non-empty result.
+pub fn find_cli(hits: &Value, _v: &View) -> String {
+    full_cli::find(hits)
+}
+
+/// refs, CLI: a non-empty result.
+pub fn refs_cli(hits: &Value, q: &str, _v: &View) -> String {
+    full_cli::refs(hits, q)
+}
+
+/// importers, CLI: an ok result with importers.
+pub fn importers_cli(r: &Value, _v: &View) -> String {
+    full_cli::importers(r)
+}
+
+/// code_find's rows: definitions, or uses with `uses` (the heading and footers are the tool's).
+pub fn find_rows_tool(hits: &[Value], uses: bool, _v: &View) -> String {
+    full_tool::find_rows(hits, uses)
+}
+
+/// outline of one file in pieces (an ok result, not a library folder); `importers` is importers({ limit: 8 }).
+pub fn outline(o: &Value, importers: Option<&Value>, what: &str, _v: &View) -> String {
+    full_tool::outline(o, importers, what)
+}

@@ -83,7 +83,7 @@ describe('tools', () => {
         const { tools } = await setup({ second: true });
         const defs = tools.schemas();
         assert.ok(defs.find((d) => d.name === 'code_find').parameters.required.includes('workspace'));
-        const out = await tools.render('code_find', { query: 'add' });
+        const out = await tools.render('code_find', { full: true, query: 'add' });
         assert.match(out, /which workspace/);
         assert.match(out, /other/);
     });
@@ -101,13 +101,13 @@ describe('tools', () => {
 
     it('code_find: definitions with location and signature; uses by enclosing symbol', async () => {
         const { tools, id } = await setup();
-        const out = await tools.render('code_find', { workspace: id, query: 'add' });
+        const out = await tools.render('code_find', { full: true, workspace: id, query: 'add' });
         assert.match(out, /Definitions of "add"/);
         assert.match(out, /function add {2}lib\/math\.js:5-7 {2}\(3 lines\)/);
-        const uses = await tools.render('code_find', { workspace: id, query: 'add', uses: true });
+        const uses = await tools.render('code_find', { full: true, workspace: id, query: 'add', uses: true });
         assert.match(uses, /Uses of "add"/);
         assert.match(uses, /lib\/math\.js:\d+ {2}in twice/);
-        const none = await tools.render('code_find', { query: 'zzzNoSuchThingzzz' });
+        const none = await tools.render('code_find', { full: true, query: 'zzzNoSuchThingzzz' });
         assert.match(none, /no definitions found/);
     });
 
@@ -122,13 +122,13 @@ describe('tools', () => {
                 }
             },
         });
-        const page1 = await tools.render('code_find', { workspace: id, query: 'dupSymbol', limit: 2 });
+        const page1 = await tools.render('code_find', { full: true, workspace: id, query: 'dupSymbol', limit: 2 });
         assert.match(page1, /showing 2 of \d+ — continue with offset=2/);
         const seen = new Set((page1.match(/dup\d\.js/g) || []));
         let offset = 2;
         let page = page1;
         while (/continue with offset=/.test(page)) {
-            page = await tools.render('code_find', { workspace: id, query: 'dupSymbol', limit: 2, offset });
+            page = await tools.render('code_find', { full: true, workspace: id, query: 'dupSymbol', limit: 2, offset });
             for (const f of page.match(/dup\d\.js/g) || []) seen.add(f);
             const m = /continue with offset=(\d+)/.exec(page);
             offset = m ? Number(m[1]) : null;
@@ -140,32 +140,32 @@ describe('tools', () => {
 
     it('code_grep: exact text → file:line; absence is stated plainly', async () => {
         const { tools } = await setup();
-        const out = await tools.render('code_grep', { text: 'TAX_RATE = 0.17' });
+        const out = await tools.render('code_grep', { full: true, text: 'TAX_RATE = 0.17' });
         assert.match(out, /lib\/math\.js:9/);
         assert.match(out, /code_read/);
-        const miss = await tools.render('code_grep', { text: 'nowhere-in-this-tree' });
+        const miss = await tools.render('code_grep', { full: true, text: 'nowhere-in-this-tree' });
         assert.match(miss, /appears nowhere/);
-        assert.match(await tools.render('code_grep', {}), /needs `pattern`/);
+        assert.match(await tools.render('code_grep', { full: true }), /needs `pattern`/);
     });
 
     it('code_outline: pieces with ranges and the at', async () => {
         const { tools } = await setup();
-        const out = await tools.render('code_outline', { file: 'lib/factory.js' });
+        const out = await tools.render('code_outline', { full: true, file: 'lib/factory.js' });
         assert.match(out, /^lib\/factory\.js — \d+ lines in \d+ symbols {2}at=[0-9A-F]{40}/);
         assert.match(out, /makeCounter/);
         assert.match(out, /bump/);
-        const miss = await tools.render('code_outline', { file: 'lib/nope.js' });
+        const miss = await tools.render('code_outline', { full: true, file: 'lib/nope.js' });
         assert.match(miss, /^\(code_outline "lib\/nope\.js"\) — /);
     });
 
     it('code_outline: a cut page ends with offset= continuation, not just a truncated count', async () => {
         const { tools } = await setup();
-        const full = await tools.render('code_outline', { file: 'lib/factory.js' });
+        const full = await tools.render('code_outline', { full: true, file: 'lib/factory.js' });
         const totalPieces = (full.match(/^\s+\d+L\s/gm) || []).length;
         assert.ok(totalPieces > 1, 'fixture needs more than one piece to page over');
-        const page1 = await tools.render('code_outline', { file: 'lib/factory.js', limit: 1 });
+        const page1 = await tools.render('code_outline', { full: true, file: 'lib/factory.js', limit: 1 });
         assert.match(page1, new RegExp(`showing 1 from offset 0 — continue with offset=1`));
-        const page2 = await tools.render('code_outline', { file: 'lib/factory.js', limit: 1, offset: 1 });
+        const page2 = await tools.render('code_outline', { full: true, file: 'lib/factory.js', limit: 1, offset: 1 });
         assert.ok(!/continue with offset=/.test(page2) || totalPieces > 2, 'eventually the pages run out');
     });
 
@@ -222,7 +222,7 @@ describe('tools', () => {
 
     it('code_ask with no embedder: a sentence pointing at the other eyes', async () => {
         const { tools } = await setup();
-        const out = await tools.render('code_ask', { question: 'how are numbers added' });
+        const out = await tools.render('code_ask', { full: true, question: 'how are numbers added' });
         assert.match(out, /no semantic index/);
         assert.match(out, /code_find/);
     });

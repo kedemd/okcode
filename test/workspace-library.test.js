@@ -269,12 +269,12 @@ for (const fac of FACADES) {
             const o = await ws.outline(PKG);
             assert.equal(o.capped, true);
             const tools = createTools({ workspace: async () => ws, workspaces: () => [{ id: ws.id }] });
-            const text = await tools.render('code_grep', { pattern: '"<each>"', paths: [PKG] });
+            const text = await tools.render('code_grep', { full: true, pattern: '"<each>"', paths: [PKG] });
             assert.match(
                 text.split('\n')[1],
                 /PARTIAL: listing node_modules\/@kedem\/okjs stopped at 3 files — narrow the path/,
             );
-            assert.match(await tools.render('code_outline', { file: PKG }), /PARTIAL: stopped at 2 files/);
+            assert.match(await tools.render('code_outline', { full: true, file: PKG }), /PARTIAL: stopped at 2 files/);
         });
 
         it('a library path with nothing there says so: never a silent "no match"', async () => {
@@ -287,25 +287,25 @@ for (const fac of FACADES) {
             const f = await ws.find('bindEach', { path: 'node_modules/not-installed' });
             assert.equal(f.library.missing, true);
             const tools = createTools({ workspace: async () => ws, workspaces: () => [{ id: ws.id }] });
-            const text = await tools.render('code_grep', { pattern: '"<each>"', paths: ['node_modules/not-installed'] });
+            const text = await tools.render('code_grep', { full: true, pattern: '"<each>"', paths: ['node_modules/not-installed'] });
             assert.match(text.split('\n')[1], /NOT FOUND: nothing at node_modules\/not-installed — not installed, or a wrong path/);
-            assert.match(await tools.render('code_find', { query: 'bindEach', path: 'node_modules/not-installed' }), /NOT FOUND/);
+            assert.match(await tools.render('code_find', { full: true, query: 'bindEach', path: 'node_modules/not-installed' }), /NOT FOUND/);
         });
 
         it('tools: grep/read/outline/find take a library path; ask says it is unsupported', async () => {
             const { ws } = await setup();
             const tools = createTools({ workspace: async () => ws, workspaces: () => [{ id: ws.id }] });
-            const g = await tools.render('code_grep', { pattern: 'tag: "<each>"', paths: [PKG] });
+            const g = await tools.render('code_grep', { full: true, pattern: 'tag: "<each>"', paths: [PKG] });
             assert.match(g, /library code read directly, not indexed/);
             assert.ok(g.includes(`each.js:4: ${EACH.split('\n')[3]}`), g);
             const rd = await tools.render('code_read', { symbol: `${PKG}/src/each.js:4-4` });
             assert.match(rd, /library code, read directly — not indexed/);
             assert.doesNotMatch(rd, /at=/);
-            const ol = await tools.render('code_outline', { file: PKG });
+            const ol = await tools.render('code_outline', { full: true, file: PKG });
             assert.match(ol, /src\/each\.js {2}\(11 lines\) {2}bindEach\*/);
-            const fd = await tools.render('code_find', { query: 'bindEach', path: PKG });
+            const fd = await tools.render('code_find', { full: true, query: 'bindEach', path: PKG });
             assert.match(fd, /function bindEach {2}node_modules\/@kedem\/okjs\/src\/each\.js:3-5/);
-            const ask = await tools.render('code_ask', { question: 'how is the loop bound', path: PKG });
+            const ask = await tools.render('code_ask', { full: true, question: 'how is the loop bound', path: PKG });
             assert.match(ask, /library code, which is never embedded: searching it by meaning is not supported/);
             const schemas = tools.schemas();
             const grepDef = schemas.find((d) => d.name === 'code_grep');

@@ -1737,8 +1737,7 @@ impl Workspace {
         }
         // the walk, and the symbols of just the files that can define what the query names
         self.ensure_open_files()?;
-        // (the name part as resolve() splits it)
-        self.ensure_symbols_named(if query.contains('#') { query.split('#').nth(1).unwrap_or("") } else { &query })?;
+        self.ensure_symbols_for(&query)?;
         let r = self.resolve(&query)?;
         let ok = truthy(r.get("ok"));
         let ambiguous = truthy(r.get("ambiguous"));

@@ -989,33 +989,43 @@ impl Workspace {
         Ok(())
     }
 
-    /// The stored symbols of the files that can define what `hint` names (resolve(): a symbol whose path is `hint`
-    /// or ends with `.hint`, or whose name is `hint`), found through the store's name index: every such symbol's
-    /// name is a dot-suffix of `hint`. A hint with too many such symbols loads them all.
-    pub fn ensure_symbols_named(&self, hint: &str) -> Result<()> {
+    /// The stored symbols resolve(`query`) can need, without the whole table when that can be decided:
+    /// - `file#name`: the files whose path contains `file` (exactly the ones resolve scans; past 2000 of them, all);
+    /// - a bare name without a dot: the files the store's name index has a symbol of that name in (with no dot in the
+    ///   query, a symbol can match only by its whole path, which is then its name);
+    /// - a bare query naming an existing file by path (with a `/`): none (no extractor emits a symbol path with a `/`);
+    /// - anything else (a dotted bare name: extractors do emit dotted names, `module.exports`, `[Symbol.iterator]`):
+    ///   every symbol.
+    pub fn ensure_symbols_for(&self, query: &str) -> Result<()> {
         if !self.read_ix().symbols_pending {
             return Ok(());
         }
         let Some(store) = self.store.clone() else { return Ok(()) };
-        if hint.is_empty() {
+        if let Some((file, _)) = query.split_once('#').filter(|(f, _)| !f.is_empty()) {
+            let rels: Vec<String> = self.read_ix().files.keys().filter(|r| r.contains(file)).cloned().collect();
+            if rels.len() > 2000 {
+                return self.ensure_symbols();
+            }
+            return self.ensure_file_symbols(&rels);
+        }
+        let name = query.split_once('#').map_or(query, |(_, n)| n);
+        if name.is_empty() {
             return self.ensure_symbols();
         }
-        let segs: Vec<&str> = hint.split('.').collect();
-        let mut rels: Vec<String> = Vec::new();
-        for i in 0..segs.len() {
-            let name = segs[i..].join(".");
-            if name.is_empty() {
-                continue;
-            }
-            let (rows, cut) = store.symbols_named(&name, 5000)?;
+        if !name.contains('.') {
+            let (rows, cut) = store.symbols_named(name, 5000)?;
             if cut {
                 return self.ensure_symbols();
             }
-            rels.extend(rows.iter().filter_map(|r| r.get("file").and_then(Value::as_str).map(String::from)));
+            let mut rels: Vec<String> = rows.iter().filter_map(|r| r.get("file").and_then(Value::as_str).map(String::from)).collect();
+            rels.sort();
+            rels.dedup();
+            return self.ensure_file_symbols(&rels);
         }
-        rels.sort();
-        rels.dedup();
-        self.ensure_file_symbols(&rels)
+        if !query.contains('#') && name.contains('/') && self.read_ix().files.contains_key(name) {
+            return Ok(());
+        }
+        self.ensure_symbols()
     }
 
     /// Bring the stored symbols of every record still marked `syms_pending` into memory, once. A

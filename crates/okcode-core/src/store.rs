@@ -1371,8 +1371,10 @@ impl Store {
             let _ = db.call("fts", None, "drop", vec![json!(FILES), json!(TRI_NAME), json!(env_name)]);
         }
         let tri_query = tri_supported && caps.is_some_and(|c| c.query);
-        // 'auto' over the local filesystem: wanted as the last scan decided (recorded), else decided by the next scan
-        let tri_auto = policy.mode == TriMode::Auto && access.local();
+        // 'auto': wanted as the last local scan decided (recorded); none recorded: decided by the next scan over the local
+        // filesystem, wanted over any other access (a remote store). A store a local scan decided for keeps that decision
+        // when opened through another facade (a JS one over the same disk).
+        let tri_auto = policy.mode == TriMode::Auto;
         let tri_size: Option<(u64, u64)> = if tri_auto {
             db.call("env", Some(&env_name), "get", vec![json!(META), json!("trigram")])
                 .ok()
@@ -1380,7 +1382,12 @@ impl Store {
         } else {
             None
         };
-        let tri_wanted = tri_supported && (!tri_auto || tri_size.is_some_and(|(n, b)| policy.wants(n, b, builder.entry(TRI_NAME).is_some())));
+        let tri_wanted = tri_supported
+            && match (tri_auto, tri_size) {
+                (false, _) => true,
+                (true, Some((n, b))) => policy.wants(n, b, builder.entry(TRI_NAME).is_some()),
+                (true, None) => !access.local(),
+            };
         if tri_wanted && !has_files && !deferred && builder.entry(TRI_NAME).is_none() {
             ensure_fts_named(&db, &env_name, FILES, TRI_NAME, &tri_config(), false, &log);
         }

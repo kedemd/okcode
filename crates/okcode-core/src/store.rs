@@ -27,7 +27,15 @@ pub const SYMBOLS: &str = "symbols";
 pub const PACKAGES: &str = "packages";
 /// The link graph: one row per typed edge (`kind`: `call` today; implements/mentions later) — source
 /// file, line, caller, name, target, status, via — indexed on target, file and name (workspace/calls.rs).
+/// The link table before packs (STORE_FORMAT 3): dropped on the first open (the call graph is relinked).
 pub const CALLS: &str = "links";
+/// The link table: per file a pack of its link rows (key `p:<id36>`) and the reverse postings (term keys `tf:` /
+/// `ts:` / `n:`), in ONE type (a type more would cost one of the env's types: the free tier allows 10).
+pub const LINKPACK: &str = "linkpack";
+/// Rows per chunk of a pack (see `packs_get`).
+const PACK_ROWS: usize = 16;
+/// The postings live in the pack type (distinct key prefixes).
+const LINKREV: &str = LINKPACK;
 /// Per file: the hash and symbol signature its `links` rows were resolved from.
 pub const CALLFILES: &str = "linkfiles";
 /// rel → `{ imports, exports }`: what import resolution reads, apart from the small file row every open reads.
@@ -35,7 +43,7 @@ pub const FILEDEPS: &str = "filedeps";
 /// rel → `{ references }`: a file's raw call sites, read per file by the link build and `refs`.
 pub const FILEREFS: &str = "filerefs";
 /// The store layout this okcode writes (META `format`); any other existing store is rebuilt once.
-const STORE_FORMAT: u64 = 3;
+const STORE_FORMAT: u64 = 4;
 /// path → `{ id }`: the short integer id symbol and link rows carry instead of the path.
 pub const FILEIDS: &str = "fileids";
 /// small store-wide state (the file-id counter).
@@ -982,6 +990,11 @@ pub(crate) fn remove_links_lock(db: &DbHost, env_name: &str) {
     let _ = std::fs::remove_file(db.path().join(format!("{env_name}.links.lock")));
 }
 
+/// okdb's order of string keys (length-prefixed in its key encoding): by length, then bytes.
+fn key_order(a: &str, b: &str) -> std::cmp::Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
 /// The arguments of an index lookup, `byIndex` (rows whose index `field` starts with `prefix`, in index order, at most
 /// `limit`): an env read, served on the calling thread like any other (a `query` goes through the owner thread, behind
 /// whatever it is doing: a build, a commit).
@@ -1039,7 +1052,16 @@ impl Store {
                 let first = db.call("env", Some(&env_name), "getRange", vec![json!(SYMBOLS), json!({ "limit": 1 })]).unwrap_or(Value::Null);
                 let has_rows = first.as_array().is_some_and(|a| !a.is_empty());
                 let format = db.call("env", Some(&env_name), "get", vec![json!(META), json!("format")]).ok().and_then(|v| v.get("v").and_then(Value::as_u64));
-                let old = has_rows && format != Some(STORE_FORMAT);
+                // STORE_FORMAT 3 -> 4 changed only the link table: it is dropped and relinked, the rest stays.
+                if has_rows && format == Some(3) {
+                    for ty in [CALLS, CALLFILES] {
+                        let _ = db.call("env", Some(&env_name), "dropType", vec![json!(ty)]);
+                    }
+                    if let Some(l) = &opts.log {
+                        l(&format!("[okcode] {env_name}: call graph storage changed — it is relinked"));
+                    }
+                }
+                let old = has_rows && format != Some(STORE_FORMAT) && format != Some(3);
                 if old {
                     if let Some(l) = &opts.log {
                         l(&format!("[okcode] {env_name}: store format changed — rebuilding the index"));
@@ -1066,7 +1088,7 @@ impl Store {
                 BatchCall { scope: "env".into(), env: Some(env_name.clone()), method: "ensureType".into(), args: vec![json!(FILES)] },
                 BatchCall { scope: "env".into(), env: Some(env_name.clone()), method: "ensureType".into(), args: vec![json!(SYMBOLS), json!({ "indexes": [["file"], ["name"]] })] },
                 BatchCall { scope: "env".into(), env: Some(env_name.clone()), method: "ensureType".into(), args: vec![json!(PACKAGES)] },
-                BatchCall { scope: "env".into(), env: Some(env_name.clone()), method: "ensureType".into(), args: vec![json!(CALLS), json!({ "indexes": [["target"], ["file"], ["name"]] })] },
+                BatchCall { scope: "env".into(), env: Some(env_name.clone()), method: "ensureType".into(), args: vec![json!(LINKPACK)] },
                 BatchCall { scope: "env".into(), env: Some(env_name.clone()), method: "ensureType".into(), args: vec![json!(CALLFILES)] },
                 BatchCall { scope: "env".into(), env: Some(env_name.clone()), method: "ensureType".into(), args: vec![json!(FILEIDS), json!({ "indexes": [["id"]] })] },
                 BatchCall { scope: "env".into(), env: Some(env_name.clone()), method: "ensureType".into(), args: vec![json!(META)] },
@@ -2204,97 +2226,362 @@ impl Store {
         Ok(out)
     }
 
-    /// Replace the call rows of each file in `files` ((rel, rows, Some((hash, sig))) — rows keyed
-    /// `rel::<n>`) and drop those of `removed`, one commit per file.
-    /// `fresh`: the table holds no rows for these files yet (a first build): no stale-row query.
+    // ── the link table: one pack per file + reverse postings ───────────────────────────────────────────
+    //
+    // `linkpack["p:<file id36>"] = { rows: [row, …] }`: a file's link rows, as they are stored (`enc_link`: `file` and
+    // `target` as ids), in their order (row n = what used to be `links[<id36>:<n>]`). `linkpack[<term>] = { f: "<file
+    // id36>:<row>,<row> …" }` (packs sorted): the files whose rows carry the term — `tf:<id>` / `ts:<target>` (a row's `target`, a file id
+    // or a string) and `n:<name>` (its `name`; not `\n:<rel>`, which only its own file's pack is asked for). The postings are diffed on every replace (written under the call graph's sync lock: one writer).
+
+    /// The posting terms of a pack's stored rows, each with the positions of the rows that carry it.
+    fn link_terms(rows: &[Value]) -> std::collections::BTreeMap<String, Vec<usize>> {
+        let mut out: std::collections::BTreeMap<String, Vec<usize>> = std::collections::BTreeMap::new();
+        for (i, r) in rows.iter().enumerate() {
+            if let Some(t) = r.get("target").and_then(Self::target_term) {
+                out.entry(t).or_default().push(i);
+            }
+            if let Some(n) = r.get("name").and_then(Value::as_str) {
+                if !n.starts_with("\\n:") {
+                    out.entry(format!("n:{n}")).or_default().push(i);
+                }
+            }
+        }
+        out
+    }
+
+    /// The posting key of a target as stored (`enc_target`).
+    fn target_term(t: &Value) -> Option<String> {
+        match t {
+            Value::Number(n) => Some(format!("tf:{n}")),
+            Value::String(s) => Some(format!("ts:{s}")),
+            _ => None,
+        }
+    }
+
+    /// The stored rows of each pack key (None: no pack), one read group. A pack is stored in chunks of PACK_ROWS rows,
+    /// `p:<id36>:<c>` (row n in chunk n / PACK_ROWS): a reader of a few posted rows reads only their chunks.
+    fn packs_get(&self, keys: &[String]) -> Result<Vec<Option<Vec<Value>>>> {
+        let mut out = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(512) {
+            let reqs: Vec<BatchCall> = chunk
+                .iter()
+                .map(|k| self.env_req("getRange", vec![json!(LINKPACK), json!({ "start": format!("p:{k}:"), "end": format!("p:{k}:\u{10FFFF}"), "inclusiveEnd": true })]))
+                .collect();
+            for got in self.db.call_batch(false, reqs)? {
+                // the pack's chunks `p:<id36>:<c>`, in chunk order
+                let mut parts: Vec<(usize, Vec<Value>)> = got
+                    .ok()
+                    .and_then(|v| match v {
+                        Value::Array(a) => Some(a),
+                        _ => None,
+                    })
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|mut e| {
+                        let c = e.get("key").and_then(Value::as_str)?.rsplit(':').next()?.parse::<usize>().ok()?;
+                        let rows = match e.get_mut("value").and_then(|v| v.get_mut("rows")).map(Value::take) {
+                            Some(Value::Array(a)) => a,
+                            _ => Vec::new(),
+                        };
+                        Some((c, rows))
+                    })
+                    .collect();
+                if parts.is_empty() {
+                    out.push(None);
+                    continue;
+                }
+                parts.sort_by_key(|x| x.0);
+                out.push(Some(parts.into_iter().flat_map(|x| x.1).collect()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The posting of each term: (pack key, positions of its rows that carry the term), by pack key; absent = none.
+    fn postings_get(&self, terms: &[String]) -> Result<HashMap<String, Vec<(String, Vec<usize>)>>> {
+        let mut out = HashMap::new();
+        for chunk in terms.chunks(512) {
+            let reqs: Vec<BatchCall> = chunk.iter().map(|t| self.env_req("get", vec![json!(LINKREV), json!(t)])).collect();
+            for (t, got) in chunk.iter().zip(self.db.call_batch(false, reqs)?) {
+                if let Ok(v) = got {
+                    out.insert(t.clone(), Self::posting_of(&v));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// A posting row `{ f: "<id36>:<n>,<n> <id36>:<n> …" }` (one string: cheap to read and write), packs in key order.
+    fn posting_of(v: &Value) -> Vec<(String, Vec<usize>)> {
+        v.get("f")
+            .and_then(Value::as_str)
+            .map(|f| {
+                f.split(' ')
+                    .filter_map(|e| {
+                        let (k, at) = e.split_once(':')?;
+                        Some((k.to_string(), at.split(',').filter_map(|n| n.parse().ok()).collect()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn posting_text(post: std::collections::BTreeMap<String, Vec<usize>>) -> String {
+        use std::fmt::Write;
+        let mut f = String::new();
+        for (k, at) in post {
+            if !f.is_empty() {
+                f.push(' ');
+            }
+            f.push_str(&k);
+            for (j, n) in at.iter().enumerate() {
+                f.push(if j == 0 { ':' } else { ',' });
+                let _ = write!(f, "{n}");
+            }
+        }
+        f
+    }
+
+    /// The rows at the given positions of each pack (decoded, `dec_row`), with their stored target, as `("<id36>:<n>",
+    /// target, row)` in the old index's order. The packs are read as they are stored and only those rows decoded.
+    fn pack_rows_at(&self, sel: &[(String, Vec<usize>)]) -> Result<Vec<(String, Value, Value)>> {
+        let bad = |e: String| Error::msg(format!("okdb reply: {e}"));
+        let mut out: Vec<(String, Value, Value)> = Vec::new();
+        // (pack key, chunk, the positions wanted in it)
+        let mut chunks: Vec<(String, usize, HashSet<usize>)> = Vec::new();
+        for (k, at) in sel {
+            let mut by: std::collections::BTreeMap<usize, HashSet<usize>> = std::collections::BTreeMap::new();
+            for &n in at {
+                by.entry(n / PACK_ROWS).or_default().insert(n);
+            }
+            chunks.extend(by.into_iter().map(|(c, w)| (k.clone(), c, w)));
+        }
+        for part in chunks.chunks(512) {
+            let keys: Vec<Value> = part.iter().map(|(k, c, _)| json!(format!("p:{k}:{c}"))).collect();
+            let Some(bytes) = self.db.read_raw(&self.env_name, "getMany", vec![json!(LINKPACK), Value::Array(keys.clone())])? else {
+                // no in-place read: the chunks decoded whole
+                let reqs: Vec<BatchCall> = keys.iter().map(|k| self.env_req("get", vec![json!(LINKPACK), k.clone()])).collect();
+                for ((k, c, want), got) in part.iter().zip(self.db.call_batch(false, reqs)?) {
+                    let rows = got.ok().and_then(|mut v| v.get_mut("rows").map(Value::take)).and_then(|v| match v {
+                        Value::Array(a) => Some(a),
+                        _ => None,
+                    });
+                    for (i, r) in rows.into_iter().flatten().enumerate() {
+                        let n = c * PACK_ROWS + i;
+                        if want.contains(&n) {
+                            let t = r.get("target").cloned().unwrap_or(Value::Null);
+                            if let Some(v) = self.dec_row(r) {
+                                out.push((format!("{k}:{n}"), t, v));
+                            }
+                        }
+                    }
+                }
+                continue;
+            };
+            let mut p = Pull::new(&bytes);
+            let mut ok = false;
+            for _ in 0..p.map_len().map_err(bad)?.unwrap_or(0) {
+                if !p.str().map_err(bad)?.is_some_and(|k| k == "ok") {
+                    p.skip().map_err(bad)?;
+                    continue;
+                }
+                ok = true;
+                let n_vals = p.arr_len().map_err(bad)?.unwrap_or(0);
+                for (k, c, want) in part.iter().take(n_vals) {
+                    let Some(m) = p.map_len().map_err(bad)? else {
+                        p.skip().map_err(bad)?;
+                        continue;
+                    };
+                    for _ in 0..m {
+                        if !p.str().map_err(bad)?.is_some_and(|f| f == "rows") {
+                            p.skip().map_err(bad)?;
+                            continue;
+                        }
+                        let n_rows = p.arr_len().map_err(bad)?.unwrap_or(0);
+                        for i in 0..n_rows {
+                            let n = c * PACK_ROWS + i;
+                            if !want.contains(&n) {
+                                p.skip().map_err(bad)?;
+                                continue;
+                            }
+                            let Some(r) = p.value().map_err(bad)? else { continue };
+                            let t = r.get("target").cloned().unwrap_or(Value::Null);
+                            if let Some(v) = self.dec_row(r) {
+                                out.push((format!("{k}:{n}"), t, v));
+                            }
+                        }
+                    }
+                }
+                for _ in part.len()..n_vals {
+                    p.skip().map_err(bad)?;
+                }
+            }
+            if !ok {
+                let v = okcode_okdb::wire::decode(&bytes).map_err(bad)?;
+                okcode_okdb::envelope(0, v).map_err(crate::db::berr)?;
+            }
+        }
+        out.sort_by(|a, b| key_order(&a.0, &b.0));
+        Ok(out)
+    }
+
+    /// Replace the call rows of each file in `files` ((rel, rows, (hash, sig))) and drop those of `removed`, in ONE
+    /// commit: the files' packs, their `linkfiles` rows and the postings they change.
+    /// `fresh`: the table holds no rows for these files yet (a first build): their old packs are not read.
     pub fn calls_replace(&self, files: &[(String, Vec<Value>, (String, String))], removed: &[String], fresh: bool) -> Result<()> {
         self.calls_replace_owned(files.to_vec(), removed, fresh)
     }
 
     /// `calls_replace` taking the rows over (they are moved into the write, not copied).
     pub fn calls_replace_owned(&self, files: Vec<(String, Vec<Value>, (String, String))>, removed: &[String], fresh: bool) -> Result<()> {
+        use std::collections::BTreeMap;
         if files.is_empty() && removed.is_empty() {
             return Ok(());
         }
-        let rels: Vec<&String> = if fresh { Vec::new() } else { files.iter().map(|f| &f.0).chain(removed.iter()).collect() };
-        let stale_reqs: Vec<BatchCall> =
-            rels.iter().map(|rel| self.env_req("byIndex", by_index(CALLS, "file", self.file_key(rel), None))).collect();
-        let stale: Vec<Vec<Value>> = self
-            .db
-            .call_batch(false, stale_reqs)?
-            .into_iter()
-            .zip(rels.iter())
-            .map(|(r, rel)| {
-                r.map(|v| {
-                    v.as_array()
-                        .map(|hits| {
-                            hits.iter()
-                                .filter(|h| h.get("value").and_then(|x| x.get("file")) == Some(&self.file_key(rel)))
-                                .filter_map(|h| h.get("key").cloned())
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                })
-            })
-            .collect::<Result<_>>()?;
-        let rm = |ty: &str, key: Value| json!({ "action": "remove", "args": [ty, key] });
+        // the packs there are now (a file with no id has none), and the terms (with row positions) they posted
+        let old_keys: Vec<(usize, String)> = if fresh {
+            Vec::new()
+        } else {
+            files.iter().map(|f| f.0.as_str()).chain(removed.iter().map(String::as_str)).enumerate().filter_map(|(i, rel)| self.id_of(rel).map(|id| (i, fid36(id)))).collect()
+        };
+        let old_rows = self.packs_get(&old_keys.iter().map(|(_, k)| k.clone()).collect::<Vec<_>>())?;
+        let mut old_terms: HashMap<usize, BTreeMap<String, Vec<usize>>> = HashMap::new();
+        // the old packs' chunk counts
+        let mut had_pack: HashMap<usize, usize> = HashMap::new();
+        for ((i, _), rows) in old_keys.iter().zip(old_rows) {
+            if let Some(rows) = rows {
+                had_pack.insert(*i, rows.len().div_ceil(PACK_ROWS).max(1));
+                old_terms.insert(*i, Self::link_terms(&rows));
+            }
+        }
         let put = |ty: &str, key: Value, v: Value| -> Value {
             let mut m = Map::with_capacity(2);
             m.insert("action".into(), Value::String("put".into()));
             m.insert("args".into(), Value::Array(vec![Value::String(ty.into()), key, v]));
             Value::Object(m)
         };
-        let n_files = files.len();
-        let mut reqs: Vec<BatchCall> = Vec::with_capacity(n_files + removed.len());
-        for (i, (rel, rows, (hash, sig))) in files.into_iter().enumerate() {
-            let mut acts: Vec<Value> = stale.get(i).into_iter().flatten().map(|k| rm(CALLS, k.clone())).collect();
-            acts.reserve(rows.len() + 1);
-            // Where this file's import rows sit (they are written together): readers that want only
-            // imports get exactly those keys instead of every call row.
-            let imp: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| r.get("kind").and_then(Value::as_str) == Some("import")).map(|(i, _)| i).collect();
-            let k = self.key_prefix(&rel);
-            for (n, r) in rows.into_iter().enumerate() {
-                acts.push(put(CALLS, Value::String(format!("{k}:{n}")), self.enc_link(&rel, r)));
+        let rm = |ty: &str, key: Value| json!({ "action": "remove", "args": [ty, key] });
+        // term -> pack key -> its new positions (None: the file no longer carries the term)
+        let mut diff: HashMap<String, BTreeMap<String, Option<Vec<usize>>>> = HashMap::new();
+        let mut note = |k: &str, old: BTreeMap<String, Vec<usize>>, new: BTreeMap<String, Vec<usize>>| {
+            for (t, at) in &new {
+                if old.get(t) != Some(at) {
+                    diff.entry(t.clone()).or_default().insert(k.to_string(), Some(at.clone()));
+                }
             }
-            let mut lf = json!({ "hash": hash, "sig": sig });
-            if imp.first().zip(imp.last()).is_some_and(|(a, z)| z - a + 1 == imp.len()) || imp.is_empty() {
-                lf["imp"] = json!([imp.first().copied().unwrap_or(0), imp.len()]);
+            for t in old.keys().filter(|t| !new.contains_key(*t)) {
+                diff.entry(t.clone()).or_default().insert(k.to_string(), None);
+            }
+        };
+        let mut acts: Vec<Value> = Vec::new();
+        let n_files = files.len();
+        for (i, (rel, rows, (hash, sig))) in files.into_iter().enumerate() {
+            let lf = json!({ "hash": hash, "sig": sig });
+            let old = old_terms.remove(&i).unwrap_or_default();
+            let old_n = had_pack.get(&i).copied().unwrap_or(0);
+            if rows.is_empty() {
+                // (the table's own rows, `//sync` and `//mods`, have no pack)
+                if old_n > 0 {
+                    let k = self.key_prefix(&rel);
+                    note(&k, old, BTreeMap::new());
+                    acts.extend((0..old_n).map(|c| rm(LINKPACK, json!(format!("p:{k}:{c}")))));
+                }
+            } else {
+                let k = self.key_prefix(&rel);
+                let mut stored: Vec<Value> = rows.into_iter().map(|r| self.enc_link(&rel, r)).collect();
+                note(&k, old, Self::link_terms(&stored));
+                let mut c = 0;
+                while !stored.is_empty() {
+                    let rest = stored.split_off(stored.len().min(PACK_ROWS));
+                    acts.push(put(LINKPACK, Value::String(format!("p:{k}:{c}")), json!({ "rows": std::mem::replace(&mut stored, rest) })));
+                    c += 1;
+                }
+                acts.extend((c..old_n).map(|c| rm(LINKPACK, json!(format!("p:{k}:{c}")))));
             }
             acts.push(put(CALLFILES, json!(rel), lf));
-            reqs.push(self.env_req("commit", vec![Value::Array(acts)]));
         }
         for (j, rel) in removed.iter().enumerate() {
-            let mut acts: Vec<Value> = stale.get(n_files + j).into_iter().flatten().map(|k| rm(CALLS, k.clone())).collect();
+            let i = n_files + j;
+            if let Some(&old_n) = had_pack.get(&i) {
+                if let Some(id) = self.id_of(rel) {
+                    let k = fid36(id);
+                    note(&k, old_terms.remove(&i).unwrap_or_default(), BTreeMap::new());
+                    acts.extend((0..old_n).map(|c| rm(LINKPACK, json!(format!("p:{k}:{c}")))));
+                }
+            }
             acts.push(rm(CALLFILES, json!(rel)));
             if !self.has_row(FILES, rel) {
                 acts.extend(self.id_removals(&[rel]));
             }
-            reqs.push(self.env_req("commit", vec![Value::Array(acts)]));
         }
-        for r in self.db.call_batch(false, reqs)? {
+        // the postings the replace changes: read, changed, written (an empty one removed)
+        let terms: Vec<String> = diff.keys().cloned().collect();
+        let cur = self.postings_get(&terms)?;
+        for t in terms {
+            let changes = diff.remove(&t).unwrap_or_default();
+            let mut post: BTreeMap<String, Vec<usize>> = cur.get(&t).map(|v| v.iter().cloned().collect()).unwrap_or_default();
+            let before = post.len();
+            for (k, at) in changes {
+                match at {
+                    Some(at) => {
+                        post.insert(k, at);
+                    }
+                    None => {
+                        post.remove(&k);
+                    }
+                }
+            }
+            if post.is_empty() {
+                if before > 0 {
+                    acts.push(rm(LINKREV, json!(t)));
+                }
+            } else {
+                acts.push(put(LINKREV, json!(t), json!({ "f": Self::posting_text(post) })));
+            }
+        }
+        for r in self.db.call_batch(false, vec![self.env_req("commit", vec![Value::Array(acts)])])? {
             r?;
         }
         Ok(())
     }
 
-    /// The `calls` rows whose `field` (an indexed one: target, file, name) equals `value` exactly, at
-    /// most `limit` (None = all). (rows, whether the limit cut them).
+    /// The rows of the packs `keys` for which `keep(stored row)` holds, with their stored target, decoded (`dec_row`),
+    /// in the order of their old keys `<id36>:<n>` as okdb ordered them (keys compare by length, then bytes).
+    fn pack_rows_where(&self, keys: &[String], keep: &dyn Fn(&Value) -> bool) -> Result<Vec<(String, Value, Value)>> {
+        let mut out: Vec<(String, Value, Value)> = Vec::new();
+        for (k, rows) in keys.iter().zip(self.packs_get(keys)?) {
+            let Some(rows) = rows else { continue };
+            for (n, r) in rows.into_iter().enumerate().filter(|(_, r)| keep(r)) {
+                let t = r.get("target").cloned().unwrap_or(Value::Null);
+                if let Some(v) = self.dec_row(r) {
+                    out.push((format!("{k}:{n}"), t, v));
+                }
+            }
+        }
+        out.sort_by(|a, b| key_order(&a.0, &b.0));
+        Ok(out)
+    }
+
+    /// The link rows whose `field` (target, file or name) equals `value` exactly, at most `limit` (None = all), in the
+    /// order of the old index (files by key, rows by key). (rows, whether the limit cut them).
     pub fn calls_where(&self, field: &str, value: &str, limit: Option<usize>) -> Result<(Vec<Value>, bool)> {
-        let key = match field {
+        let want = match field {
             "file" => self.file_key(value),
             "target" => self.enc_target(value),
             _ => json!(value),
         };
-        let hits = self.env_call("byIndex", by_index(CALLS, field, key, limit.map(|n| n + 1)))?;
-        let mut rows: Vec<Value> = match hits {
-            Value::Array(a) => a
-                .into_iter()
-                .filter_map(|mut h| h.get_mut("value").map(Value::take))
-                .filter_map(|v| self.dec_row(v))
-                .filter(|v| v.get(field).and_then(Value::as_str) == Some(value))
-                .collect(),
+        let got: Vec<(String, Value, Value)> = match field {
+            "file" => self.pack_rows_where(&self.id_of(value).map(fid36).into_iter().collect::<Vec<_>>(), &|_| true)?,
+            // a file's own `\n:<rel>` row: in its pack only (`\c:` names are PHP class keys as well as `\c:<rel>`: posted)
+            "name" if value.starts_with("\\n:") => self.pack_rows_where(&self.id_of(&value[3..]).map(fid36).into_iter().collect::<Vec<_>>(), &|r| r.get("name") == Some(&want))?,
+            "name" => self.pack_rows_at(&Self::first_of(self.postings_get(&[format!("n:{value}")])?.into_values().next().unwrap_or_default(), limit))?,
+            "target" => match Self::target_term(&want) {
+                Some(t) => self.pack_rows_at(&Self::first_of(self.postings_get(&[t])?.into_values().next().unwrap_or_default(), limit))?,
+                None => Vec::new(),
+            },
             _ => Vec::new(),
         };
+        let mut rows: Vec<Value> = got.into_iter().map(|(_, _, v)| v).filter(|v| v.get(field).and_then(Value::as_str) == Some(value)).collect();
         let cut = limit.is_some_and(|n| rows.len() > n);
         if let Some(n) = limit {
             rows.truncate(n);
@@ -2302,24 +2589,74 @@ impl Store {
         Ok((rows, cut))
     }
 
-    /// `calls_where` with a key PREFIX (e.g. every target inside one file: `rel#`), as an index range (okdb's
-    /// `prefix` option matches whole leading values, not string prefixes). All rows.
+    /// A posting cut to its first `limit + 1` rows in the old index's order (None: whole): only those are read.
+    fn first_of(post: Vec<(String, Vec<usize>)>, limit: Option<usize>) -> Vec<(String, Vec<usize>)> {
+        let Some(n) = limit else { return post };
+        let mut keys: Vec<(String, String, usize)> = post.into_iter().flat_map(|(k, at)| at.into_iter().map(move |i| (format!("{k}:{i}"), k.clone(), i))).collect();
+        keys.sort_by(|a, b| key_order(&a.0, &b.0));
+        keys.truncate(n + 1);
+        let mut by: std::collections::BTreeMap<String, Vec<usize>> = std::collections::BTreeMap::new();
+        for (_, k, i) in keys {
+            by.entry(k).or_default().push(i);
+        }
+        by.into_iter().collect()
+    }
+
+    /// `calls_where("target", t, None)` for each of `targets` at once (one posting read group, one pack read):
+    /// target -> its rows.
+    pub fn calls_into_many(&self, targets: &[String]) -> Result<HashMap<String, Vec<Value>>> {
+        let mut out: HashMap<String, Vec<Value>> = HashMap::new();
+        let mut term_of: HashMap<String, String> = HashMap::new(); // posting term -> target
+        for t in targets {
+            out.entry(t.clone()).or_default();
+            if let Some(term) = Self::target_term(&self.enc_target(t)) {
+                term_of.insert(term, t.clone());
+            }
+        }
+        let terms: Vec<String> = term_of.keys().cloned().collect();
+        let mut sel: std::collections::BTreeMap<String, std::collections::BTreeSet<usize>> = std::collections::BTreeMap::new();
+        for (_, post) in self.postings_get(&terms)? {
+            for (k, at) in post {
+                sel.entry(k).or_default().extend(at);
+            }
+        }
+        let sel: Vec<(String, Vec<usize>)> = sel.into_iter().map(|(k, at)| (k, at.into_iter().collect())).collect();
+        // (in the old order already: per target it stays so)
+        for (_, stored, v) in self.pack_rows_at(&sel)? {
+            let Some(t) = Self::target_term(&stored).and_then(|term| term_of.get(&term)) else { continue };
+            if v.get("target").and_then(Value::as_str) == Some(t.as_str()) {
+                out.entry(t.clone()).or_default().push(v);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `calls_where` with a PREFIX of the target (every target inside one file: `rel#`). All rows, ordered by target
+    /// then file and row (the old index's order).
     pub fn calls_where_prefix(&self, field: &str, prefix: &str) -> Result<(Vec<Value>, bool)> {
+        if field != "target" {
+            return Ok((Vec::new(), false));
+        }
         // `rel#` (every target inside a file) is `<id36>#` as stored.
-        let enc = match (field, prefix.strip_suffix('#')) {
-            ("target", Some(r)) if self.id_of(r).is_some() => format!("{}#", fid36(self.id_of(r).unwrap_or(0))),
+        let enc = match prefix.strip_suffix('#') {
+            Some(r) if self.id_of(r).is_some() => format!("{}#", fid36(self.id_of(r).unwrap_or(0))),
             _ => prefix.to_string(),
         };
-        let hits = self.env_call("byIndex", vec![json!(CALLS), json!([field]), json!({ "start": [enc], "end": [format!("{enc}\u{10FFFF}")], "inclusiveEnd": true })])?;
-        let rows: Vec<Value> = match hits {
-            Value::Array(a) => a
-                .into_iter()
-                .filter_map(|mut h| h.get_mut("value").map(Value::take))
-                .filter_map(|v| self.dec_row(v))
-                .filter(|v| v.get(field).and_then(Value::as_str).is_some_and(|x| x.starts_with(prefix)))
-                .collect(),
-            _ => Vec::new(),
-        };
+        let lo = format!("ts:{enc}");
+        let hi = format!("ts:{enc}\u{10FFFF}");
+        // every posting in the range, united per pack
+        let mut sel: std::collections::BTreeMap<String, std::collections::BTreeSet<usize>> = std::collections::BTreeMap::new();
+        let page = self.env_call("getRange", vec![json!(LINKREV), json!({ "start": lo, "end": hi, "inclusiveEnd": true })])?;
+        for e in page.as_array().into_iter().flatten() {
+            for (k, at) in e.get("value").map(Self::posting_of).unwrap_or_default() {
+                sel.entry(k).or_default().extend(at);
+            }
+        }
+        let sel: Vec<(String, Vec<usize>)> = sel.into_iter().map(|(k, at)| (k, at.into_iter().collect())).collect();
+        let mut got = self.pack_rows_at(&sel)?;
+        // the old index's order: by the target as stored, then the old key (both compare by length, then bytes)
+        got.sort_by(|a, b| key_order(a.1.as_str().unwrap_or(""), b.1.as_str().unwrap_or("")).then_with(|| key_order(&a.0, &b.0)));
+        let rows = got.into_iter().map(|x| x.2).filter(|v| v.get(field).and_then(Value::as_str).is_some_and(|x| x.starts_with(prefix))).collect();
         Ok((rows, false))
     }
 
@@ -2365,59 +2702,32 @@ impl Store {
         Ok(out)
     }
 
-    /// Only the `import` rows of each of `rels`: by the key range its linkfiles row records, else (a
-    /// file written before that was recorded) from all its rows.
+    /// Only the `import` rows of each of `rels`, in row order (a file without a pack: no rows).
     pub fn import_rows_of(&self, rels: &[String]) -> Result<HashMap<String, Vec<Value>>> {
         let mut out: HashMap<String, Vec<Value>> = HashMap::new();
-        let mut legacy: Vec<String> = Vec::new();
-        for chunk in rels.chunks(256) {
-            let reqs: Vec<BatchCall> = chunk.iter().map(|r| self.env_req("get", vec![json!(CALLFILES), json!(r)])).collect();
-            let mut keyed: Vec<(String, String)> = Vec::new(); // (rel, row key)
-            for (rel, got) in chunk.iter().zip(self.db.call_batch(false, reqs)?) {
-                let range = got.ok().and_then(|v| v.get("imp").and_then(Value::as_array).cloned());
-                match range {
-                    Some(r) if r.len() == 2 => {
-                        let (a, n) = (r[0].as_u64().unwrap_or(0), r[1].as_u64().unwrap_or(0));
-                        out.entry(rel.clone()).or_default();
-                        let k = self.key_prefix(rel);
-                        keyed.extend((a..a + n).map(|i| (rel.clone(), format!("{k}:{i}"))));
-                    }
-                    _ => legacy.push(rel.clone()),
-                }
-            }
-            for part in keyed.chunks(512) {
-                let reqs: Vec<BatchCall> = part.iter().map(|(_, k)| self.env_req("get", vec![json!(CALLS), json!(k)])).collect();
-                for ((rel, _), got) in part.iter().zip(self.db.call_batch(false, reqs)?) {
-                    if let Some(v) = got.ok().filter(|v| !v.is_null()).and_then(|v| self.dec_row(v)) {
-                        out.entry(rel.clone()).or_default().push(v);
-                    }
-                }
-            }
-        }
-        if !legacy.is_empty() {
-            for (rel, rows) in self.links_of_files(&legacy)? {
-                out.insert(rel, rows.into_iter().filter(|r| r.get("kind").and_then(Value::as_str) == Some("import")).collect());
-            }
+        let keyed: Vec<(&String, String)> = rels.iter().filter_map(|r| self.id_of(r).map(|id| (r, fid36(id)))).collect();
+        let keys: Vec<String> = keyed.iter().map(|(_, k)| k.clone()).collect();
+        for ((rel, _), rows) in keyed.iter().zip(self.packs_get(&keys)?) {
+            let Some(rows) = rows else { continue };
+            out.insert((*rel).clone(), rows.into_iter().filter(|r| r.get("kind").and_then(Value::as_str) == Some("import")).filter_map(|r| self.dec_row(r)).collect());
         }
         Ok(out)
     }
 
-    /// Every link row of each of `rels` (the `file` index), in batches.
+    /// Every link row of each of `rels`, in row order (the order of their old keys).
     pub fn links_of_files(&self, rels: &[String]) -> Result<HashMap<String, Vec<Value>>> {
         let mut out: HashMap<String, Vec<Value>> = HashMap::new();
-        for chunk in rels.chunks(256) {
-            let reqs: Vec<BatchCall> =
-                chunk.iter().map(|r| self.env_req("byIndex", by_index(CALLS, "file", self.file_key(r), None))).collect();
-            for (rel, got) in chunk.iter().zip(self.db.call_batch(false, reqs)?) {
-                let Ok(Value::Array(hits)) = got else { continue };
-                let rows: Vec<Value> = hits
-                    .into_iter()
-                    .filter_map(|mut h| h.get_mut("value").map(Value::take))
-                    .filter(|v| v.get("file") == Some(&self.file_key(rel)))
-                    .filter_map(|v| self.dec_row(v))
-                    .collect();
-                out.insert(rel.clone(), rows);
+        let keyed: Vec<(&String, String)> = rels.iter().filter_map(|r| self.id_of(r).map(|id| (r, fid36(id)))).collect();
+        let keys: Vec<String> = keyed.iter().map(|(_, k)| k.clone()).collect();
+        let got = self.pack_rows_where(&keys, &|_| true)?;
+        let by_key: HashMap<&str, &String> = keyed.iter().map(|(r, k)| (k.as_str(), *r)).collect();
+        for (k, _, v) in got {
+            if let Some(rel) = by_key.get(k.as_str()) {
+                out.entry((*rel).clone()).or_default().push(v);
             }
+        }
+        for (rel, _) in &keyed {
+            out.entry((*rel).clone()).or_default();
         }
         Ok(out)
     }

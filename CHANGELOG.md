@@ -10,6 +10,12 @@ created outside okcode are seen without a sync, and the first call-graph query a
 - Requires `@kedem/okdb` ^3.4.0 (was ^3.3.1): its builds park (`buildParks`), so the trigram index, the deferred
   full-text builds and `containsQuery` are on by default. The whole suite passes on the published 3.4.0 (licence tests
   skip there: the published bundle trusts only the vendor key; two 3-profile tests skip on its free-tier pipeline limit).
+- The call graph is stored packed (store format 4): one pack per file (`linkpack` `p:<id36>:<c>`, 16 rows per chunk)
+  and reverse postings (`tf:` / `ts:` / `n:` -> `"<id36>:<row>,…"`) diffed on every replace, in one okdb type with no
+  okdb index (was `links` + 3 indexes). django: the call-graph build writes 2.8 s instead of 3.2 s, the store is 186 MB
+  instead of 224 MB; callers / importers of the hottest django and WordPress targets answer within ~10–50 ms of before
+  (a postings read, then only the chunks holding the rows). A format-3 store relinks, nothing else is rebuilt.
+- callers: the three tiers read each target's rows once, and a wave of targets at once.
 - grep narrows with okdb's trigram index over file content (`tri`) when okdb supports it and parks its builds
   (`capabilities().buildParks`; an older okdb, including 3.3.1: the previous word-index / scan path, unchanged).
 - Upgrade cost: an existing workspace builds `tri` ONCE, in the background, after the first open. The open does not

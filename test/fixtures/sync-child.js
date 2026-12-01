@@ -29,7 +29,9 @@ const { localFs } = require('../../lib/access');
         const m = /^([0-9a-z]+)#(.*)$/s.exec(t);
         return m && ids[parseInt(m[1], 36)] ? `${ids[parseInt(m[1], 36)]}#${m[2]}` : t;
     };
-    for (const { value } of e.getRange('links')) {
+    const links = [];
+    for (const { value } of e.getRange('linkpack')) links.push(...(value.rows || []));
+    for (const value of links) {
         const v = { ...value, file: ids[value.file] ?? value.file };
         if (typeof v.target === 'string') v.target = name(v.target);
         else if (typeof v.target === 'number') v.target = ids[v.target] ?? v.target;

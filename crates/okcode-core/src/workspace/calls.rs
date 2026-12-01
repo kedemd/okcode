@@ -1036,6 +1036,8 @@ pub(crate) fn walk_callers(store: &crate::store::Store, seeds: &[(String, String
     // what the next tier starts from: everything the surer ones reached, nearest first
     let mut from: Vec<(String, String, usize)> = seeds.iter().map(|(k, n)| (k.clone(), n.clone(), 0)).collect();
     let mut tiers: Vec<Tier> = Vec::new();
+    // the rows into each target, read once for the three tiers (this walk only: nothing outlives it)
+    let mut into: HashMap<String, Vec<Value>> = HashMap::new();
     for tier in 0..3usize {
         let mut t = Tier::default();
         if tier < 2 || include_ambiguous {
@@ -1047,9 +1049,24 @@ pub(crate) fn walk_callers(store: &crate::store::Store, seeds: &[(String, String
             }
             for depth in 1..=max_depth {
                 let mut next: Vec<(String, String, bool)> = Vec::new();
+                // the rows into the whole wave, read at once
+                let mut want: Vec<String> = waves[depth - 1].iter().map(|w| w.0.clone()).filter(|k| !into.contains_key(k)).collect();
+                want.sort();
+                want.dedup();
+                if !want.is_empty() {
+                    into.extend(store.calls_into_many(&want)?);
+                }
                 for (key, name, own) in std::mem::take(&mut waves[depth - 1]) {
                     let path = key.split_once('#').map_or("", |x| x.1).to_string();
-                    let mut rows = expand_calls(store.calls_where("target", &key, None)?.0);
+                    let got = match into.get(&key) {
+                        Some(r) => r.clone(),
+                        None => {
+                            let r = store.calls_where("target", &key, None)?.0;
+                            into.insert(key.clone(), r.clone());
+                            r
+                        }
+                    };
+                    let mut rows = expand_calls(got);
                     // a surer caller only brings what its own tier could not follow
                     rows.retain(|r| match r["status"].as_str() {
                         Some("resolved") => own || tier == 0,

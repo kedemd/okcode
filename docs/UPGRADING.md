@@ -32,6 +32,11 @@ changes the shape of `callers`, and the CLI is the native binary (some error tex
   link table now records whether its last sync finished, and a store written by an older okcode has no such record.
   On vscode under load that took about 143 s; later queries relink only what changed, and a refresh or an edit relinks
   in the background once a call-graph question was asked.
+- **The link table is stored packed** (store format 4): per file one pack of its link rows plus reverse postings, instead
+  of one row per link with three okdb indexes. A store of a 2.0 pre-release (format 3) drops just its link table at the
+  first open and relinks it; files, symbols and the full-text indexes stay. An okcode 1.x opening a format-4 store sees
+  an unknown format and rebuilds that store from scratch (as on any earlier format change): don't share one store
+  between 1.x and 2.0.
 - **`OKCODE_BUSY`**: a call-graph question (callers, callees, impact, importers, refs, …) while another process relinks
   the same store waits up to 10 s, then rejects with `OKCODE_BUSY` (naming that process). Retry it.
 - **grep's trigram index** needs an okdb whose builds park (`capabilities().buildParks`; 3.3.1 does not: grep works as

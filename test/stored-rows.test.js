@@ -20,7 +20,7 @@ const FILES = {
     'README.md': '# Fixture\n\nSee `app` in src/app.ts and [core](pkg/core.py).\n',
     'data.bin': Buffer.from([0, 1, 2, 3, 255]),
 };
-const TYPES = ['files', 'symbols', 'links', 'linkfiles', 'fileids', 'filedeps', 'filerefs'];
+const TYPES = ['files', 'symbols', 'linkpack', 'linkfiles', 'fileids', 'filedeps', 'filerefs'];
 const tmp = [];
 after(() => { for (const d of tmp) fs.rmSync(d, { recursive: true, force: true }); });
 

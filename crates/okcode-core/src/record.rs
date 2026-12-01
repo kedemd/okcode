@@ -444,6 +444,10 @@ impl Json {
         }
         self.object().remove(k)
     }
+    /// The text itself (None: the empty default).
+    pub fn text(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
     pub fn bytes(&self) -> usize {
         self.0.as_deref().map_or(0, str::len)
     }

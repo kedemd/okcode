@@ -31,6 +31,7 @@
 use super::docs_links::{self, is_doc};
 use super::lookup::owner_of;
 use super::php_calls::{self, is_php, UNIQUE};
+use super::refs::{self, Ref};
 use super::Workspace;
 use crate::error::{Error, Result};
 use crate::record::{FileRecord, Sym};
@@ -178,42 +179,31 @@ struct Binds {
     php: HashMap<(String, i64), String>,
 }
 
-/// The `references` field of this chunk's records, read once for the passes that each need it. Keyed by the record's
-/// extra text: a record replaced meanwhile (a re-ingest between two index locks) is read again.
-#[derive(Default)]
-struct FreshRefs(HashMap<String, (crate::record::Json, Option<Value>)>);
-
-impl FreshRefs {
-    /// `f.extra_get("references")`
-    fn get(&mut self, rel: &str, f: &FileRecord) -> Option<&Value> {
-        let hit = self.0.get(rel).is_some_and(|(t, _)| t.same(&f.extra));
-        if !hit {
-            self.0.insert(rel.to_string(), (f.extra.clone(), f.extra_get("references")));
-        }
-        self.0.get(rel).and_then(|(_, v)| v.as_ref())
-    }
-    /// `f.extra_get("references")`, taken over (the last pass that needs it)
-    fn take(&mut self, rel: &str, f: &FileRecord) -> Option<Value> {
-        match self.0.remove(rel) {
-            Some((t, v)) if t.same(&f.extra) => v,
-            _ => f.extra_get("references"),
-        }
+/// The `references` of one chunk file: the record's own when it carries them (read again when the record was
+/// replaced since `text` was taken: a re-ingest between two index locks), else the stored ones.
+fn chunk_refs<'a>(f: Option<&'a FileRecord>, text: Option<&crate::record::Json>, parsed: Option<&'a refs::Field<'a>>, stored: Option<&'a [Ref<'a>]>) -> std::borrow::Cow<'a, [Ref<'a>]> {
+    use std::borrow::Cow;
+    let stored = Cow::Borrowed(stored.unwrap_or(&[]));
+    let Some(f) = f else { return stored };
+    match (text, parsed) {
+        (Some(t), Some(p)) if t.same(&f.extra) => p.as_list().map_or(stored, Cow::Borrowed),
+        _ => refs::of_extra(&f.extra).list().map_or(stored, Cow::Owned),
     }
 }
 
 /// A `bind` reference that is an extractor's proven fact, not a local's class: its `of` without the `=`.
-fn fact_of(r: &Value) -> Option<&str> {
-    if r.get("kind").and_then(Value::as_str) != Some("bind") {
+fn fact_of<'r>(r: &'r Ref) -> Option<&'r str> {
+    if r.kind() != Some("bind") {
         return None;
     }
-    r.get("of").and_then(Value::as_str)?.strip_prefix('=')
+    r.of()?.strip_prefix('=')
 }
 
 /// The functions a file certainly exports, by exported name (one name exported twice is none).
-fn exports_in(refs: &[Value]) -> HashMap<String, String> {
+fn exports_in(refs: &[Ref]) -> HashMap<String, String> {
     let mut out: HashMap<String, Option<String>> = HashMap::new();
     for r in refs {
-        if let (Some(x), Some(n)) = (fact_of(r).and_then(|f| f.strip_prefix("export:")), r.get("name").and_then(Value::as_str)) {
+        if let (Some(x), Some(n)) = (fact_of(r).and_then(|f| f.strip_prefix("export:")), r.name()) {
             out.entry(x.to_string()).and_modify(|e| *e = None).or_insert(Some(n.to_string()));
         }
     }
@@ -503,10 +493,10 @@ impl<'a> Ctx<'a> {
 
     /// Every link row of one file, from its call sites and supertypes (`refs`: the record's own when
     /// freshly parsed, else the stored ones).
-    fn rows_of(&self, f: &FileRecord, refs: Vec<Value>) -> Vec<Value> {
+    fn rows_of(&self, f: &FileRecord, refs: &[Ref]) -> Vec<Value> {
         let mut binds = Binds::default();
-        for r in refs.iter().filter(|r| r.get("kind").and_then(Value::as_str) == Some("bind")) {
-            let (Some(n), Some(l), Some(of)) = (r.get("name").and_then(Value::as_str), r.get("line").and_then(Value::as_i64), r.get("of").and_then(Value::as_str)) else { continue };
+        for r in refs.iter().filter(|r| r.kind() == Some("bind")) {
+            let (Some(n), Some(l), Some(of)) = (r.name(), r.line, r.of()) else { continue };
             match of.strip_prefix('=') {
                 None => binds.locals.entry(n.to_string()).or_default().push((l, of.to_string())),
                 Some(x) => {
@@ -516,7 +506,7 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
-        let last = refs.iter().filter_map(|r| r.get("line").and_then(Value::as_i64)).max().unwrap_or(0).min(10_000_000);
+        let last = refs.iter().filter_map(|r| r.line).max().unwrap_or(0).min(10_000_000);
         let owners = Owners::new(f, last);
         // edges by specifier, for the value references
         let mut by_from: HashMap<&str, Vec<&Edge>> = HashMap::new();
@@ -527,18 +517,18 @@ impl<'a> Ctx<'a> {
         // that calls the same thing many times is one row (sites = lines.len()). An `extends` row's
         // caller is the subtype.
         type Key = (&'static str, Option<String>, String, Option<String>, &'static str, &'static str, Option<String>);
-        let php = (f.lang == "php").then(|| php_calls::File::new(&f.rel, &refs, self.php, self.edges));
+        let php = (f.lang == "php").then(|| php_calls::File::new(&f.rel, refs, self.php, self.edges));
         let mut groups: indexmap::IndexMap<Key, Vec<i64>> = indexmap::IndexMap::new();
-        for r in &refs {
+        for r in refs {
             let fact = fact_of(r);
-            let kind = match r.get("kind").and_then(Value::as_str) {
+            let kind = match r.kind() {
                 None | Some("call") => "call",
                 Some("bind") if fact.is_some_and(|x| !["new:", "export:", "in:", "q:", "php:"].iter().any(|p| x.starts_with(p))) => "value",
                 Some("extends") => "extends",
                 Some(_) => continue,
             };
-            let (Some(name), Some(line)) = (r.get("name").and_then(Value::as_str), r.get("line").and_then(Value::as_i64)) else { continue };
-            let recv = r.get("recv").and_then(Value::as_str);
+            let (Some(name), Some(line)) = (r.name(), r.line) else { continue };
+            let recv = r.recv();
             if kind == "value" {
                 let fact = fact.unwrap_or("");
                 let got = match &php {
@@ -553,10 +543,10 @@ impl<'a> Ctx<'a> {
             }
             let (status, via, target, caller) = if kind == "extends" {
                 let (st, via, t) = match &php {
-                    Some(p) => p.supertype(name, r.get("of").and_then(Value::as_str).unwrap_or("")),
+                    Some(p) => p.supertype(name, r.of().unwrap_or("")),
                     None => self.resolve_type(f, name, recv),
                 };
-                (st, via, t, r.get("of").and_then(Value::as_str).map(|of| subtype_path(f, of, line)))
+                (st, via, t, r.of().map(|of| subtype_path(f, of, line)))
             } else {
                 let owner = owners.of(f, line);
                 let ((st, via, t), known) = match &php {
@@ -1499,15 +1489,23 @@ impl Workspace {
         };
         let mut php_tables: Vec<(String, std::collections::BTreeMap<String, Vec<String>>)> = Vec::new();
         for chunk in php_dirty.chunks(SYNC_CHUNK) {
-            let fresh: HashMap<String, Vec<Value>> = {
+            let texts: Vec<(&String, crate::record::Json)> = {
                 let ix = self.read_ix();
-                chunk.iter().filter_map(|r| match ix.files.get(r)?.extra_get("references") { Some(Value::Array(a)) => Some((r.clone(), a)), _ => None }).collect()
+                chunk.iter().filter_map(|r| Some((r, ix.files.get(r)?.extra.clone()))).collect()
             };
-            let need: Vec<String> = chunk.iter().filter(|r| !fresh.contains_key(*r)).cloned().collect();
-            let mut got = store.references_of(&need)?;
-            got.extend(fresh);
+            let fresh: HashMap<&str, Vec<Ref>> = texts.iter().filter_map(|(r, t)| Some((r.as_str(), refs::of_extra(t).list()?))).collect();
+            let need: Vec<String> = chunk.iter().filter(|r| !fresh.contains_key(r.as_str())).cloned().collect();
+            let got = store.references_of(&need)?;
             for rel in chunk {
-                let t = php_calls::Table::of(rel, got.get(rel).map(Vec::as_slice).unwrap_or(&[]));
+                let stored;
+                let refs = match fresh.get(rel.as_str()) {
+                    Some(l) => l.as_slice(),
+                    None => {
+                        stored = got.get(rel).map(|v| refs::of_values(v)).unwrap_or_default();
+                        stored.as_slice()
+                    }
+                };
+                let t = php_calls::Table::of(rel, refs);
                 php.add(&t);
                 if !done.is_empty() {
                     php_tables.push((rel.clone(), t.content()));
@@ -1876,13 +1874,16 @@ impl Workspace {
             }
             lap();
             // Call sites: a freshly parsed record carries its own; the rest are read from the store.
-            let mut fresh_refs = FreshRefs::default();
-            let need: Vec<String> = {
+            // (each record's extra text, kept so the references read from it stay borrowed from it)
+            let fresh_texts: HashMap<String, crate::record::Json> = {
                 let ix = self.read_ix();
-                chunk.iter().filter(|r| ix.files.get(*r).is_some_and(|f| fresh_refs.get(r, f).is_none())).cloned().collect()
+                chunk.iter().filter_map(|r| Some((r.clone(), ix.files.get(r)?.extra.clone()))).collect()
             };
+            let fresh_refs: HashMap<&str, refs::Field> = fresh_texts.iter().map(|(r, t)| (r.as_str(), refs::of_extra(t))).collect();
+            let need: Vec<String> = chunk.iter().filter(|r| fresh_refs.get(r.as_str()).is_some_and(|x| *x == refs::Field::Absent)).cloned().collect();
             let need: Vec<String> = need.into_iter().filter(|r| !is_doc(r)).collect();
-            let mut stored = store.references_of(&need)?;
+            let stored_values = store.references_of(&need)?;
+            let stored: HashMap<&str, Vec<Ref>> = stored_values.iter().map(|(r, v)| (r.as_str(), refs::of_values(v))).collect();
             self.ensure_file_deps(chunk)?;
             // the import targets these files resolve to need their imports too (one re-export hop)
             {
@@ -1950,11 +1951,7 @@ impl Workspace {
                 // Where this chunk's value references come from: those files' proven exports.
                 let mut from: HashSet<String> = HashSet::new();
                 for rel in chunk {
-                    let fresh = ix.files.get(rel).and_then(|f| fresh_refs.get(rel, f));
-                    let refs = match fresh {
-                        Some(Value::Array(a)) => a.as_slice(),
-                        _ => stored.get(rel).map(Vec::as_slice).unwrap_or(&[]),
-                    };
+                    let refs = chunk_refs(ix.files.get(rel), fresh_texts.get(rel), fresh_refs.get(rel.as_str()), stored.get(rel.as_str()).map(Vec::as_slice));
                     let mods: HashSet<&str> = refs.iter().filter_map(fact_of).filter_map(|x| x.strip_prefix("mod:").or_else(|| x.strip_prefix("use:")?.split_once(':').map(|p| p.1))).collect();
                     if mods.is_empty() {
                         continue;
@@ -1963,17 +1960,17 @@ impl Workspace {
                 }
                 let mut unread: Vec<String> = Vec::new();
                 for t in from {
-                    match ix.files.get(&t).and_then(|f| f.extra_get("references")) {
-                        Some(Value::Array(a)) => {
+                    match ix.files.get(&t).and_then(|f| refs::of_extra(&f.extra).list()) {
+                        Some(a) => {
                             exports.insert(t, exports_in(&a));
                         }
-                        _ => unread.push(t),
+                        None => unread.push(t),
                     }
                 }
                 drop(ix);
                 let got = store.references_of(&unread)?;
                 for t in unread {
-                    let e = got.get(&t).map(|a| exports_in(a)).unwrap_or_default();
+                    let e = got.get(&t).map(|a| exports_in(&refs::of_values(a))).unwrap_or_default();
                     exports.insert(t, e);
                 }
                 self.ensure_file_symbols(&need)?;
@@ -1984,11 +1981,8 @@ impl Workspace {
                     .filter(|rel| !is_doc(rel))
                     .filter_map(|rel| {
                         let f = ix.files.get(rel)?;
-                        let refs = match fresh_refs.take(rel, f) {
-                            Some(Value::Array(a)) => a,
-                            _ => stored.remove(rel).unwrap_or_default(),
-                        };
-                        let mut rows = ctx.rows_of(f, refs);
+                        let refs = chunk_refs(Some(f), fresh_texts.get(rel), fresh_refs.get(rel.as_str()), stored.get(rel.as_str()).map(Vec::as_slice));
+                        let mut rows = ctx.rows_of(f, &refs);
                         rows.extend(import_rows(rel, edges.get(rel).map(Vec::as_slice).unwrap_or(&[])));
                         rows.extend(want_rows(rel, probe_cache.get(rel).map(Vec::as_slice).unwrap_or(&[])));
                         if let Some(t) = cfg_texts.get(rel.as_str()) {
@@ -2511,15 +2505,15 @@ mod tests {
         let mut edges = EdgeIndex::new(EdgeAccess(std::sync::Arc::new(access)));
         let rows: Vec<_> = ix.values().map(crate::workspace::graph::file_row).collect();
         edges.ensure(&rows, 1);
-        let exports: HashMap<String, HashMap<String, String>> = ix.values().map(|f| (f.rel.clone(), exports_in(&refs_in(f)))).collect();
+        let exports: HashMap<String, HashMap<String, String>> = ix.values().map(|f| (f.rel.clone(), exports_in(&refs::of_values(&refs_in(f))))).collect();
         let mut php = php_calls::Defs::default();
         for f in ix.values().filter(|f| f.lang == "php") {
-            php.add(&php_calls::Table::of(&f.rel, &refs_in(f)));
+            php.add(&php_calls::Table::of(&f.rel, &refs::of_values(&refs_in(f))));
         }
         let ctx = Ctx { files: &ix, edges: &edges, defined: None, exports: &exports, index: Default::default(), php: &php };
         let mut out = Vec::new();
         for f in ix.values() {
-            for r in expand_all(ctx.rows_of(f, refs_in(f))).into_iter().filter(|r| r["kind"] == kind) {
+            for r in expand_all(ctx.rows_of(f, &refs::of_values(&refs_in(f)))).into_iter().filter(|r| r["kind"] == kind) {
                 let to = r["target"].as_str().map_or_else(|| format!("({})", r["status"].as_str().unwrap_or("")), String::from);
                 let v = r["via"].as_str().unwrap_or("");
                 assert_eq!(r["status"] == UNIQUE, r["target"].is_string() && v.starts_with(UNIQUE), "{r}");
@@ -3099,9 +3093,10 @@ mod tests {
                         let mut php = php_calls::Defs::default();
                         let r = refs.clone();
                         let t = std::time::Instant::now();
+                        let r = refs::of_values(&r);
                         php.add(&php_calls::Table::of("a.x", &r));
                         let ctx = Ctx { files: &ix, edges: &edges, defined: None, exports: &exports, index: Default::default(), php: &php };
-                        let rows = ctx.rows_of(&ix["a.x"], r);
+                        let rows = ctx.rows_of(&ix["a.x"], &r);
                         assert!(rows.iter().filter(|r| r["status"] == "resolved").count() >= 3 * n);
                         t.elapsed().as_secs_f64()
                     })
@@ -3121,9 +3116,9 @@ mod tests {
                 (0..5)
                     .map(|_| {
                         let ctx = Ctx { files: &ix, edges: &edges, defined: None, exports: &exports, index: Default::default(), php: &php };
-                        let r = refs.clone();
+                        let r = refs::of_values(&refs);
                         let t = std::time::Instant::now();
-                        ctx.rows_of(&ix["a.x"], r);
+                        ctx.rows_of(&ix["a.x"], &r);
                         t.elapsed().as_secs_f64()
                     })
                     .fold(f64::MAX, f64::min)

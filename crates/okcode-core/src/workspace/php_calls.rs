@@ -14,6 +14,7 @@
 //! name is one index lookup. What a file's answers depended on is `phpdep` rows (`\d:` + the same key), except
 //! functions called by their plain name: those call rows carry the name themselves.
 use super::calls::{is_kind, Imports};
+use super::refs::Ref;
 use crate::error::Result;
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
@@ -106,8 +107,8 @@ pub(crate) struct Table {
 }
 
 impl Table {
-    pub fn of(file: &str, refs: &[Value]) -> Table {
-        let text = refs.iter().filter(|r| r["name"] == "php").filter_map(|r| r["of"].as_str()?.strip_prefix("=php:")).next();
+    pub fn of(file: &str, refs: &[Ref]) -> Table {
+        let text = refs.iter().filter(|r| r.name() == Some("php")).filter_map(|r| r.of()?.strip_prefix("=php:")).next();
         let v: Value = text.and_then(|t| serde_json::from_str(t).ok()).unwrap_or(json!({ "ns": "" }));
         let pairs = |k: &str| v[k].as_array().into_iter().flatten().filter_map(|p| Some((p[0].as_str()?.to_string(), p[1].as_str()?.to_string()))).collect();
         let mut raw = Vec::new();
@@ -242,7 +243,7 @@ pub(crate) struct File<'a> {
 const NONE: Answer = ("ambiguous", "name", None);
 
 impl<'a> File<'a> {
-    pub fn new(rel: &'a str, refs: &[Value], defs: &'a Defs<'a>, edges: &'a dyn Imports) -> File<'a> {
+    pub fn new(rel: &'a str, refs: &[Ref], defs: &'a Defs<'a>, edges: &'a dyn Imports) -> File<'a> {
         let t = Table::of(rel, refs);
         let (mut required, mut imported) = (HashSet::new(), HashSet::new());
         for e in edges.imports_of(rel).iter().filter(|e| !e.to.is_empty()) {
@@ -250,11 +251,11 @@ impl<'a> File<'a> {
         }
         let mut sites: HashMap<(String, String, i64), (usize, Vec<String>)> = HashMap::new();
         for r in refs {
-            let (Some(name), Some(line)) = (r["name"].as_str(), r["line"].as_i64()) else { continue };
-            match r["kind"].as_str() {
-                None | Some("call") => sites.entry((name.into(), r["recv"].as_str().unwrap_or("").into(), line)).or_default().0 += 1,
+            let (Some(name), Some(line)) = (r.name(), r.line) else { continue };
+            match r.kind() {
+                None | Some("call") => sites.entry((name.into(), r.recv().unwrap_or("").into(), line)).or_default().0 += 1,
                 Some("bind") => {
-                    let of = r["of"].as_str().unwrap_or("");
+                    let of = r.of().unwrap_or("");
                     if let Some(q) = of.strip_prefix("=q:") {
                         sites.entry((name.into(), String::new(), line)).or_default().1.push(q.to_string());
                     } else if let Some((recv, x)) = of.strip_prefix("=in:").and_then(|x| x.split_once(':')) {

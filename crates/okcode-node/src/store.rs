@@ -95,7 +95,7 @@ pub fn open_store(env: Env, db: &DbHandle, id: Value, access: &AccessHandle, opt
     let fts = if o["fts"].as_str() == Some("symbols") { FtsMode::Symbols } else { FtsMode::Full };
     let profiles = o["profiles"].as_array().cloned().unwrap_or_default();
     let log = log_bridge(&env, log)?;
-    crate::blocking::spawn(&env, OpenStore { db: db.host.clone(), access: access.access.clone(), opts: Some(StoreOptions { id, profiles, fts, log, defer_content: false }) })
+    crate::blocking::spawn(&env, OpenStore { db: db.host.clone(), access: access.access.clone(), opts: Some(StoreOptions { id, profiles, fts, log, defer_content: false, trigram: okcode_core::store::TriPolicy::from_options(&o) }) })
 }
 
 pub struct StoreCall {

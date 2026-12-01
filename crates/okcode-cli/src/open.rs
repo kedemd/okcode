@@ -189,6 +189,13 @@ pub fn open_ws(b: &Boot, a: &Args) -> Result<(Session, Opened), Exit> {
                 return Err(Exit::fail("--fts must be full or symbols".into()));
             }
         }
+        let trigram = match a.get("trigram").as_deref() {
+            None => Value::Null,
+            Some("auto") => json!("auto"),
+            Some("on") => json!(true),
+            Some("off") => json!(false),
+            Some(_) => return Err(Exit::fail("--trigram must be auto, on or off".into())),
+        };
         if let Some(o) = s.oc.workspace(&b.ws_id) {
             return Ok(o);
         }
@@ -196,7 +203,7 @@ pub fn open_ws(b: &Boot, a: &Args) -> Result<(Session, Opened), Exit> {
         let fs = LocalFs::new(Path::new(&root)).map_err(|e| Exit::fail(e))?;
         let opts = AddOptions {
             // short-lived: no background call-graph build after the scan (`sync` builds it; a close would stop it)
-            options: json!({ "callGraphAtScan": false }),
+            options: if trigram.is_null() { json!({ "callGraphAtScan": false }) } else { json!({ "callGraphAtScan": false, "trigram": trigram }) },
             index: json!("full"),
             fts: fts.map(Value::String).unwrap_or(Value::Null),
             access_kind: Some("localFs".into()),

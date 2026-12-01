@@ -197,7 +197,7 @@ impl Workspace {
         // okdb's trigram index: a sound superset for any literal (case-sensitive, ASCII or Unicode ignore-case:
         // okdb folds with the same simple case folding as okcode's regex-syntax) and for a regex's required
         // literals. Unknown (a needle too short, not ready, lagging) → the chain below.
-        if ready && self.opts.trigram {
+        if ready && self.opts.trigram != crate::store::TriMode::Off {
             if let Some(store) = self.store.as_ref().filter(|s| s.content_tri()) {
                 if let Some((cand, via)) = self.trigram_narrow(store, matcher) {
                     if let Some(moved) = self.moved_set(&rels) {

@@ -40,7 +40,9 @@ changes the shape of `callers`, and the CLI is the native binary (some error tex
 - **`OKCODE_BUSY`**: a call-graph question (callers, callees, impact, importers, refs, …) while another process relinks
   the same store waits up to 10 s, then rejects with `OKCODE_BUSY` (naming that process). Retry it.
 - **grep's trigram index** needs an okdb whose builds park (`capabilities().buildParks`; 3.3.1 does not: grep works as
-  before). With one it is built once in the background after the first open; see the CHANGELOG for its time cost.
+  before). With one it is built in the background for remote stores and for local stores of 10,000+ indexed files or
+  100 MB+ of indexed text (`trigram: 'auto'`); a smaller local store that has one from an earlier version drops it at
+  its next scan (`status()`: `trigram.status: 'off'` with the reason). `trigram: true` keeps it at any size.
 - **A new workspace's full-text indexes come after its first scan.** On a fresh store over `localFs` (okdb with
   `buildParks`) the symbol index, the word index and `tri` are built in one go once the initial scan is written, in the
   background: `addWorkspace` returns without them (find matches names by substring meanwhile). Meanwhile grep scans (same answers), `find`/`ask` set `contentEyeSkipped` with

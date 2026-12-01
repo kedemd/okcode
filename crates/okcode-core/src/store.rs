@@ -108,6 +108,76 @@ pub enum Cached {
 
 pub type LogFn = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// `trigram` option: 'auto' | true | false.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TriMode {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl<'de> serde::Deserialize<'de> for TriMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Ok(TriMode::of(&Value::deserialize(d)?))
+    }
+}
+
+impl TriMode {
+    pub fn of(v: &Value) -> TriMode {
+        match v {
+            Value::Bool(true) => TriMode::On,
+            Value::Bool(false) => TriMode::Off,
+            Value::String(s) if s == "on" || s == "true" => TriMode::On,
+            Value::String(s) if s == "off" || s == "false" => TriMode::Off,
+            _ => TriMode::Auto,
+        }
+    }
+}
+
+/// 'auto': a local store builds grep's trigram index from this many indexed files...
+pub const TRI_MIN_FILES: u64 = 10_000;
+/// ... or this many bytes of indexed text. Below both, grep narrows with the word index (literals: as fast as the
+/// trigram index at any size) or scans (regexes; ~0.2 s on django's 4.3k indexed files, 27 MB).
+pub const TRI_MIN_BYTES: u64 = 100_000_000;
+
+/// When grep's trigram index is built (see `TRI_MIN_FILES`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TriPolicy {
+    pub mode: TriMode,
+    pub min_files: u64,
+    pub min_bytes: u64,
+}
+
+impl Default for TriPolicy {
+    fn default() -> Self {
+        TriPolicy { mode: TriMode::Auto, min_files: TRI_MIN_FILES, min_bytes: TRI_MIN_BYTES }
+    }
+}
+
+impl TriPolicy {
+    /// Wanted at this size: at or past either threshold; dropped only below 80% of both (no flapping around them).
+    pub fn wants(&self, files: u64, bytes: u64, exists: bool) -> bool {
+        match self.mode {
+            TriMode::On => true,
+            TriMode::Off => false,
+            TriMode::Auto => {
+                files >= self.min_files || bytes >= self.min_bytes || (exists && (files * 5 >= self.min_files * 4 || bytes * 5 >= self.min_bytes * 4))
+            }
+        }
+    }
+
+    /// From workspace options: `trigram`, `trigramMinFiles`, `trigramMinBytes`.
+    pub fn from_options(o: &Value) -> TriPolicy {
+        let d = TriPolicy::default();
+        TriPolicy {
+            mode: o.get("trigram").map(TriMode::of).unwrap_or(TriMode::Auto),
+            min_files: o.get("trigramMinFiles").and_then(Value::as_u64).unwrap_or(d.min_files),
+            min_bytes: o.get("trigramMinBytes").and_then(Value::as_u64).unwrap_or(d.min_bytes),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct StoreOptions {
     pub id: String,
@@ -118,6 +188,8 @@ pub struct StoreOptions {
     /// The opener scans the workspace and calls [`Store::scan_done`] after its initial scan: a fresh store over the
     /// native local filesystem then registers its content indexes only after that scan (see `fts_build.rs`).
     pub defer_content: bool,
+    /// grep's trigram index: when it is built
+    pub trigram: TriPolicy,
 }
 
 /// store.load() → `{ files, packages }` (insertion order = okdb key order).
@@ -847,6 +919,11 @@ pub struct Store {
     content_fts: bool,
     /// this okdb has trigram indexes and the store is `fts: full`: `tri` is (being) built
     tri_supported: bool,
+    /// the trigram index is wanted now ('auto': decided by the size of what is indexed, see `scan_done`)
+    tri_wanted: std::sync::atomic::AtomicBool,
+    tri_policy: TriPolicy,
+    /// (indexed files, bytes) at the last scan
+    tri_size: Mutex<Option<(u64, u64)>>,
     /// okdb answers `containsQuery` (capabilities().containsQuery) over `tri`
     tri_query: bool,
     /// builds of the content indexes (fts_build.rs)
@@ -1288,12 +1365,26 @@ impl Store {
         // grep's trigram pre-filter rides on the content index (same type, so the docIds are shared).
         // Over an empty type it is registered here and now (deferred: after the scan); over existing rows it is built in
         // the background (grep uses its other paths until it is READY).
-        let tri_supported = content_fts && trigram_supported(&db, &env_name, &log, caps, &builder);
+        let policy = opts.trigram;
+        let tri_supported = content_fts && policy.mode != TriMode::Off && trigram_supported(&db, &env_name, &log, caps, &builder);
+        if policy.mode == TriMode::Off && builder.entry(TRI_NAME).is_some() {
+            let _ = db.call("fts", None, "drop", vec![json!(FILES), json!(TRI_NAME), json!(env_name)]);
+        }
         let tri_query = tri_supported && caps.is_some_and(|c| c.query);
-        if tri_supported && !has_files && !deferred && builder.entry(TRI_NAME).is_none() {
+        // 'auto' over the local filesystem: wanted as the last scan decided (recorded), else decided by the next scan
+        let tri_auto = policy.mode == TriMode::Auto && access.local();
+        let tri_size: Option<(u64, u64)> = if tri_auto {
+            db.call("env", Some(&env_name), "get", vec![json!(META), json!("trigram")])
+                .ok()
+                .and_then(|v| Some((v.get("files")?.as_u64()?, v.get("bytes")?.as_u64()?)))
+        } else {
+            None
+        };
+        let tri_wanted = tri_supported && (!tri_auto || tri_size.is_some_and(|(n, b)| policy.wants(n, b, builder.entry(TRI_NAME).is_some())));
+        if tri_wanted && !has_files && !deferred && builder.entry(TRI_NAME).is_none() {
             ensure_fts_named(&db, &env_name, FILES, TRI_NAME, &tri_config(), false, &log);
         }
-        if tri_supported && background && builder.entry(TRI_NAME).is_some_and(|e| interrupted(&e)) {
+        if tri_wanted && background && builder.entry(TRI_NAME).is_some_and(|e| interrupted(&e)) {
             urgent = true;
         }
         let mut wanted = Vec::new();
@@ -1303,7 +1394,7 @@ impl Store {
         }
         if content_fts && background && !deferred {
             wanted.push((FILES, FTS_NAME, fts_config(&["rel", CONTENT])));
-            if tri_supported {
+            if tri_wanted {
                 wanted.push((FILES, TRI_NAME, tri_config()));
             }
         }
@@ -1321,6 +1412,9 @@ impl Store {
             fts,
             content_fts,
             tri_supported,
+            tri_wanted: std::sync::atomic::AtomicBool::new(tri_wanted),
+            tri_policy: policy,
+            tri_size: Mutex::new(tri_size),
             tri_query,
             builder,
             content_deferred: std::sync::atomic::AtomicBool::new(deferred),
@@ -1359,11 +1453,25 @@ impl Store {
     }
     /// The trigram index over file content is present.
     pub fn content_tri(&self) -> bool {
-        self.tri_supported && self.builder.usable()
+        self.tri_on() && self.builder.usable()
     }
-    /// This okdb has trigram indexes and this store wants one (whatever its state).
+    /// This okdb has trigram indexes and the `trigram` option allows one (whatever its state).
     pub fn tri_supported(&self) -> bool {
         self.tri_supported
+    }
+    /// ... and this store wants one now ('auto': by the size of what is indexed).
+    pub fn tri_wanted(&self) -> bool {
+        self.tri_wanted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn tri_on(&self) -> bool {
+        self.tri_supported && self.tri_wanted()
+    }
+    pub fn tri_policy(&self) -> TriPolicy {
+        self.tri_policy
+    }
+    /// (indexed files, bytes) the 'auto' decision was made on.
+    pub fn tri_size(&self) -> Option<(u64, u64)> {
+        *self.tri_size.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub fn builder(&self) -> &Arc<Builder> {
         &self.builder
@@ -1371,10 +1479,15 @@ impl Store {
 
     /// The initial scan of a store opened with `defer_content` is done (written): a deferred store registers its
     /// content indexes now, built in the background at once (an explicit sync or flush waits for it).
-    pub fn scan_done(&self) {
+    /// `files` / `bytes`: what is indexed now (the trigram index follows it, 'auto' over the local filesystem).
+    pub fn scan_done(&self, files: u64, bytes: u64) {
         use std::sync::atomic::Ordering;
+        let tri_start = self.tri_follow(files, bytes);
         let (sym, content) = (self.sym_deferred.load(Ordering::SeqCst), self.content_deferred.load(Ordering::SeqCst));
         if !sym && !content {
+            if tri_start {
+                self.builder.start(vec![(FILES, TRI_NAME, tri_config())], true);
+            }
             return;
         }
         // the symbol index first: find() asks it before the file text
@@ -1384,13 +1497,36 @@ impl Store {
         }
         if content {
             wanted.push((FILES, FTS_NAME, fts_config(&["rel", CONTENT])));
-            if self.tri_supported {
+            if self.tri_on() {
                 wanted.push((FILES, TRI_NAME, tri_config()));
             }
         }
         self.builder.start(wanted, true);
         self.sym_deferred.store(false, Ordering::SeqCst);
         self.content_deferred.store(false, Ordering::SeqCst);
+    }
+
+    /// 'auto' over the local filesystem: whether the trigram index is wanted at this size (recorded for the next process:
+    /// `status` decides nothing); an unwanted one is dropped. true: wanted and not there yet (the caller builds it).
+    fn tri_follow(&self, files: u64, bytes: u64) -> bool {
+        use std::sync::atomic::Ordering;
+        if !(self.tri_supported && self.tri_policy.mode == TriMode::Auto && self.access.local()) || self.fts_mode == FtsMode::Symbols {
+            return false;
+        }
+        let exists = self.builder.entry(TRI_NAME).is_some();
+        let want = self.tri_policy.wants(files, bytes, exists);
+        let before = self.tri_size();
+        *self.tri_size.lock().unwrap_or_else(|e| e.into_inner()) = Some((files, bytes));
+        let was = self.tri_wanted.swap(want, Ordering::SeqCst);
+        if before != Some((files, bytes)) || was != want {
+            let p = self.tri_policy;
+            let _ = self.env_call("put", vec![json!(META), json!("trigram"), json!({ "files": files, "bytes": bytes, "wanted": want, "minFiles": p.min_files, "minBytes": p.min_bytes })]);
+        }
+        if !want && exists {
+            let _ = self.db.call("fts", None, "drop", vec![json!(FILES), json!(TRI_NAME), json!(self.env_name)]);
+            self.log(&format!("[okcode] {}: grep's trigram index dropped ({files} indexed files, {} MB: below the size threshold)", self.env_name, bytes / 1_000_000));
+        }
+        want && !self.builder.ready_of(FILES, TRI_NAME) && !self.content_deferred.load(Ordering::SeqCst)
     }
 
     /// The symbol index is wanted and READY (a true answer kept for a second, as `content_ready`).
@@ -3213,7 +3349,7 @@ impl Store {
     /// (case-sensitively or under Unicode simple case folding), split as okdb answers it. None = unknown
     /// (no trigram index, a piece too short, not ready, lagging, too many pending writes) or an okdb error.
     pub fn trigram_candidates(&self, literal: &str) -> Option<TriCandidates> {
-        if !self.tri_supported {
+        if !self.tri_on() {
             return None;
         }
         let opts = json!({ "limit": CONTAINS_LIMIT, "detail": true });
@@ -3230,7 +3366,7 @@ impl Store {
     /// (INVALID_FTS / NOT_FOUND: logged once, then the tree path is off for this store).
     pub fn trigram_query(&self, tree: &Value, stop_at: usize) -> Option<TriCandidates> {
         use std::sync::atomic::Ordering;
-        if !self.tri_query || self.cq_failed.load(Ordering::Relaxed) {
+        if !self.tri_query || !self.tri_on() || self.cq_failed.load(Ordering::Relaxed) {
             return None;
         }
         let opts = json!({ "limit": CONTAINS_LIMIT, "detail": true, "stopAt": stop_at });
@@ -3252,7 +3388,7 @@ impl Store {
 
     /// The tree path is available (and has not failed).
     pub fn tri_query(&self) -> bool {
-        self.tri_query && !self.cq_failed.load(std::sync::atomic::Ordering::Relaxed)
+        self.tri_query && self.tri_on() && !self.cq_failed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The word index's answer alone (fts.contains or the term search): see `content_candidates`.

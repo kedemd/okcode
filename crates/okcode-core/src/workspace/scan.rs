@@ -1337,8 +1337,13 @@ impl Workspace {
         // An open or a sync is an explicit sync point: its results are persisted before it returns.
         if let Some(st) = &self.store {
             self.flush()?;
-            // a fresh store's content indexes, deferred until this scan was written, are built now (in the background)
-            st.scan_done();
+            // a fresh store's content indexes, deferred until this scan was written, are built now (in the background);
+            // and the trigram index follows the size of what is indexed ('auto')
+            let (files, bytes) = {
+                let ix = self.read_ix();
+                ix.files.values().filter(|f| f.indexed).fold((0u64, 0u64), |(n, b), f| (n + 1, b + f.size))
+            };
+            st.scan_done(files, bytes);
             // and a call graph never built, too
             self.build_calls_soon();
         }

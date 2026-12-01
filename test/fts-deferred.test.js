@@ -35,7 +35,8 @@ async function open(c, access) {
     await db.open();
     const warns = [];
     const m = await oc.open({ db, log: { warn: (x) => warns.push(String(x)) } });
-    const ws = await m.addWorkspace('w', { access: access || oc.access.localFs(c.root) });
+    // (a small corpus: the trigram index only with trigram: true — 'auto' builds it from 10k files / 100 MB)
+    const ws = await m.addWorkspace('w', { access: access || oc.access.localFs(c.root), options: { trigram: true } });
     const list = () => db.fts.list('files', ws.store.envName);
     const entry = (name) => list().find((x) => x.name === name);
     const fts = async () => (await m.status('w')).workspaces[0].fts;
@@ -164,7 +165,7 @@ describe('content indexes of a fresh local store: built after the initial scan',
             const db = new OKDB(store, { auth: { open: true } });
             await db.open();
             const m = await oc.open({ db, log: { warn() {} } });
-            const ws = await m.addWorkspace('w', { access: oc.access.localFs(root) });
+            const ws = await m.addWorkspace('w', { access: oc.access.localFs(root), options: { trigram: true } });
             const has = () => db.fts.list('files', ws.store.envName).some((x) => x.name === 'text');
             for (let i = 0; i < 2000 && !has(); i++) await new Promise((r) => setTimeout(r, 5));
             console.log('BUILDING ' + JSON.stringify(db.fts.list('files', ws.store.envName).map((x) => [x.name, x.status])));
@@ -205,12 +206,12 @@ describe('content indexes of a fresh local store: built after the initial scan',
         const bin = process.env.OKCODE_CLI_BIN || path.join(__dirname, '..', 'native', 'linux-x64-gnu', 'okcode');
         if (!fs.existsSync(bin)) return t.skip(`no standalone binary (${bin})`);
         const c = corpus(3000);
-        const cli = (...a) => spawnSync(bin, [...a, '--root', c.root, '--store', c.store], { encoding: 'utf8', timeout: 120000 });
+        const cli = (...a) => spawnSync(bin, [...a, '--root', c.root, '--store', c.store, '--trigram', 'on'], { encoding: 'utf8', timeout: 120000 });
         const fts = () => {
             const r = cli('status', '--json');
             try { return JSON.parse(r.stdout).workspaces[0].fts; } catch { return null; }
         };
-        const k = spawn(bin, ['sync', '--root', c.root, '--store', c.store], { env: { ...process.env, OKCODE_FTS_STEP_MS: '400' }, stdio: 'ignore' });
+        const k = spawn(bin, ['sync', '--root', c.root, '--store', c.store, '--trigram', 'on'], { env: { ...process.env, OKCODE_FTS_STEP_MS: '400' }, stdio: 'ignore' });
         kids.add(k);
         const exit = new Promise((r) => k.on('exit', () => { kids.delete(k); r(); }));
         // the word index's build is running (built after the symbol index)

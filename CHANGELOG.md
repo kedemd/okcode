@@ -20,6 +20,13 @@ created outside okcode are seen without a sync, and the first call-graph query a
   instead of 224 MB; callers / importers of the hottest django and WordPress targets answer within ~10–50 ms of before
   (a postings read, then only the chunks holding the rows). A format-3 store relinks, nothing else is rebuilt.
 - callers: the three tiers read each target's rows once, and a wave of targets at once.
+- **grep's trigram index is built only where it pays** (`trigram: 'auto'`, the default): for remote stores, and for
+  local ones from 10,000 indexed files (`trigramMinFiles`) or 100 MB of indexed text (`trigramMinBytes`); it is dropped
+  when a store shrinks below 80% of both. Below that grep narrows literals with the word index (as fast as the trigram
+  index at every size measured) and scans for regexes (django, 4.3k indexed files: a regex grep ~0.21 s instead of
+  ~0.06 s; the index cost 1.5 s of a fresh index and 18 MB). At 3x django (12.8k files) a regex scan takes ~0.7 s, at
+  6x ~1.5 s, so the index is built there. `trigram: true` / `false` (CLI `--trigram on|off`) force it; `status()`
+  says `off` with the reason. The decision is made after each scan and recorded for other processes.
 - grep narrows with okdb's trigram index over file content (`tri`) when okdb supports it and parks its builds
   (`capabilities().buildParks`; an older okdb, including 3.3.1: the previous word-index / scan path, unchanged).
 - Upgrade cost: an existing workspace builds `tri` ONCE, in the background, after the first open. The open does not

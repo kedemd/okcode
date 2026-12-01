@@ -73,9 +73,14 @@ pub struct Options {
     pub track_new_files: bool,
     /// A lookup (find, ask, callers, …; not grep/glob) runs the check unless one began this recently.
     pub freshness_window_ms: u64,
-    /// grep narrows with okdb's trigram index over file content when the store has one. Default true;
-    /// false = the word index / target / scan chain only (comparison).
-    pub trigram: bool,
+    /// grep's trigram index over file content: 'auto' (default: remote stores, and local ones of at least
+    /// `trigramMinFiles` indexed files or `trigramMinBytes` of their text), true (always), false (never built, never asked:
+    /// the word index / target / scan chain only).
+    pub trigram: crate::store::TriMode,
+    /// 'auto': local stores build the trigram index from this many indexed files... Default 10000.
+    pub trigram_min_files: u64,
+    /// ... or this many bytes of indexed text. Default 100 MB.
+    pub trigram_min_bytes: u64,
     /// Intersect a large trigram answer with the word index's answer for case-sensitive / ASCII
     /// ignore-case literals (bench config F). Default true.
     pub trigram_and: bool,
@@ -107,7 +112,9 @@ impl Default for Options {
             trust_fresh: false,
             track_new_files: true,
             freshness_window_ms: 2000,
-            trigram: true,
+            trigram: crate::store::TriMode::Auto,
+            trigram_min_files: crate::store::TRI_MIN_FILES,
+            trigram_min_bytes: crate::store::TRI_MIN_BYTES,
             trigram_and: true,
             trigram_and_min: 64,
             call_graph_at_scan: true,

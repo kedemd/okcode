@@ -545,8 +545,10 @@ impl Okcode {
 
     fn open_one(&self, id: &str, access: Arc<dyn Access>, caps: Caps, options: &Value, fts: FtsMode) -> Result<Opened> {
         let profiles: Vec<Value> = self.usable_profiles().into_iter().filter_map(|p| p.profile).collect();
-        let store = Arc::new(Store::open(self.db.clone(), access.clone(), StoreOptions { id: id.to_string(), profiles, fts, log: self.log.clone(), defer_content: true })?);
-        let ws = Workspace::open(id, access.clone(), caps, Some(store.clone()), merge_obj(&self.defaults, options))?;
+        let merged = merge_obj(&self.defaults, options);
+        let trigram = crate::store::TriPolicy::from_options(&merged);
+        let store = Arc::new(Store::open(self.db.clone(), access.clone(), StoreOptions { id: id.to_string(), profiles, fts, log: self.log.clone(), defer_content: true, trigram })?);
+        let ws = Workspace::open(id, access.clone(), caps, Some(store.clone()), merged)?;
         let opened = Opened { ws, store: Some(store) };
         self.lock().opened.insert(id.to_string(), OpenWs { opened: opened.clone(), access, caps, options: options.clone(), index: "full".into() });
         Ok(opened)
@@ -799,8 +801,34 @@ impl Okcode {
     fn trigram_status(&self, env: &str, store: Option<&Arc<Store>>) -> Value {
         let mut out = json!({ "kind": "trigram" });
         if store.is_some_and(|s| !s.tri_supported()) {
-            out["status"] = json!(if store.is_some_and(|s| s.fts_mode == FtsMode::Symbols) { "absent" } else { "unsupported" });
+            let off = store.is_some_and(|s| s.tri_policy().mode == crate::store::TriMode::Off);
+            out["status"] = json!(if off { "off" } else if store.is_some_and(|s| s.fts_mode == FtsMode::Symbols) { "absent" } else { "unsupported" });
+            if off {
+                out["reason"] = json!("trigram: false — grep uses the word index or scans");
+            }
             return out;
+        }
+        // 'auto' and below the size threshold: not built, grep uses the word index or scans (a store not open here: as
+        // its last scan decided)
+        let below = |n: u64, b: u64, mf: u64, mb: u64| format!("below the size threshold ({n} indexed files < {mf}, {} MB of text < {} MB): grep uses the word index or scans", b / 1_000_000, mb / 1_000_000);
+        if let Some(s) = store.filter(|s| !s.tri_wanted()) {
+            let p = s.tri_policy();
+            out["status"] = json!("off");
+            out["reason"] = json!(match s.tri_size() {
+                Some((n, b)) => below(n, b, p.min_files, p.min_bytes),
+                None => format!("decided after the first scan (built from {} indexed files or {} MB of text)", p.min_files, p.min_bytes / 1_000_000),
+            });
+            return out;
+        }
+        if store.is_none() {
+            if let Ok(m) = self.db.call("env", Some(env), "get", vec![json!(crate::store::META), json!("trigram")]) {
+                if m.get("wanted") == Some(&json!(false)) {
+                    let u = |k: &str, d: u64| m.get(k).and_then(Value::as_u64).unwrap_or(d);
+                    out["status"] = json!("off");
+                    out["reason"] = json!(below(u("files", 0), u("bytes", 0), u("minFiles", crate::store::TRI_MIN_FILES), u("minBytes", crate::store::TRI_MIN_BYTES)));
+                    return out;
+                }
+            }
         }
         let entry = match self.db.call("fts", None, "list", vec![json!(FILES), json!(env)]) {
             Ok(v) => v.as_array().and_then(|a| a.iter().find(|x| x["name"] == crate::store::TRI_NAME).cloned()).unwrap_or(Value::Null),

@@ -357,8 +357,8 @@ impl Okcode {
         }
         if let Some(name) = self.env_of(id)? {
             match self.db.call("db", None, "removeEnvironment", vec![json!(name)]) {
-                Ok(_) => {}
-                Err(e) if e.code.as_deref() == Some("ENV_NOT_FOUND") => {}
+                Ok(_) => crate::store::remove_links_lock(&self.db, &name),
+                Err(e) if e.code.as_deref() == Some("ENV_NOT_FOUND") => crate::store::remove_links_lock(&self.db, &name),
                 Err(e) => return Err(e),
             }
         }

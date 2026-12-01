@@ -961,6 +961,11 @@ fn ensure_fts_named(db: &Arc<DbHost>, env_name: &str, ty: &str, name: &str, conf
 }
 
 
+/// The call graph's lock file of an env (workspace/calls.rs `sync_lock`), let go of with the env.
+pub(crate) fn remove_links_lock(db: &DbHost, env_name: &str) {
+    let _ = std::fs::remove_file(db.path().join(format!("{env_name}.links.lock")));
+}
+
 fn row_str<'a>(row: &'a Value, k: &str) -> Option<&'a str> {
     row.get(k).and_then(Value::as_str)
 }
@@ -3383,7 +3388,9 @@ impl Store {
     }
 
     fn drop_env_result(&self) -> Result<Value> {
-        self.db.call("db", None, "removeEnvironment", vec![json!(self.env_name)])
+        let r = self.db.call("db", None, "removeEnvironment", vec![json!(self.env_name)])?;
+        remove_links_lock(&self.db, &self.env_name);
+        Ok(r)
     }
 }
 

@@ -1,4 +1,4 @@
-grep "wp_thing" in compact — 7 matching lines in 3 files (124 searched; ignoring case):
+grep "wp_thing" in compact — 7 matching lines in 3 files (126 searched; ignoring case):
 ── php/funcs.php (1 matching line)
 php/funcs.php:2: function wp_thing($a) {
 

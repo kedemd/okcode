@@ -547,14 +547,25 @@ mod tests {
     }
 }
 
+/// The walk's cap on distinct callers: --limit (default 500). A compact page never lowers it: the walk reaches at
+/// least the end of the page asked for (offset + page), so `--offset 5 --limit 5` gets callers 6-10.
+fn walk_limit(w: &Ws, view: &View) -> Value {
+    let given = num_or(w.a, "limit", 500.0);
+    if w.json() || view.full {
+        return given;
+    }
+    let n = given.as_f64().unwrap_or(500.0).max(500.0).max((view.offset + view.page) as f64);
+    jnum(n)
+}
+
 /// callers <symbol> [--depth N] [--include-ambiguous] [--limit N]
 pub fn callers(w: &Ws) -> R {
     let q = need(w.a.positional.first().cloned(), "callers needs a symbol")?;
-    let mut o = json!({ "depth": num_or(w.a, "depth", 1.0), "limit": num_or(w.a, "limit", 500.0) });
+    let view = w.view();
+    let mut o = json!({ "depth": num_or(w.a, "depth", 1.0), "limit": walk_limit(w, &view) });
     if w.a.on("include-ambiguous") {
         o["includeAmbiguous"] = json!(true);
     }
-    let view = w.view();
     if !w.json() && !view.full {
         o["ambiguousLimit"] = json!(render::ambiguous_limit(&view));
     }
@@ -672,11 +683,11 @@ fn impact_symbol(w: &Ws, q: &str) -> R {
             n => jnum(n),
         },
     };
-    let mut o = json!({ "symbol": q, "depth": depth, "limit": num_or(w.a, "limit", 500.0) });
+    let view = w.view();
+    let mut o = json!({ "symbol": q, "depth": depth, "limit": walk_limit(w, &view) });
     if w.a.flags.contains_key("since") {
         o["since"] = json!(w.a.get("since"));
     }
-    let view = w.view();
     if !w.json() && !view.full {
         o["ambiguousLimit"] = json!(render::ambiguous_limit(&view));
     }
@@ -711,7 +722,7 @@ pub fn impact(w: &Ws) -> R {
         }
         return impact_symbol(w, q);
     }
-    let mut o = json!({ "depth": num_or(w.a, "depth", 2.0), "limit": num_or(w.a, "limit", 500.0) });
+    let mut o = json!({ "depth": num_or(w.a, "depth", 2.0), "limit": walk_limit(w, &w.view()) });
     if let Some(sn) = w.a.get("since").filter(|_| !w.a.on("since")) {
         o["since"] = json!(sn);
     }

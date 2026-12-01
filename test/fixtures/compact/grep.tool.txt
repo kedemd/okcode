@@ -1,4 +1,4 @@
-code_grep "helper" in compact — 12 matching lines in 6 files (124 searched; ignoring case):
+code_grep "helper" in compact — 12 matching lines in 6 files (126 searched; ignoring case):
 ── README.md (1 matching line)
 README.md-2- 
 README.md:3: Call `helper` to add one.

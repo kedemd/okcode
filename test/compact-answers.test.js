@@ -40,6 +40,8 @@ const FILES = {
     'docs/guide.md': '# Guide\n\nThe helper adds one; helper(1) is 2.\n',
     'lib/notes.ts': "// helper: see lib/util.ts\n/* helper is pure */\nexport const helperName = 'helper';\nexport function describe() {\n  return 'helper adds one to a number, which is all that the helper function in lib/util.ts does';\n}\n",
 };
+FILES['lib/many.ts'] = 'export function many() {\n  return 1;\n}\n';
+FILES['app/users.ts'] = "import { many } from '../lib/many';\n" + Array.from({ length: 25 }, (_, i) => `export function u${String(i).padStart(2, '0')}() {\n  return many();\n}\n`).join('');
 for (let i = 0; i < 110; i++) FILES[`tests/hub${String(i).padStart(3, '0')}.test.ts`] = `export function t${i}(x: any) {\n  return x.hit();\n}\n`;
 
 // [golden name, 'cli' | 'tool', args]
@@ -207,6 +209,16 @@ describe('compact answers (golden files)', () => {
         const small = cli(['callers', 'Hub.hit', '--names', '--limit', '7']);
         assert.equal(small.split('\n').filter((l) => /^ {2}\d+ t\d+ \(x\.\)$/.test(l)).length, 7);
         assert.match(small, /--offset 7/);
+    });
+
+    it('a page size never lowers the walk: --offset 5 --limit 5 lists bound callers 6-10', () => {
+        const rows = (t) => t.split('\n').filter((l) => /^ {2}\d+ u\d+$/.test(l)).map((l) => l.trim().split(' ')[1]);
+        const p1 = cli(['callers', 'lib/many.ts#many', '--limit', '5']);
+        assert.deepEqual(rows(p1), ['u00', 'u01', 'u02', 'u03', 'u04']);
+        assert.match(p1, /^callers of lib\/many\.ts#many: 25 site\(s\) \(rows 1-5\)/);
+        const p2 = cli(['callers', 'lib/many.ts#many', '--offset', '5', '--limit', '5']);
+        assert.deepEqual(rows(p2), ['u05', 'u06', 'u07', 'u08', 'u09']);
+        assert.doesNotMatch(p2, /capped/);
     });
 
     it('a size cut drops ? before ~ before bound, and the offset continues it', async () => {

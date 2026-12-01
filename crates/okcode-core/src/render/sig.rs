@@ -153,7 +153,12 @@ fn fn_name_at(s: &str, name: &str, rust: bool) -> Option<usize> {
         }
         let rest = &s[i..];
         let t = rest.trim_start();
-        let at = i + (rest.len() - t.len());
+        // a TS optional member: `add?(key: string)`
+        let (t, q) = match t.strip_prefix('?') {
+            Some(r) => (r, 1),
+            None => (t, 0),
+        };
+        let at = i + (rest.len() - t.len() - q) + q;
         if t.starts_with('(') {
             return Some(p);
         }
@@ -252,10 +257,22 @@ fn arrow(sig: &str, name: &str, qualified: &str, member: bool) -> Option<String>
         return None;
     }
     let after = sig[p + name.len()..].trim_start();
+    // `name = …`, a typed binding `name: Type = …` (the type is kept), or an object member `name: …`
+    let mut ty = "";
     let after = if let Some(a) = after.strip_prefix('=').filter(|a| !a.starts_with('=') && !a.starts_with('>')) {
         a
     } else {
-        after.strip_prefix(':')?
+        let t = after.strip_prefix(':')?;
+        match lone_eq(t) {
+            Some(eq) => {
+                ty = t[..eq].trim();
+                if ty.is_empty() {
+                    return None;
+                }
+                &t[eq + 1..]
+            }
+            None => t,
+        }
     }
     .trim_start();
     let (is_async, after) = match after.strip_prefix("async") {
@@ -287,7 +304,43 @@ fn arrow(sig: &str, name: &str, qualified: &str, member: bool) -> Option<String>
         _ => return None,
     };
     let mods = prefix.iter().filter(|w| matches!(w.as_str(), "static" | "readonly" | "private" | "protected")).map(|w| format!("{w} ")).collect::<String>();
-    Some(format!("{mods}{}{}{qualified}{generics}{params}{ret}", if is_async { "async " } else { "" }, if member { "" } else { "fn " }))
+    let ty = if ty.is_empty() { String::new() } else { format!(": {ty} ") };
+    Some(format!("{mods}{}{}{qualified}{ty}{generics}{params}{ret}", if is_async { "async " } else { "" }, if member { "" } else { "fn " }))
+}
+
+/// The first `=` outside brackets and strings that is an assignment (not `=>`, `==`, `<=`, `>=`, `!=`): where a
+/// typed binding's value starts. Generics count as brackets (`Record<K, (a: A) => B>`).
+fn lone_eq(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' | b'\'' | b'`' => {
+                let q = b[i];
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    if b[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' | b'[' | b'{' | b'<' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'>' if i > 0 && b[i - 1] != b'=' => depth -= 1,
+            b'=' if depth == 0 => {
+                let next = b.get(i + 1).copied();
+                let prev = if i > 0 { b[i - 1] } else { b' ' };
+                if next != Some(b'>') && next != Some(b'=') && !matches!(prev, b'=' | b'!' | b'<' | b'>') {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// The compact form of one definition: `fn path(params)`, `class Path(Base)`, the raw signature for others.
@@ -439,8 +492,14 @@ mod tests {
         assert_eq!(clean("function", "fetcher", "fetcher", "const fetcher = k => createResponse(k, { delay: 50 })", "a.ts"), "fn fetcher(k)");
         assert_eq!(clean("function", "initCache", "initCache", "export const initCache = <Data = any>(provider: Cache<Data>): [Cache<Data>] => { …", "a.ts"), "fn initCache<Data = any>(provider: Cache<Data>): [Cache<Data>]");
         assert_eq!(clean_member("function", "go", "go = async () => 1", "a.ts"), "async go()");
-        // a typed binding is not read as an arrow
-        assert_eq!(clean("function", "m", "m", "const m: Middleware = next => (k) => next(k)", "a.ts"), "function m  const m: Middleware = next => (k) => next(k)");
+        // a typed binding keeps its type; the body goes
+        assert_eq!(clean("function", "m", "m", "const m: Middleware = next => (k) => next(k)", "a.ts"), "fn m: Middleware (next)");
+        assert_eq!(clean("function", "u", "u", "const u: Unloader = unloadOptions => { const s = 1 …", "a.ts"), "fn u: Unloader (unloadOptions)");
+        assert_eq!(clean("function", "f", "f", "export const f: Record<string, (a: A) => B> = async (x: X): Promise<Y> => go(x)", "a.ts"), "async fn f: Record<string, (a: A) => B> (x: X): Promise<Y>");
+        assert_eq!(clean("function", "f", "f", "const f: T = 1 + 2", "a.ts"), "function f  const f: T = 1 + 2");
+        // optional members
+        assert_eq!(clean("method", "add", "Cache.add", "add?(key: string, value: V): void", "a.ts"), "fn Cache.add?(key: string, value: V): void");
+        assert_eq!(clean("method", "get", "C.get", "get?<T>(k: K): T", "a.ts"), "fn C.get?<T>(k: K): T");
     }
 
     #[test]

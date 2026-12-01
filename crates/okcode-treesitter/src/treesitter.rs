@@ -1141,11 +1141,13 @@ fn build_imports(src: &Src, matches: Vec<ImportCaps>) -> Vec<(usize, Value)> {
 
 /// Everything read from one parse: (symbols, imports, references).
 fn read_tree(id: &str, cfg: &Cfg, src: &Src, root: Node, g: &Grammar) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>), String> {
-    // Python: both queries and the scope pass from one walk (pytags.rs); the other languages run the queries.
-    let py = (id == "python" && !query_python()).then(|| Arena::new(root));
-    let (tags, import_matches) = match &py {
-        Some(a) => (crate::pytags::tags(a), crate::pytags::imports(a)),
-        None => {
+    // Python and PHP: both queries and the scope pass from one walk over one arena (pytags.rs, phptags.rs); the
+    // other languages run the queries.
+    let arena = (matches!(id, "python" | "php") && !by_queries()).then(|| Arena::new(root));
+    let (tags, import_matches) = match (&arena, id) {
+        (Some(a), "python") => (crate::pytags::tags(a), crate::pytags::imports(a)),
+        (Some(a), _) => (crate::phptags::tags(a, src.b), crate::phptags::imports(a)),
+        (None, _) => {
             let (tags, imports) = g.queries()?;
             (query_tags(tags, root, src.b), query_imports(imports, root, src.b))
         }
@@ -1155,7 +1157,7 @@ fn read_tree(id: &str, cfg: &Cfg, src: &Src, root: Node, g: &Grammar) -> Result<
     let mut binds: Vec<(usize, String, String)> = Vec::new();
     match id {
         "php" => {
-            let f = crate::php::facts(root, src.b);
+            let f = crate::php::facts(arena.unwrap_or_else(|| Arena::new(root)), src.b);
             refs.retain(|r| r.kind != "call" || !f.not_calls.contains(&r.at));
             for r in refs.iter_mut().filter(|r| r.kind == "call") {
                 if let Some(v) = f.recv.get(&r.at) {
@@ -1177,7 +1179,7 @@ fn read_tree(id: &str, cfg: &Cfg, src: &Src, root: Node, g: &Grammar) -> Result<
                 binds.push((0, "php".into(), format!("=php:{}", f.table.json(&path_of))));
             }
         }
-        "python" => binds = crate::pyvalues::facts(root, py.unwrap_or_else(|| Arena::new(root)), src.b),
+        "python" => binds = crate::pyvalues::facts(root, arena.unwrap_or_else(|| Arena::new(root)), src.b),
         _ => {}
     }
     refs.extend(binds.into_iter().map(|(at, name, of)| Ref { at: (at, at), name, kind: "bind".into(), line: src.line_of(at), recv: None, of: Some(of) }));
@@ -1201,19 +1203,19 @@ fn ref_json(r: &Ref) -> Value {
 // ── public entry points ────────────────────────────────────────────────────
 
 thread_local! {
-    static QUERY_PYTHON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BY_QUERIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-fn query_python() -> bool {
-    QUERY_PYTHON.with(|q| q.get())
+fn by_queries() -> bool {
+    BY_QUERIES.with(|q| q.get())
 }
 
-/// `extract_for` with Python read by the query cursors, as the other languages are, instead of pytags.rs: what
-/// tests/pytags.rs holds the two to.
+/// `extract_for` with every language read by the query cursors, Python and PHP too instead of pytags.rs and
+/// phptags.rs: what tests/pytags.rs and tests/phptags.rs hold the two to.
 #[doc(hidden)]
 pub fn extract_for_by_queries(id: &str, path: &str, text: &str) -> Result<Value, String> {
-    QUERY_PYTHON.with(|q| q.set(true));
+    BY_QUERIES.with(|q| q.set(true));
     let r = extract_for(id, path, text);
-    QUERY_PYTHON.with(|q| q.set(false));
+    BY_QUERIES.with(|q| q.set(false));
     r
 }
 

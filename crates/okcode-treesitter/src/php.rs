@@ -14,7 +14,6 @@
 //!   `=php:JSON`                    (once per file) the file's namespace, imports, functions and classes: `Table`
 use crate::arena::{txt, Arena, NONE};
 use std::collections::{HashMap, HashSet};
-use tree_sitter::Node;
 
 #[derive(Default)]
 pub struct Facts {
@@ -591,8 +590,8 @@ impl<'t, 's> P<'t, 's> {
     }
 }
 
-pub fn facts(root: Node, s: &[u8]) -> Facts {
-    let mut p = P { a: Arena::new(root), s, scope: vec![], class: vec![], ns: Some(String::new()), shadow: HashSet::new(), uses: HashSet::new(), classes: HashSet::new(), funcs: HashSet::new(), number: HashMap::new(), use_class: HashMap::new() };
+pub fn facts(a: Arena, s: &[u8]) -> Facts {
+    let mut p = P { a, s, scope: vec![], class: vec![], ns: Some(String::new()), shadow: HashSet::new(), uses: HashSet::new(), classes: HashSet::new(), funcs: HashSet::new(), number: HashMap::new(), use_class: HashMap::new() };
     let mut out = Facts::default();
     let len = p.a.n.len();
     (p.scope, p.class) = (vec![NONE; len], vec![NONE; len]);
@@ -853,6 +852,7 @@ pub fn facts(root: Node, s: &[u8]) -> Facts {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use tree_sitter::Node;
 
     /// Time of `f` at n and 4n (the best of several, so a busy machine only ever hides a ratio): linear
     /// is 4, n log n under 5, quadratic 16.
@@ -918,7 +918,7 @@ pub(crate) mod tests {
         ];
         for (what, text) in cases {
             scales_on(what, tree_sitter_php::LANGUAGE_PHP.into(), 2500, &*text, |r, s| {
-                facts(r, s);
+                facts(Arena::new(r), s);
             });
         }
     }

@@ -64,6 +64,8 @@ const SLUG_MAX: usize = 40;
 const LOAD_PAGE: usize = 256;
 /// The same for reads decoded in place (only bytes are alive per page, so a page can be larger).
 const LOAD_PAGE_RAW: usize = 1024;
+/// Rows per range of a parallel scan at least (`scan_rows_raw_par`).
+const PAR_SCAN_MIN: usize = 1024;
 
 /// store.js `fts` option.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -1742,11 +1744,26 @@ impl Store {
     /// entry handed over as its key and a cursor at its value. Ok(false) = this bridge cannot hand
     /// over raw replies (use `scan_rows`).
     fn scan_rows_raw(&self, ty: &str, each: &mut dyn FnMut(&str, &mut Pull) -> Result<()>) -> Result<bool> {
+        self.scan_rows_raw_range(ty, None, None, each)
+    }
+
+    /// `scan_rows_raw` over the rows of `ty` with keys in [`from`, `to`) (None: unbounded).
+    fn scan_rows_raw_range(&self, ty: &str, from: Option<&Value>, to: Option<&Value>, each: &mut dyn FnMut(&str, &mut Pull) -> Result<()>) -> Result<bool> {
         let bad = |e: String| Error::msg(format!("okdb reply: {e}"));
         let mut after: Option<String> = None;
+        let mut first = true;
         loop {
+            let page = LOAD_PAGE_RAW;
             let mut opts = Map::new();
-            opts.insert("limit".into(), json!(LOAD_PAGE_RAW));
+            opts.insert("limit".into(), json!(page));
+            if let Some(t) = to {
+                opts.insert("end".into(), t.clone());
+                opts.insert("inclusiveEnd".into(), Value::Bool(false));
+            }
+            if let (true, Some(f)) = (first, from) {
+                opts.insert("start".into(), f.clone());
+            }
+            first = false;
             if let Some(k) = after.take() {
                 opts.insert("start".into(), Value::String(k));
                 opts.insert("exclusiveStart".into(), Value::Bool(true));
@@ -1805,10 +1822,63 @@ impl Store {
                 let v = okcode_okdb::wire::decode(&bytes).map_err(bad)?;
                 return okcode_okdb::envelope(0, v).map(|_| false).map_err(crate::db::berr);
             }
-            if n < LOAD_PAGE_RAW || after.is_none() {
+            if n < page || after.is_none() {
                 return Ok(true);
             }
         }
+    }
+
+    /// `scan_rows_raw` split into `parts` ranges of the key order read on threads of their own (reads run on any thread):
+    /// each range gets a fresh visitor from `make`, and the visitors come back in key order (the rows each saw are the
+    /// rows a single scan would have handed over, in the same order). A small type is one range. Ok(None) = this
+    /// okdb cannot read in place (the caller scans the ordinary way).
+    fn scan_rows_raw_par<V: Send>(&self, ty: &str, make: &(dyn Fn() -> V + Sync), visit: &(dyn Fn(&mut V, &str, &mut Pull) -> Result<()> + Sync)) -> Result<Option<Vec<V>>> {
+        let total = self.env_call("getCount", vec![json!(ty), json!({})]).ok().and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let parts = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(total / PAR_SCAN_MIN).max(1);
+        if parts == 1 {
+            let mut v = make();
+            let ok = self.scan_rows_raw(ty, &mut |k, p| visit(&mut v, k, p))?;
+            return Ok(ok.then(|| vec![v]));
+        }
+        // The ranges are bounded by KEYS (the key at every chunk-th position): rows written meanwhile fall in one range,
+        // never in two or in none.
+        let chunk = total.div_ceil(parts);
+        let mut bounds: Vec<Value> = Vec::new();
+        for i in 1..parts {
+            match self.env_call("getKeys", vec![json!(ty), json!({ "offset": i * chunk, "limit": 1 })]) {
+                Ok(Value::Array(mut a)) if !a.is_empty() => {
+                    let k = a.remove(0);
+                    if bounds.last().is_none_or(|b| *b != k) {
+                        bounds.push(k);
+                    }
+                }
+                _ => break,
+            }
+        }
+        let parts = bounds.len() + 1;
+        let bounds = &bounds;
+        let got: Vec<Result<(bool, V)>> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..parts)
+                .map(|i| {
+                    s.spawn(move || -> Result<(bool, V)> {
+                        let mut v = make();
+                        let (from, to) = (i.checked_sub(1).map(|j| &bounds[j]), bounds.get(i));
+                        let ok = self.scan_rows_raw_range(ty, from, to, &mut |k, p| visit(&mut v, k, p))?;
+                        Ok((ok, v))
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(Error::msg("a range scan panicked")))).collect()
+        });
+        let mut out = Vec::with_capacity(parts);
+        for r in got {
+            let (ok, v) = r?;
+            if !ok {
+                return Ok(None);
+            }
+            out.push(v);
+        }
+        Ok(Some(out))
     }
 
     /// One stored file row, decoded in place into a record (same result as `FileRecord::from_map`).
@@ -1927,12 +1997,16 @@ impl Store {
     pub fn load(&self) -> Result<Loaded> {
         let bad = |e: String| Error::msg(format!("okdb reply: {e}"));
         let mut files: IndexMap<String, FileRecord> = IndexMap::new();
-        let in_place = self.scan_rows_raw(FILES, &mut |rel, p| {
+        let parts = self.scan_rows_raw_par(FILES, &Vec::new, &|out: &mut Vec<(String, FileRecord)>, rel, p| {
             if let Some(rec) = Self::file_from_pull(rel, p).map_err(bad)? {
-                files.insert(rel.to_string(), rec);
+                out.push((rel.to_string(), rec));
             }
             Ok(())
         })?;
+        let in_place = parts.is_some();
+        for part in parts.into_iter().flatten() {
+            files.extend(part);
+        }
         if !in_place {
             self.scan_rows(FILES, |rel, v| {
                 let Value::Object(mut o) = v else { return };
@@ -2263,10 +2337,9 @@ impl Store {
 
     /// The stored symbols for which `keep(name, path, doc, kind)` holds, streamed: each row's few
     /// string fields are read in place and only kept rows are decoded (no symbol table in memory).
-    pub fn symbols_matching(&self, keep: &mut dyn FnMut(&str, &str, &str, &str) -> bool) -> Result<Vec<Value>> {
-        let mut out: Vec<Value> = Vec::new();
+    pub fn symbols_matching(&self, keep: &(dyn Fn(&str, &str, &str, &str) -> bool + Sync)) -> Result<Vec<Value>> {
         let bad = |e: String| Error::msg(format!("okdb reply: {e}"));
-        let in_place = self.scan_rows_raw(SYMBOLS, &mut |_, p| {
+        let parts = self.scan_rows_raw_par(SYMBOLS, &Vec::new, &|out: &mut Vec<Value>, _, p| {
             let start = p.pos();
             let Some(n) = p.map_len().map_err(bad)? else { return Ok(()) };
             let (mut name, mut path, mut doc, mut kind) = (None, None, None, None);
@@ -2303,6 +2376,11 @@ impl Store {
             }
             Ok(())
         })?;
+        let mut out: Vec<Value> = Vec::new();
+        let in_place = parts.is_some();
+        for part in parts.into_iter().flatten() {
+            out.extend(part);
+        }
         if !in_place {
             self.scan_rows(SYMBOLS, |_, v| {
                 let g = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();

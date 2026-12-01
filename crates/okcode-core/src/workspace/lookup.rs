@@ -1162,7 +1162,7 @@ impl Workspace {
         // Substring matching still runs and merges: FTS misses partial identifiers.
         // With the symbol table not in memory, the match streams from the store (rows read in place).
         let streamed: Option<Vec<Value>> = match store {
-            Some(st) if self.read_ix().symbols_pending => Some(st.symbols_matching(&mut |name, path, doc, k| {
+            Some(st) if self.read_ix().symbols_pending => Some(st.symbols_matching(&|name, path, doc, k| {
                 if kind.is_some_and(|want| want != k) {
                     return false;
                 }

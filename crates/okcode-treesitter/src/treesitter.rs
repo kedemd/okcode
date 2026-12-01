@@ -43,7 +43,8 @@ struct Cfg {
     decorators: Option<Decorators>,
 }
 
-static LANGUAGES: &[Cfg] = &[
+const LANGUAGE_COUNT: usize = 9;
+static LANGUAGES: [Cfg; LANGUAGE_COUNT] = [
     Cfg {
         id: "typescript",
         exts: &[".ts", ".mts", ".cts"],
@@ -258,19 +259,22 @@ pub fn lang_of(path: &str) -> &'static str {
 
 // ── grammar cache ──────────────────────────────────────────────────────────
 
+/// A thread's parser for one grammar (a `Parser` is not shared between threads; the queries are: `queries`).
 struct Grammar {
     parser: RefCell<Parser>,
     lang: Language,
     id: &'static str,
     tsx: bool,
-    /// the tags and imports queries, compiled when first run (Python's are not run: pytags.rs)
-    queries: std::cell::OnceCell<Result<(Query, Option<Query>), String>>,
 }
 
 impl Grammar {
-    fn queries(&self) -> Result<&(Query, Option<Query>), String> {
+    /// The tags and imports queries, compiled once per process when first run (Python's are not run:
+    /// pytags.rs) and shared by every parse thread.
+    fn queries(&self) -> Result<&'static (Query, Option<Query>), String> {
+        static QUERIES: [OnceLock<Result<(Query, Option<Query>), String>>; 2 * LANGUAGE_COUNT] = [const { OnceLock::new() }; 2 * LANGUAGE_COUNT];
         let (id, lang) = (self.id, &self.lang);
-        self.queries
+        let at = LANGUAGES.iter().position(|c| c.id == id).ok_or_else(|| format!("{id}: no queries"))?;
+        QUERIES[2 * at + usize::from(self.tsx)]
             .get_or_init(|| {
                 let query = Query::new(lang, &query_text_for(id, self.tsx)).map_err(|e| format!("{id} tags query: {e}"))?;
                 let import_query = Some(Query::new(lang, import_query_text_for(id)).map_err(|e| format!("{id} imports query: {e}"))?);
@@ -347,7 +351,7 @@ fn grammar_for(id: &str, path: &str) -> Result<Rc<Grammar>, String> {
     let lang = language_for(id, tsx);
     let mut parser = Parser::new();
     parser.set_language(&lang).map_err(|e| e.to_string())?;
-    let g = Rc::new(Grammar { parser: RefCell::new(parser), lang, id: cfg.id, tsx, queries: std::cell::OnceCell::new() });
+    let g = Rc::new(Grammar { parser: RefCell::new(parser), lang, id: cfg.id, tsx });
     GRAMMARS.with(|m| m.borrow_mut().insert(key, g.clone()));
     Ok(g)
 }
@@ -1320,7 +1324,7 @@ pub fn jsx_fallback_version_tag() -> String {
 /// `LANGUAGES` as plain data (id -> { id, exts, tsxExts, queryVersion, importQueryVersion }).
 pub fn languages_json() -> Value {
     let mut o = serde_json::Map::new();
-    for c in LANGUAGES {
+    for c in &LANGUAGES {
         o.insert(c.id.into(), json!({
             "id": c.id, "exts": c.exts, "tsxExts": c.tsx_exts,
             "queryVersion": c.query_version, "importQueryVersion": c.import_query_version,

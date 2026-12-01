@@ -977,6 +977,18 @@ pub(crate) fn remove_links_lock(db: &DbHost, env_name: &str) {
     let _ = std::fs::remove_file(db.path().join(format!("{env_name}.links.lock")));
 }
 
+/// The arguments of an index lookup, `byIndex` (rows whose index `field` starts with `prefix`, in index order, at most
+/// `limit`): an env read, served on the calling thread like any other (a `query` goes through the owner thread, behind
+/// whatever it is doing: a build, a commit).
+fn by_index(ty: &str, field: &str, prefix: Value, limit: Option<usize>) -> Vec<Value> {
+    let mut o = Map::new();
+    o.insert("prefix".into(), Value::Array(vec![prefix]));
+    if let Some(n) = limit {
+        o.insert("limit".into(), json!(n));
+    }
+    vec![json!(ty), json!([field]), Value::Object(o)]
+}
+
 fn row_str<'a>(row: &'a Value, k: &str) -> Option<&'a str> {
     row.get(k).and_then(Value::as_str)
 }
@@ -1615,7 +1627,7 @@ impl Store {
         if let Some(r) = self.ids.read().ok()?.by_id.get(&id).cloned() {
             return Some(r);
         }
-        let hits = self.env_call("query", vec![json!(FILEIDS), json!({ "id": id }), json!({ "index": ["id"], "prefix": [id], "limit": 1 })]).ok()?;
+        let hits = self.env_call("byIndex", by_index(FILEIDS, "id", json!(id), Some(1))).ok()?;
         let rel = hits.as_array()?.first()?.get("key")?.as_str()?.to_string();
         let mut g = self.ids.write().ok()?;
         let r: Arc<str> = Arc::from(rel.as_str());
@@ -2180,7 +2192,7 @@ impl Store {
         }
         let rels: Vec<&String> = if fresh { Vec::new() } else { files.iter().map(|f| &f.0).chain(removed.iter()).collect() };
         let stale_reqs: Vec<BatchCall> =
-            rels.iter().map(|rel| self.env_req("query", vec![json!(CALLS), json!({ "file": self.file_key(rel) }), json!({ "index": ["file"], "prefix": [self.file_key(rel)] })])).collect();
+            rels.iter().map(|rel| self.env_req("byIndex", by_index(CALLS, "file", self.file_key(rel), None))).collect();
         let stale: Vec<Vec<Value>> = self
             .db
             .call_batch(false, stale_reqs)?
@@ -2247,11 +2259,7 @@ impl Store {
             "target" => self.enc_target(value),
             _ => json!(value),
         };
-        let mut opts = json!({ "index": [field], "prefix": [key] });
-        if let Some(n) = limit {
-            opts["limit"] = json!(n + 1);
-        }
-        let hits = self.env_call("query", vec![json!(CALLS), json!({ field: key }), opts])?;
+        let hits = self.env_call("byIndex", by_index(CALLS, field, key, limit.map(|n| n + 1)))?;
         let mut rows: Vec<Value> = match hits {
             Value::Array(a) => a
                 .into_iter()
@@ -2276,7 +2284,7 @@ impl Store {
             ("target", Some(r)) if self.id_of(r).is_some() => format!("{}#", fid36(self.id_of(r).unwrap_or(0))),
             _ => prefix.to_string(),
         };
-        let hits = self.env_call("query", vec![json!(CALLS), json!({}), json!({ "index": [field], "startIndex": [enc], "endIndex": [format!("{enc}\u{10FFFF}")] })])?;
+        let hits = self.env_call("byIndex", vec![json!(CALLS), json!([field]), json!({ "start": [enc], "end": [format!("{enc}\u{10FFFF}")], "inclusiveEnd": true })])?;
         let rows: Vec<Value> = match hits {
             Value::Array(a) => a
                 .into_iter()
@@ -2312,7 +2320,7 @@ impl Store {
         let mut out: HashMap<String, Vec<crate::record::Sym>> = HashMap::new();
         for chunk in rels.chunks(256) {
             let reqs: Vec<BatchCall> =
-                chunk.iter().map(|r| self.env_req("query", vec![json!(SYMBOLS), json!({ "file": self.file_key(r) }), json!({ "index": ["file"], "prefix": [self.file_key(r)] })])).collect();
+                chunk.iter().map(|r| self.env_req("byIndex", by_index(SYMBOLS, "file", self.file_key(r), None))).collect();
             for (rel, got) in chunk.iter().zip(self.db.call_batch(false, reqs)?) {
                 let Ok(Value::Array(hits)) = got else { continue };
                 let mut list: Vec<crate::record::Sym> = hits
@@ -2373,7 +2381,7 @@ impl Store {
         let mut out: HashMap<String, Vec<Value>> = HashMap::new();
         for chunk in rels.chunks(256) {
             let reqs: Vec<BatchCall> =
-                chunk.iter().map(|r| self.env_req("query", vec![json!(CALLS), json!({ "file": self.file_key(r) }), json!({ "index": ["file"], "prefix": [self.file_key(r)] })])).collect();
+                chunk.iter().map(|r| self.env_req("byIndex", by_index(CALLS, "file", self.file_key(r), None))).collect();
             for (rel, got) in chunk.iter().zip(self.db.call_batch(false, reqs)?) {
                 let Ok(Value::Array(hits)) = got else { continue };
                 let rows: Vec<Value> = hits
@@ -2479,7 +2487,7 @@ impl Store {
 
     /// The stored symbols named `name` (the okdb `name` index), at most `limit`.
     pub fn symbols_named(&self, name: &str, limit: usize) -> Result<(Vec<Value>, bool)> {
-        let hits = self.env_call("query", vec![json!(SYMBOLS), json!({ "name": name }), json!({ "index": ["name"], "prefix": [name], "limit": limit + 1 })])?;
+        let hits = self.env_call("byIndex", by_index(SYMBOLS, "name", json!(name), Some(limit + 1)))?;
         let mut rows: Vec<Value> = match hits {
             Value::Array(a) => a
                 .into_iter()
@@ -2529,7 +2537,7 @@ impl Store {
             let stale_reqs: Vec<BatchCall> = removals
                 .iter()
                 .chain(staged.iter().map(|f| &f.rel))
-                .map(|rel| self.env_req("query", vec![json!(SYMBOLS), json!({ "file": self.file_key(rel) }), json!({ "index": ["file"], "prefix": [self.file_key(rel)] })]))
+                .map(|rel| self.env_req("byIndex", by_index(SYMBOLS, "file", self.file_key(rel), None)))
                 .collect();
             let stale: Vec<Vec<Value>> = self
                 .db

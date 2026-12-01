@@ -6,9 +6,14 @@
 //! differs by surface in the compact form is only how the next call is spelled (`--offset 8` vs `offset=8`).
 pub mod js;
 mod calls;
+mod defs;
 mod full_cli;
 mod full_tool;
+mod sig;
 mod sites;
+
+pub use defs::paged;
+pub use sig::clean as clean_signature;
 
 pub use calls::{ambiguous_limit, INLINE_MAX_DEFS, INLINE_MAX_SITES};
 pub(crate) use full_tool::push_capped;
@@ -71,7 +76,10 @@ pub fn impact_symbol(r: &Value, v: &View) -> String {
 }
 
 /// find (definitions), CLI: a non-empty result.
-pub fn find_cli(hits: &Value, _v: &View) -> String {
+pub fn find_cli(hits: &Value, v: &View) -> String {
+    if !v.full {
+        return defs::find_cli(hits, v);
+    }
     full_cli::find(hits)
 }
 
@@ -81,16 +89,25 @@ pub fn refs_cli(hits: &Value, q: &str, _v: &View) -> String {
 }
 
 /// importers, CLI: an ok result with importers.
-pub fn importers_cli(r: &Value, _v: &View) -> String {
+pub fn importers_cli(r: &Value, v: &View) -> String {
+    if !v.full {
+        return defs::importers_cli(r, v);
+    }
     full_cli::importers(r)
 }
 
 /// code_find's rows: definitions, or uses with `uses` (the heading and footers are the tool's).
-pub fn find_rows_tool(hits: &[Value], uses: bool, _v: &View) -> String {
+pub fn find_rows_tool(hits: &[Value], uses: bool, v: &View) -> String {
+    if !v.full && !uses {
+        return defs::find_rows(hits).join("\n");
+    }
     full_tool::find_rows(hits, uses)
 }
 
 /// outline of one file in pieces (an ok result, not a library folder); `importers` is importers({ limit: 8 }).
-pub fn outline(o: &Value, importers: Option<&Value>, what: &str, _v: &View) -> String {
+pub fn outline(o: &Value, importers: Option<&Value>, what: &str, v: &View) -> String {
+    if !v.full {
+        return defs::outline(o, importers, what, v);
+    }
     full_tool::outline(o, importers, what)
 }

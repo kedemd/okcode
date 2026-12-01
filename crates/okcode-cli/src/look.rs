@@ -307,7 +307,8 @@ pub fn importers(w: &Ws) -> R {
     }
     let list = items(&r["importers"]);
     if list.is_empty() {
-        out(&format!("nothing in {} imports it (resolved edges only — see refs for a text scan)", u(&r, "file")));
+        let hint = if w.view().full { "see refs for a text scan" } else { "see refs" };
+        out(&format!("nothing in {} imports it (resolved edges only — {hint})", u(&r, "file")));
         return Ok(());
     }
     out(&render::importers_cli(&r, &w.view()));

@@ -1,0 +1,5 @@
+hub.ts  15 lines, 8 symbols
+  1-5 class Hub
+    2-4 hit()
+  6-8 class Other
+[3 of 8 — --offset 3]

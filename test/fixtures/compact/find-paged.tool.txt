@@ -1,0 +1,5 @@
+Definitions of "hit" in compact:
+hub.ts
+  10 fn Third.hit()
+  13 fn Fourth.hit()
+[3-4 of 9 — offset=4]

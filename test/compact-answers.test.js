@@ -57,6 +57,16 @@ const CASES = [
     ['impact-mixed', 'cli', ['impact', 'lib/util.ts#Repo.save']],
     ['impact-unique', 'cli', ['impact', 'wp_thing']],
     ['impact-summarised', 'cli', ['impact', 'Hub.hit']],
+    ['find', 'cli', ['find', 'save']],
+    ['find', 'tool', ['code_find', { query: 'save' }]],
+    ['find-paged', 'cli', ['find', 'hit', '--limit', '2']],
+    ['find-paged', 'tool', ['code_find', { query: 'hit', limit: 2, offset: 2 }]],
+    ['outline-py', 'cli', ['outline', 'py/mod.py']],
+    ['outline-ts', 'tool', ['code_outline', { file: 'lib/util.ts' }]],
+    ['outline-paged', 'cli', ['outline', 'hub.ts', '--limit', '3']],
+    ['outline-md', 'cli', ['outline', 'README.md']],
+    ['importers', 'cli', ['importers', 'lib/util.ts']],
+    ['importers-none', 'cli', ['importers', 'hub.ts']],
 ];
 
 describe('compact answers (golden files)', () => {

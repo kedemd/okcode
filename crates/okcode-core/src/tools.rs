@@ -1768,7 +1768,12 @@ impl<'a> Cx<'a> {
                 js_str(x)
             }
         };
-        let continuation = if truthy(get(hp, "truncated")) && !get(hp, "next").is_null() {
+        let view = self.view(a);
+        let compact = !view.full && !uses;
+        let continuation = if compact && truthy(get(hp, "truncated")) && !get(hp, "next").is_null() {
+            let total = if truthy(get(hp, "capped")) { coalesce(hp, &["atLeast", "total"]) } else { get(hp, "total") };
+            format!("\n{}", render::paged(&view, offset.max(0.0) as usize, h.items.len(), total, truthy(get(hp, "capped")), get(hp, "next")).unwrap_or_default())
+        } else if truthy(get(hp, "truncated")) && !get(hp, "next").is_null() {
             format!(
                 "\n  [showing {} of {} — continue with offset={}]",
                 h.items.len(),
@@ -1780,7 +1785,7 @@ impl<'a> Cx<'a> {
         } else {
             String::new()
         };
-        let rows = render::find_rows_tool(h.items, uses, &self.view(a));
+        let rows = render::find_rows_tool(h.items, uses, &view);
         let building = match (get(hp, "symbolIndex").as_str() == Some("building"), get(hp, "contentIndex").as_str() == Some("building")) {
             (true, true) => "\n  [the full-text indexes are still being built: names match by substring only, no prose or file-text hits yet]",
             (true, false) => "\n  [the symbol index is still being built: names match by substring only, no prose hits yet]",

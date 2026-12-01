@@ -1,0 +1,6 @@
+Definitions of "save" in compact:
+fn Repo.save()  lib/util.ts:5
+fn Store.save()  lib/store.ts:2
+app/main.ts
+  9-13 fn other(thing: any, box: any)
+  3-8 fn run()

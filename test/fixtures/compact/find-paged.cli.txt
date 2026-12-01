@@ -1,0 +1,4 @@
+hub.ts
+  7 fn Other.hit()
+  2-4 fn Hub.hit()
+[2 of 9 — --offset 2]

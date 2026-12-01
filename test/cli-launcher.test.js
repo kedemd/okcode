@@ -56,7 +56,7 @@ describe('the okcode launcher', { skip }, () => {
     const works = (bin, env) => {
         const r = exec(process.execPath, [bin, 'find', 'add', '--store', path.join(base, `st${++n}`)], env);
         assert.equal(r.status, 0, r.stderr);
-        assert.match(r.stdout, /a\.js:1-1/);
+        assert.match(r.stdout, /a\.js:1\b/);
     };
 
     {
@@ -74,7 +74,7 @@ describe('the okcode launcher', { skip }, () => {
             fs.symlinkSync('../@kedem/okcode/bin/okcode.js', path.join(nm, '.bin/okcode'));
             const viaBin = exec(path.join(nm, '.bin/okcode'), ['find', 'add', '--store', path.join(base, `st${++n}`)], env);
             assert.equal(viaBin.status, 0, viaBin.stderr);
-            assert.match(viaBin.stdout, /a\.js:1-1/);
+            assert.match(viaBin.stdout, /a\.js:1\b/);
             // nested: the host has another okdb
             nm = path.join(L, 'nested/node_modules');
             bin = putOkcode(path.join(nm, '@kedem/okcode'));

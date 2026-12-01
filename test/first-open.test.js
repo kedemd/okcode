@@ -9,6 +9,7 @@ const path = require('path');
 const { spawn, spawnSync } = require('child_process');
 const OKDB = require('@kedem/okdb');
 const oc = require('../lib/okcode');
+const { rmShm } = require('./helpers/shm');
 
 const ROUNDS = Number(process.env.OKCODE_FIRST_OPEN_ROUNDS || 3);
 const PROCS = 8;
@@ -16,7 +17,7 @@ const dirs = [];
 const kids = new Set();
 after(() => {
     for (const k of kids) k.kill('SIGKILL');
-    for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
+    for (const d of dirs) { fs.rmSync(d, { recursive: true, force: true }); rmShm(d); }
 });
 function fixture() {
     const base = fs.mkdtempSync(path.join(os.tmpdir(), 'okcode-first-'));

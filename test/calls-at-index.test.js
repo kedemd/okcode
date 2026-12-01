@@ -6,6 +6,7 @@
 const { describe, it, after } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
+const { rmShm } = require('./helpers/shm');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
@@ -13,7 +14,7 @@ const OKDB = require('@kedem/okdb');
 const oc = require('../lib/okcode');
 
 const tmp = [];
-after(() => { for (const d of tmp) fs.rmSync(d, { recursive: true, force: true }); });
+after(() => { for (const d of tmp) { fs.rmSync(d, { recursive: true, force: true }); rmShm(d); } });
 function area() {
     const base = fs.mkdtempSync(path.join(os.tmpdir(), 'okcode-cai-'));
     tmp.push(base);

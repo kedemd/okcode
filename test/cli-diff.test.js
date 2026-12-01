@@ -10,6 +10,7 @@
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
+const { rmShm } = require('./helpers/shm');
 const http = require('http');
 const os = require('os');
 const path = require('path');
@@ -136,6 +137,7 @@ describe('bin/okcode.js and the standalone binary are the same CLI', { skip }, (
         }
         if (process.env.OKCODE_DIFF_REPORT) fs.writeFileSync(process.env.OKCODE_DIFF_REPORT, differences.map((d) => JSON.stringify(d) + '\n').join(''));
         fs.rmSync(base, { recursive: true, force: true });
+        rmShm(base);
     });
 
     const norm = (side, s) =>

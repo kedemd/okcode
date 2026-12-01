@@ -6,6 +6,7 @@
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
+const { rmShm } = require('./helpers/shm');
 const os = require('os');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
@@ -31,7 +32,7 @@ describe('the okcode launcher', { skip }, () => {
         fs.mkdirSync(proj);
         fs.writeFileSync(path.join(proj, 'a.js'), 'function add() { return 1; }\n');
     });
-    after(() => fs.rmSync(base, { recursive: true, force: true }));
+    after(() => { fs.rmSync(base, { recursive: true, force: true }); rmShm(base); });
 
     // okcode as npm unpacks it: bin, lib/native, package.json, native/
     function putOkcode(dir, { native = true } = {}) {

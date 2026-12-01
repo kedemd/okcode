@@ -5,13 +5,14 @@
 const { describe, it, after } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
+const { rmShm } = require('./helpers/shm');
 const path = require('path');
 const { spawn } = require('child_process');
 const { tmpRoot } = require('./fixtures/code-fixture');
 
 const CHILD = path.join(__dirname, 'fixtures/sync-child.js');
 const dirs = [];
-after(() => dirs.forEach((d) => fs.rmSync(d, { recursive: true, force: true })));
+after(() => dirs.forEach((d) => { fs.rmSync(d, { recursive: true, force: true }); rmShm(d); }));
 function child(root, dir, kill) {
     return new Promise((resolve, reject) => {
         const e = { ...process.env, OKCODE_TEST_SYNC_CHUNK: '2' };

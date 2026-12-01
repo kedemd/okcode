@@ -124,7 +124,12 @@ struct Ctx<'a> {
     index: std::cell::RefCell<HashMap<String, std::rc::Rc<PathIndex>>>,
     /// what every PHP file declares (php_calls.rs)
     php: &'a php_calls::Defs<'a>,
+    /// per file, built when first asked: what each local name is bound to by its imports (`binding`)
+    binds: std::cell::RefCell<HashMap<String, std::rc::Rc<Bindings>>>,
 }
+
+/// A file's import bindings: local name → (target rel or "", the imported name).
+type Bindings = rustc_hash::FxHashMap<String, (String, String)>;
 
 /// A file's symbols by path: how many share it and whether all are top-level, the first one's kind and position.
 type PathIndex = rustc_hash::FxHashMap<String, (usize, bool, String, usize)>;
@@ -250,23 +255,37 @@ impl<'a> Ctx<'a> {
     /// What the local name `local` is bound to by this file's imports: Some((target rel or "" when the
     /// module did not resolve, the imported name)). `*` / module imports give the imported name `*`.
     fn binding(&self, rel: &str, local: &str) -> Option<(String, String)> {
+        if let Some(b) = self.binds.borrow().get(rel) {
+            return b.get(local).cloned();
+        }
+        let b = std::rc::Rc::new(self.bindings(rel));
+        let got = b.get(local).cloned();
+        self.binds.borrow_mut().insert(rel.to_string(), b);
+        got
+    }
+
+    /// Every local name `binding` answers for `rel`: the first import that binds it (edges in order; within one,
+    /// a named import, then the edge's own name, then a module by its base name).
+    fn bindings(&self, rel: &str) -> Bindings {
+        let mut m = Bindings::default();
         for e in self.edges.imports_of(rel) {
-            if let Some(n) = e.names.iter().flatten().find(|n| n.local.as_deref() == Some(local)) {
-                let imported = n.imported.clone().unwrap_or_else(|| local.to_string());
-                return Some((e.to.clone(), imported));
+            for n in e.names.iter().flatten() {
+                if let Some(l) = &n.local {
+                    m.entry(l.clone()).or_insert_with(|| (e.to.clone(), n.imported.clone().unwrap_or_else(|| l.clone())));
+                }
             }
-            if e.name.as_deref() == Some(local) {
-                return Some((e.to.clone(), local.to_string()));
+            if let Some(name) = &e.name {
+                m.entry(name.clone()).or_insert_with(|| (e.to.clone(), name.clone()));
             }
             // a module bound by its own name: Go `import "x/pkg"` → pkg, Python `import mod`
             let from = e.from.as_deref().unwrap_or("");
             let base = from.rsplit(['/', '.']).next().unwrap_or("");
             let module_kind = matches!(e.kind.as_deref(), Some("import") | Some("modimport"));
-            if module_kind && e.names.as_ref().map_or(true, |n| n.is_empty()) && !base.is_empty() && base == local {
-                return Some((e.to.clone(), "*".to_string()));
+            if module_kind && e.names.as_ref().map_or(true, |n| n.is_empty()) && !base.is_empty() {
+                m.entry(base.to_string()).or_insert_with(|| (e.to.clone(), "*".to_string()));
             }
         }
-        None
+        m
     }
 
     /// The definition `name` exported by `rel`, one re-export hop deep: (rel, path).
@@ -1976,7 +1995,7 @@ impl Workspace {
                 }
                 self.ensure_file_symbols(&need)?;
                 let ix = self.read_ix();
-                let ctx = Ctx { files: &ix.files, edges: &edges, defined: Some(&defined), exports: &exports, index: Default::default(), php: &php };
+                let ctx = Ctx { files: &ix.files, edges: &edges, defined: Some(&defined), exports: &exports, index: Default::default(), binds: Default::default(), php: &php };
                 let out = chunk
                     .iter()
                     .filter(|rel| !is_doc(rel))
@@ -2511,7 +2530,7 @@ mod tests {
         for f in ix.values().filter(|f| f.lang == "php") {
             php.add(&php_calls::Table::of(&f.rel, &refs::of_values(&refs_in(f))));
         }
-        let ctx = Ctx { files: &ix, edges: &edges, defined: None, exports: &exports, index: Default::default(), php: &php };
+        let ctx = Ctx { files: &ix, edges: &edges, defined: None, exports: &exports, index: Default::default(), binds: Default::default(), php: &php };
         let mut out = Vec::new();
         for f in ix.values() {
             for r in expand_all(ctx.rows_of(f, &refs::of_values(&refs_in(f)))).into_iter().filter(|r| r["kind"] == kind) {
@@ -3096,7 +3115,7 @@ mod tests {
                         let t = std::time::Instant::now();
                         let r = refs::of_values(&r);
                         php.add(&php_calls::Table::of("a.x", &r));
-                        let ctx = Ctx { files: &ix, edges: &edges, defined: None, exports: &exports, index: Default::default(), php: &php };
+                        let ctx = Ctx { files: &ix, edges: &edges, defined: None, exports: &exports, index: Default::default(), binds: Default::default(), php: &php };
                         let rows = ctx.rows_of(&ix["a.x"], &r);
                         assert!(rows.iter().filter(|r| r["status"] == "resolved").count() >= 3 * n);
                         t.elapsed().as_secs_f64()
@@ -3116,7 +3135,7 @@ mod tests {
                 let php = php_calls::Defs::default();
                 (0..5)
                     .map(|_| {
-                        let ctx = Ctx { files: &ix, edges: &edges, defined: None, exports: &exports, index: Default::default(), php: &php };
+                        let ctx = Ctx { files: &ix, edges: &edges, defined: None, exports: &exports, index: Default::default(), binds: Default::default(), php: &php };
                         let r = refs::of_values(&refs);
                         let t = std::time::Instant::now();
                         ctx.rows_of(&ix["a.x"], &r);

@@ -247,8 +247,18 @@ fn clean_as(kind: &str, name: &str, qualified: &str, signature: &str, file: &str
     let is_fn = matches!(kind, "function" | "method" | "constructor" | "getter" | "setter");
     let is_type = TYPE_KINDS.contains(&kind);
     if !is_fn && !is_type {
-        // a constant, a variable, a property: the declaration as written
-        return raw.to_string();
+        // a constant, a variable, a property: the declaration as written; a member also says its kind and
+        // qualified name (`prop Author.name  name = models.CharField(...)`: the next call needs file#Author.name)
+        if qualified == name {
+            return raw.to_string();
+        }
+        let k = match kind {
+            "property" => "prop",
+            "constant" => "const",
+            "variable" => "var",
+            k => k,
+        };
+        return format!("{k} {qualified}  {raw}");
     }
     let sig = strip_attributes(raw);
     let found = if is_fn { fn_name_at(sig, name) } else { type_name_at(sig, name) };
@@ -317,6 +327,9 @@ mod tests {
         assert_eq!(clean("class", "Signer", "Signer", "class Signer(Base, metaclass=M)", "s.py"), "class Signer(Base, metaclass=M)");
         assert_eq!(clean("class", "Inner", "Outer.Inner", "class Inner:", "s.py"), "class Outer.Inner");
         assert_eq!(clean("constant", "X", "X", "X = \"abc\"", "s.py"), "X = \"abc\"");
+        assert_eq!(clean("property", "name", "Author.name", "name = models.CharField(max_length=50)", "m.py"), "prop Author.name  name = models.CharField(max_length=50)");
+        assert_eq!(clean("constant", "MAX", "Cfg.MAX", "MAX = 3", "m.py"), "const Cfg.MAX  MAX = 3");
+        assert_eq!(clean_member("property", "name", "name = models.CharField()", "m.py"), "name = models.CharField()");
         // brackets and colons inside strings and types, PEP 695
         assert_eq!(clean("function", "f", "f", "def f(sep=\")\", x=1) -> str:", "m.py"), "fn f(sep=\")\", x=1) -> str");
         assert_eq!(clean("function", "f", "f", "def f(x) -> Literal[\"a:b\"]:", "m.py"), "fn f(x) -> Literal[\"a:b\"]");

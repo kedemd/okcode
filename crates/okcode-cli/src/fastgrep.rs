@@ -27,6 +27,10 @@ pub fn try_run(b: &Boot, a: &Args) -> Option<Result<(), Exit>> {
     if b.shared_store || std::env::var("OKCODE_GREP_FAST").as_deref() == Ok("0") || !b.root.is_dir() {
         return None;
     }
+    // flags about the store (validated, and acted on, by the store path): not this one's business
+    if ["license", "fts", "trigram", "embedder-config"].iter().any(|f| a.flags.contains_key(*f)) {
+        return None;
+    }
     let fs = LocalFs::new(&b.root).ok()?;
     let ws = Workspace::open(&b.ws_id, Arc::new(fs), Caps::LOCAL_FS, None, json!({ "callGraphAtScan": false, "warmUp": false })).ok()?;
     let rows = ws.list_tree(&|_: &str| {}).ok()?;

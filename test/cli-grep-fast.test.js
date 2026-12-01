@@ -39,6 +39,7 @@ before(() => {
     write('.hidden/x.py', 'needle = 2\n');
     write('blob.bin', Buffer.from([0, 1, 2, 110, 101, 101, 100, 108, 101, 0]));
     write('data.json', '{"needle": true}\n');
+    write('node_modules/lib/a.js', 'const needle = 1;\n');
     // the indexed store exists (the store path is today's grep)
     const r = spawnSync(BIN, ['sync', '--root', root], { encoding: 'utf8', timeout: 120000 });
     assert.equal(r.status, 0, r.stderr);
@@ -75,6 +76,10 @@ const CASES = [
     ['secret'],
     ['zz_nothing_zz'],
     ['(', '--regex'],
+    ['needle', '--path', 'node_modules/lib'],
+    ['needle', '--path', 'node_modules/lib/a.js'],
+    ['needle', '--fts', 'nonsense'],
+    ['needle', '--trigram', 'maybe'],
 ];
 
 describe('CLI grep without the store', () => {
@@ -91,6 +96,9 @@ describe('CLI grep without the store', () => {
         if (!fs.existsSync(BIN)) return t.skip(`no standalone binary (${BIN})`);
         assert.equal(JSON.parse(cli(['needle', '--json'], true).stdout).indexed, false);
         assert.equal(JSON.parse(cli(['needle', '--json'], false).stdout).indexed, true);
+        // store flags: the store path (and its validation)
+        assert.equal(JSON.parse(cli(['needle', '--json', '--trigram', 'auto'], true).stdout).indexed, true);
+        assert.match(cli(['needle', '--fts', 'nonsense'], true).stderr, /--fts must be full or symbols/);
     });
 
     it('counts per file as rg', (t) => {
@@ -100,8 +108,8 @@ describe('CLI grep without the store', () => {
             for (const g of ['*.py', '*.js', '*.md', '*.txt']) {
                 const ok = JSON.parse(cli([q, ...flags, '--glob', g, '--output', 'files', '--json'], true).stdout);
                 const mine = Object.fromEntries((ok.files || []).map((f) => [f.file, f.count ?? f.matches ?? f.lines]));
-                // (--hidden: okcode prunes only some dot directories, .git among them)
-                const r = spawnSync(RG, ['-c', '--hidden', '--no-require-git', ...rgFlags, '-g', g, '-e', q, '.'], { cwd: root, encoding: 'utf8' });
+                // (--hidden: okcode prunes only some dot directories, .git among them; node_modules is on its skip list)
+                const r = spawnSync(RG, ['-c', '--hidden', '--no-require-git', ...rgFlags, '-g', g, '-g', '!node_modules/**', '-e', q, '.'], { cwd: root, encoding: 'utf8' });
                 const theirs = Object.fromEntries(r.stdout.trim().split('\n').filter(Boolean).map((l) => { const i = l.lastIndexOf(':'); return [l.slice(0, i).replace(/^\.\//, ''), Number(l.slice(i + 1))]; }));
                 assert.deepEqual(mine, theirs, `${q} ${g}`);
             }

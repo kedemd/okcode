@@ -25,7 +25,8 @@ created outside okcode are seen without a sync, and the first call-graph query a
   and with the default store (`<root>/.okcode`), it lists the tree and scans the text files with the same grep, without
   opening okdb, loading the file records or re-indexing. django: 0.030-0.055 s (was 0.13-0.19 s; rg 0.025 s). Same
   answers, caps, paging and totals as the indexed grep (differential test, and per-file counts equal to rg's); the JSON
-  says `indexed: false`, `via: 'scan'`. `OKCODE_GREP_FAST=0` turns it off. The tree walk is parallel at every directory
+  says `indexed: false` (and `via: 'target'`: every listed text file is a candidate). With `--license`, `--fts`,
+  `--trigram` or `--embedder-config` the store path runs. `OKCODE_GREP_FAST=0` turns it off. The tree walk is parallel at every directory
   level (same row order as before).
 - **grep's trigram index is built only where it pays** (`trigram: 'auto'`, the default): for remote stores, and for
   local ones from 10,000 indexed files (`trigramMinFiles`) or 100 MB of indexed text (`trigramMinBytes`); it is dropped

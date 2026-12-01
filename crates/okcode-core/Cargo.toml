@@ -11,6 +11,8 @@ okcode-analysis = { path = "../okcode-analysis" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 indexmap = "2"
+# perf: hash maps keyed by short strings on the calls pass (already in the build through oxc)
+rustc-hash = "2"
 sha1 = "0.10"
 regex = "1"
 # perf: the cold scan's bounded parse pool (workspace/scan.rs)

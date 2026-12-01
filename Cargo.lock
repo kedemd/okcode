@@ -681,6 +681,7 @@ dependencies = [
  "rayon",
  "regex",
  "regex-syntax",
+ "rustc-hash",
  "serde",
  "serde_json",
  "sha1",

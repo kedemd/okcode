@@ -2604,9 +2604,9 @@ impl Store {
             files.iter().map(|f| f.0.as_str()).chain(removed.iter().map(String::as_str)).enumerate().filter_map(|(i, rel)| self.id_of(rel).map(|id| (i, fid36(id)))).collect()
         };
         let old_rows = self.packs_get(&old_keys.iter().map(|(_, k)| k.clone()).collect::<Vec<_>>())?;
-        let mut old_terms: HashMap<usize, BTreeMap<String, Vec<usize>>> = HashMap::new();
+        let mut old_terms: rustc_hash::FxHashMap<usize, BTreeMap<String, Vec<usize>>> = Default::default();
         // the old packs' chunk counts
-        let mut had_pack: HashMap<usize, usize> = HashMap::new();
+        let mut had_pack: rustc_hash::FxHashMap<usize, usize> = Default::default();
         for ((i, _), rows) in old_keys.iter().zip(old_rows) {
             if let Some(rows) = rows {
                 had_pack.insert(*i, rows.len().div_ceil(PACK_ROWS).max(1));
@@ -2621,7 +2621,8 @@ impl Store {
         };
         let rm = |ty: &str, key: Value| json!({ "action": "remove", "args": [ty, key] });
         // term -> pack key -> its new positions (None: the file no longer carries the term)
-        let mut diff: HashMap<String, BTreeMap<String, Option<Vec<usize>>>> = HashMap::new();
+        // (iterated in hash order below: the postings are written in one commit, keyed, so their order there decides nothing)
+        let mut diff: rustc_hash::FxHashMap<String, BTreeMap<String, Option<Vec<usize>>>> = Default::default();
         let mut note = |k: &str, old: BTreeMap<String, Vec<usize>>, new: BTreeMap<String, Vec<usize>>| {
             for (t, at) in &new {
                 if old.get(t) != Some(at) {

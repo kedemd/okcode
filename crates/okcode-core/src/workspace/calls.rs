@@ -127,7 +127,7 @@ struct Ctx<'a> {
 }
 
 /// A file's symbols by path: how many share it and whether all are top-level, the first one's kind and position.
-type PathIndex = HashMap<String, (usize, bool, String, usize)>;
+type PathIndex = rustc_hash::FxHashMap<String, (usize, bool, String, usize)>;
 
 /// The innermost symbol on each line, for a file asked about many lines (`owner_of`, which scans).
 struct Owners(Vec<usize>);
@@ -174,9 +174,9 @@ impl Owners {
 #[derive(Default)]
 struct Binds {
     /// `x = new C()`: name → (line, class)
-    locals: HashMap<String, Vec<(i64, String)>>,
+    locals: rustc_hash::FxHashMap<String, Vec<(i64, String)>>,
     /// PHP: (`$g`, line of a `$g->…()`) → class key
-    php: HashMap<(String, i64), String>,
+    php: rustc_hash::FxHashMap<(String, i64), String>,
 }
 
 /// The `references` of one chunk file: the record's own when it carries them (read again when the record was
@@ -222,7 +222,7 @@ impl<'a> Ctx<'a> {
         if let Some(x) = self.index.borrow().get(rel) {
             return Some(x.clone());
         }
-        let mut m: PathIndex = HashMap::new();
+        let mut m: PathIndex = PathIndex::default();
         for (i, s) in self.files.get(rel)?.symbols.iter().enumerate() {
             let e = m.entry(sym_path(s)).or_insert_with(|| (0, true, s.kind().unwrap_or("").to_string(), i));
             e.0 += 1;
@@ -458,7 +458,7 @@ impl<'a> Ctx<'a> {
 
     /// A function passed as a value (`fact` as the extractor wrote it): (status, via, target), or None
     /// when nothing here can ever be it.
-    fn resolve_value(&self, f: &FileRecord, name: &str, fact: &str, by_from: &HashMap<&str, Vec<&Edge>>) -> Option<Resolved> {
+    fn resolve_value(&self, f: &FileRecord, name: &str, fact: &str, by_from: &rustc_hash::FxHashMap<&str, Vec<&Edge>>) -> Option<Resolved> {
         if fact == "fn" {
             return Some(("resolved", "local", Some(format!("{}#{}", f.rel, self.only(&f.rel, name, "function")?))));
         }
@@ -509,7 +509,7 @@ impl<'a> Ctx<'a> {
         let last = refs.iter().filter_map(|r| r.line).max().unwrap_or(0).min(10_000_000);
         let owners = Owners::new(f, last);
         // edges by specifier, for the value references
-        let mut by_from: HashMap<&str, Vec<&Edge>> = HashMap::new();
+        let mut by_from: rustc_hash::FxHashMap<&str, Vec<&Edge>> = Default::default();
         for e in self.edges.imports_of(&f.rel).iter().filter(|e| !e.reexport && !e.to.is_empty()) {
             by_from.entry(e.from.as_deref().unwrap_or("")).or_default().push(e);
         }
@@ -518,7 +518,8 @@ impl<'a> Ctx<'a> {
         // caller is the subtype.
         type Key = (&'static str, Option<String>, String, Option<String>, &'static str, &'static str, Option<String>);
         let php = (f.lang == "php").then(|| php_calls::File::new(&f.rel, refs, self.php, self.edges));
-        let mut groups: indexmap::IndexMap<Key, Vec<i64>> = indexmap::IndexMap::new();
+        // (insertion-ordered: the hasher decides nothing about the rows)
+        let mut groups: indexmap::IndexMap<Key, Vec<i64>, rustc_hash::FxBuildHasher> = Default::default();
         for r in refs {
             let fact = fact_of(r);
             let kind = match r.kind() {
@@ -561,7 +562,7 @@ impl<'a> Ctx<'a> {
         }
         // Sites that did not resolve are the bulk (method calls on unknown receivers): one row per
         // (kind, name, status), every site kept inside it as [line, caller, recv, via].
-        let mut loose: indexmap::IndexMap<(&'static str, String, &'static str), Vec<Value>> = indexmap::IndexMap::new();
+        let mut loose: indexmap::IndexMap<(&'static str, String, &'static str), Vec<Value>, rustc_hash::FxBuildHasher> = Default::default();
         let mut bound = Vec::new();
         for (k, lines) in groups {
             if k.4 == "resolved" || k.4 == UNIQUE || k.0 == "value" {

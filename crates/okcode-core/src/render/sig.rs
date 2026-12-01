@@ -1,11 +1,13 @@
 //! Signature cleanup for the compact answers: the declaring keyword goes (`def`, `function`, `func`, `fn`), so
-//! do `export` / `default` / `pub` / `public`, and the qualified name takes the bare name's place —
-//! `def salted_hmac(key, value)` → `fn salted_hmac(key, value)`, a method `public function create_item($r)` →
-//! `fn WP_REST_Autosaves_Controller.create_item($r)`. Other modifiers stay (`private static fn …`); in the
-//! C family the return type stays in front (`static int Calc.add(int a)`).
+//! do `export` / `pub` / `public` (and `default` in JS/TS), leading attributes and annotations, and the
+//! qualified name takes the bare name's place — `def salted_hmac(key, value)` → `fn salted_hmac(key, value)`,
+//! a method `public function create_item($r)` → `fn WP_REST_Autosaves_Controller.create_item($r)`. Other
+//! modifiers stay (`private static fn …`, `pub(crate) fn …`); in the C family the return type stays in front
+//! (`static int Calc.add(int a)`).
 //!
-//! Never a guess: when the bare name is not where the language puts it, the answer is the kind, the qualified
-//! name and the raw signature as stored. The qualified name is printed as given, never rewritten.
+//! Never a guess: when the bare name is not where the language puts it (a function's name directly before its
+//! parameters, a type's name after its keyword), the answer is the kind, the qualified name and the raw
+//! signature as stored. The qualified name is printed as given, never rewritten.
 
 /// The language family of a file, by extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,66 +35,191 @@ fn lang_of(file: &str) -> Lang {
     }
 }
 
-const KEYWORDS: &[&str] = &["def", "function", "func", "fn"];
-const DROPPED: &[&str] = &["export", "default", "public", "pub"];
+const KEYWORDS: &[&str] = &["def", "function", "function*", "func", "fn"];
 const TYPE_KINDS: &[&str] = &["class", "interface", "struct", "enum", "trait", "type", "record", "module", "namespace", "protocol", "union"];
+
+/// Words the compact form leaves out: visibility that is the default, and JS/TS export forms.
+fn dropped(w: &str, lang: Lang) -> bool {
+    matches!(w, "export" | "public" | "pub") || (w == "default" && lang == Lang::Js)
+}
 
 fn is_ident(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '$'
 }
 
-/// The byte position of `name` as a whole word in `s`, the first one at or after `from`.
-fn word_at(s: &str, name: &str, from: usize) -> Option<usize> {
-    let mut i = from;
-    while let Some(off) = s.get(i..)?.find(name) {
-        let p = i + off;
-        let before = s[..p].chars().next_back();
-        let after = s[p + name.len()..].chars().next();
-        if !before.is_some_and(is_ident) && !after.is_some_and(is_ident) {
-            return Some(p);
+/// The end (byte after) of the bracket group opening at `open` (`(`, `[`, `{` or `<`), skipping string literals;
+/// None when it does not close.
+fn close_group(s: &str, open: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let (o, c) = match b[open] {
+        b'(' => (b'(', b')'),
+        b'[' => (b'[', b']'),
+        b'{' => (b'{', b'}'),
+        b'<' => (b'<', b'>'),
+        _ => return None,
+    };
+    let mut depth = 0i32;
+    let mut i = open;
+    while i < b.len() {
+        let ch = b[i];
+        if ch == b'"' || ch == b'\'' || ch == b'`' {
+            // a string literal: to its unescaped end
+            let q = ch;
+            i += 1;
+            while i < b.len() && b[i] != q {
+                if b[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+        } else if ch == o || (o != b'<' && matches!(ch, b'(' | b'[' | b'{')) {
+            depth += 1;
+        } else if ch == c || (o != b'<' && matches!(ch, b')' | b']' | b'}')) {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i + 1);
+            }
         }
-        i = p + name.len();
+        i += 1;
     }
     None
 }
 
-/// Where the parameter list that starts at `open` (a `(`) ends (the byte after its `)`).
-fn close_paren(s: &str, open: usize) -> Option<usize> {
-    let mut depth = 0i32;
-    for (i, c) in s[open..].char_indices() {
-        match c {
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(open + i + 1);
+/// The first `:` outside brackets and strings (Python's end of a header).
+fn top_colon(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' | b'\'' => {
+                let q = b[i];
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    if b[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
                 }
             }
+            b'(' | b'[' | b'{' => i = close_group(s, i)?.saturating_sub(1),
+            b':' => return Some(i),
             _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Leading attributes and annotations (`#[Route(...)]`, `@Named("x")`, `@Override`) go.
+fn strip_attributes(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if s.starts_with("#[") {
+            match close_group(s, 1) {
+                Some(e) => s = &s[e..],
+                None => return s,
+            }
+        } else if let Some(r) = s.strip_prefix('@') {
+            let n = r.find(|c: char| !(is_ident(c) || c == '.')).unwrap_or(r.len());
+            if n == 0 {
+                return s;
+            }
+            let r = &r[n..];
+            s = if r.starts_with('(') { close_group(r, 0).map_or(r, |e| &r[e..]) } else { r };
+        } else {
+            return s;
+        }
+    }
+}
+
+/// Where `name` stands as a function's name: a whole word directly followed by its parameters, or by generics
+/// whose closing bracket is directly followed by them. The first such occurrence.
+fn fn_name_at(s: &str, name: &str) -> Option<usize> {
+    let mut i = 0;
+    while let Some(off) = s.get(i..)?.find(name) {
+        let p = i + off;
+        i = p + name.len();
+        let before = s[..p].chars().next_back();
+        if before.is_some_and(is_ident) || s[i..].chars().next().is_some_and(is_ident) {
+            continue;
+        }
+        let rest = &s[i..];
+        let t = rest.trim_start();
+        let at = i + (rest.len() - t.len());
+        if t.starts_with('(') {
+            return Some(p);
+        }
+        if t.starts_with('<') || t.starts_with('[') {
+            if let Some(e) = close_group(s, at) {
+                if s[e..].starts_with('(') {
+                    return Some(p);
+                }
+            }
         }
     }
     None
+}
+
+/// Where `name` stands as a type's name: right after its keyword.
+fn type_name_at(s: &str, name: &str) -> Option<usize> {
+    let mut i = 0;
+    while let Some(off) = s.get(i..)?.find(name) {
+        let p = i + off;
+        i = p + name.len();
+        if s[..p].chars().next_back().is_some_and(is_ident) || s[i..].chars().next().is_some_and(is_ident) {
+            continue;
+        }
+        if s[..p].split_whitespace().next_back().is_some_and(|w| TYPE_KINDS.contains(&w)) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// The prefix's words; a `pub(…)` visibility stays one word.
+fn words(prefix: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in prefix.split_whitespace() {
+        match out.last_mut() {
+            Some(last) if last.starts_with("pub(") && !last.contains(')') => {
+                last.push(' ');
+                last.push_str(w);
+            }
+            _ => out.push(w.to_string()),
+        }
+    }
+    out
 }
 
 /// What follows the name: generics, the parameters and a return type; a Python `:` and what follows it, a
 /// trailing `{` or `;` go.
 fn tail(rest: &str, lang: Lang) -> String {
-    let mut r = rest.trim_end().to_string();
-    if lang == Lang::Python {
-        if let Some(open) = r.find('(') {
-            if let Some(end) = close_paren(&r, open) {
-                let after = &r[end..];
-                // `) -> ret: # comment` keeps `-> ret`
-                let ret = after.trim_start().strip_prefix("->").map(|t| t.split(':').next().unwrap_or("").trim());
-                r = match ret {
-                    Some(t) if !t.is_empty() => format!("{} -> {t}", &r[..end]),
-                    _ => r[..end].to_string(),
-                };
-            }
-        } else if let Some(p) = r.find(':') {
-            r.truncate(p);
+    let r = rest.trim_end();
+    let r = if lang == Lang::Python {
+        let lead = r.len() - r.trim_start_matches('[').len();
+        // PEP 695 generics before the parameters: `def f[T](x)`
+        let start = if lead > 0 { close_group(r, 0).unwrap_or(0) } else { 0 };
+        match r[start..].find('(').map(|o| start + o) {
+            Some(open) if r[start..open].trim().is_empty() => match close_group(r, open) {
+                Some(end) => {
+                    let after = r[end..].trim_start();
+                    match after.strip_prefix("->") {
+                        Some(ret) => {
+                            let ret = ret.trim_start();
+                            let ret = &ret[..top_colon(ret).unwrap_or(ret.len())];
+                            format!("{} -> {}", &r[..end], ret.trim_end())
+                        }
+                        None => r[..end].to_string(),
+                    }
+                }
+                // cut short (a stored signature ends at 300 characters): as stored
+                None => r.to_string(),
+            },
+            _ => r[..top_colon(r).unwrap_or(r.len())].to_string(),
         }
-    }
+    } else {
+        r.to_string()
+    };
     let r = r.trim_end();
     let r = r.strip_suffix('{').unwrap_or(r).trim_end();
     let r = r.strip_suffix(';').unwrap_or(r).trim_end();
@@ -102,9 +229,18 @@ fn tail(rest: &str, lang: Lang) -> String {
 /// The compact form of one definition: `fn path(params)`, `class Path(Base)`, the raw signature for others.
 /// `qualified` = the definition's path (`Class.method`), printed as given.
 pub fn clean(kind: &str, name: &str, qualified: &str, signature: &str, file: &str) -> String {
-    let fallback = || if signature.is_empty() { format!("{kind} {qualified}") } else { format!("{kind} {qualified}  {signature}") };
-    let sig = signature.trim();
-    if sig.is_empty() || name.is_empty() {
+    clean_as(kind, name, qualified, signature, file, false)
+}
+
+/// An outline row, where a member sits under its parent: the bare name, and no `fn` (the parameters say it).
+pub fn clean_member(kind: &str, name: &str, signature: &str, file: &str) -> String {
+    clean_as(kind, name, name, signature, file, true)
+}
+
+fn clean_as(kind: &str, name: &str, qualified: &str, signature: &str, file: &str, member: bool) -> String {
+    let raw = signature.trim();
+    let fallback = || if raw.is_empty() { format!("{kind} {qualified}") } else { format!("{kind} {qualified}  {raw}") };
+    if raw.is_empty() || name.is_empty() {
         return fallback();
     }
     let lang = lang_of(file);
@@ -112,57 +248,57 @@ pub fn clean(kind: &str, name: &str, qualified: &str, signature: &str, file: &st
     let is_type = TYPE_KINDS.contains(&kind);
     if !is_fn && !is_type {
         // a constant, a variable, a property: the declaration as written
-        return sig.to_string();
+        return raw.to_string();
     }
-    let Some(at) = word_at(sig, name, 0) else { return fallback() };
-    let (prefix, rest) = (&sig[..at], &sig[at + name.len()..]);
-    let words: Vec<&str> = prefix.split_whitespace().collect();
-    let keyword = words.iter().any(|w| KEYWORDS.contains(w) || TYPE_KINDS.contains(w));
-    let rest_t = rest.trim_start();
-    if is_fn {
-        // the name is followed by its parameters (or generics, then parameters)
-        let ok = rest_t.starts_with('(') || (rest_t.starts_with('<') || rest_t.starts_with('[')) && rest_t.contains('(');
-        if !ok {
+    let sig = strip_attributes(raw);
+    let found = if is_fn { fn_name_at(sig, name) } else { type_name_at(sig, name) };
+    let Some(at) = found else { return fallback() };
+    let mut prefix = &sig[..at];
+    let rest = &sig[at + name.len()..];
+    // a qualifier before the name (`int Calc::add`, `Foo::Foo`): the qualified name says it
+    while let Some(p) = prefix.strip_suffix("::") {
+        let id = p.trim_end_matches(is_ident);
+        if id.len() == p.len() {
             return fallback();
         }
-        if lang == Lang::Go && words.first() == Some(&"func") {
-            // `func (r *T) M(x int) error`: the receiver is in the qualified name
-            return format!("fn {qualified}{}", tail(rest, lang));
+        prefix = id;
+    }
+    let ws = words(prefix);
+    if lang == Lang::Go && is_fn && ws.first().map(String::as_str) == Some("func") {
+        // `func (r *T) M(x int) error`: the receiver is in the qualified name
+        return format!("{}{qualified}{}", if member { "" } else { "fn " }, tail(rest, lang));
+    }
+    let keyword = ws.iter().any(|w| if is_fn { KEYWORDS.contains(&w.as_str()) } else { TYPE_KINDS.contains(&w.as_str()) });
+    let kept: Vec<&String> = ws.iter().filter(|w| !dropped(w, lang)).collect();
+    if is_fn && !keyword {
+        if lang == Lang::CFamily {
+            // the return type stays in front, as written
+            let mut pre = kept.iter().map(|w| w.as_str()).collect::<Vec<_>>().join(" ");
+            if !pre.is_empty() && !pre.ends_with('*') && !pre.ends_with('&') {
+                pre.push(' ');
+            }
+            return format!("{pre}{qualified}{}", tail(rest, lang));
         }
-        if !keyword {
-            if lang == Lang::CFamily {
-                let kept: Vec<&str> = words.iter().copied().filter(|w| !DROPPED.contains(w)).collect();
-                let pre = if kept.is_empty() { String::new() } else { format!("{} ", kept.join(" ")) };
-                return format!("{pre}{qualified}{}", tail(rest, lang));
-            }
-            // a method without a keyword (JS/TS, Python lambdas aside): modifiers only, else not ours to read
-            if words.iter().any(|w| !w.chars().all(|c| c.is_ascii_lowercase())) {
-                return fallback();
-            }
+        // a method without a keyword (JS/TS): modifiers only (`static`, `async`, `get`, `*`), else not ours to read
+        if !kept.iter().all(|w| w.as_str() == "*" || w.starts_with("pub(") || w.chars().all(|c| c.is_ascii_lowercase())) {
+            return fallback();
         }
     } else if !keyword {
         return fallback();
     }
-    let mods: Vec<&str> = words
-        .iter()
-        .copied()
-        .filter(|w| !KEYWORDS.contains(w) && !DROPPED.contains(w) && !w.starts_with("pub(") && *w != "&" && *w != "*")
-        .collect();
+    let star = ws.iter().any(|w| w == "*" || w == "function*");
+    let mods: Vec<&str> = kept.iter().map(|w| w.as_str()).filter(|w| !KEYWORDS.contains(w) && *w != "*" && *w != "&").collect();
     let mods = if mods.is_empty() { String::new() } else { format!("{} ", mods.join(" ")) };
     if is_fn {
-        format!("{mods}fn {qualified}{}", tail(rest, lang))
+        let kw = match (member, star) {
+            (true, false) => "",
+            (true, true) => "*",
+            (false, false) => "fn ",
+            (false, true) => "fn* ",
+        };
+        format!("{mods}{kw}{qualified}{}", tail(rest, lang))
     } else {
         format!("{mods}{qualified}{}", tail(rest, lang))
-    }
-}
-
-/// `clean` without the qualified name: an outline row, where a member sits under its parent (the bare name),
-/// and functions need no `fn` (their parameters say it).
-pub fn clean_member(kind: &str, name: &str, signature: &str, file: &str) -> String {
-    let c = clean(kind, name, name, signature, file);
-    match c.find("fn ") {
-        Some(p) if p == 0 || c[..p].ends_with(' ') => format!("{}{}", &c[..p], &c[p + 3..]),
-        _ => c,
     }
 }
 
@@ -181,6 +317,11 @@ mod tests {
         assert_eq!(clean("class", "Signer", "Signer", "class Signer(Base, metaclass=M)", "s.py"), "class Signer(Base, metaclass=M)");
         assert_eq!(clean("class", "Inner", "Outer.Inner", "class Inner:", "s.py"), "class Outer.Inner");
         assert_eq!(clean("constant", "X", "X", "X = \"abc\"", "s.py"), "X = \"abc\"");
+        // brackets and colons inside strings and types, PEP 695
+        assert_eq!(clean("function", "f", "f", "def f(sep=\")\", x=1) -> str:", "m.py"), "fn f(sep=\")\", x=1) -> str");
+        assert_eq!(clean("function", "f", "f", "def f(x) -> Literal[\"a:b\"]:", "m.py"), "fn f(x) -> Literal[\"a:b\"]");
+        assert_eq!(clean("class", "A", "A", "class A[T: int]:", "m.py"), "class A[T: int]");
+        assert_eq!(clean("function", "g", "g", "def g[T](x: T) -> T:", "m.py"), "fn g[T](x: T) -> T");
     }
 
     #[test]
@@ -189,6 +330,7 @@ mod tests {
         assert_eq!(clean("method", "create_item", "C.create_item", "public function create_item($request)", "c.php"), "fn C.create_item($request)");
         assert_eq!(clean("method", "get", "C.get", "private static function &get(array $a): ?array", "c.php"), "private static fn C.get(array $a): ?array");
         assert_eq!(clean("class", "WP_Query", "WP_Query", "final class WP_Query extends Base {", "q.php"), "final class WP_Query extends Base");
+        assert_eq!(clean("method", "index", "C.index", "#[Route('/index', name: 'index')] public function index()", "c.php"), "fn C.index()");
     }
 
     #[test]
@@ -199,15 +341,21 @@ mod tests {
         assert_eq!(clean("method", "save", "Repo.save", "private static async save(x: T): void", "r.ts"), "private static async fn Repo.save(x: T): void");
         assert_eq!(clean("class", "Repo", "Repo", "export default class Repo extends Base<T>", "r.ts"), "class Repo extends Base<T>");
         assert_eq!(clean("interface", "Opts", "Opts", "export interface Opts", "r.ts"), "interface Opts");
+        assert_eq!(clean("method", "get", "A.get", "get get()", "a.ts"), "get fn A.get()");
+        assert_eq!(clean("method", "gen", "A.gen", "async *gen(x)", "a.ts"), "async fn* A.gen(x)");
+        assert_eq!(clean("function", "gen", "gen", "export function* gen(x)", "a.js"), "fn* gen(x)");
     }
 
     #[test]
     fn rust_go() {
-        assert_eq!(clean("function", "run", "run", "pub(crate) async fn run<T: Send>(x: T) -> Result<()>", "a.rs"), "async fn run<T: Send>(x: T) -> Result<()>");
+        assert_eq!(clean("function", "run", "run", "pub(crate) async fn run<T: Send>(x: T) -> Result<()>", "a.rs"), "pub(crate) async fn run<T: Send>(x: T) -> Result<()>");
+        assert_eq!(clean("function", "page", "page", "pub(in crate::render) fn page(v: &View)", "a.rs"), "pub(in crate::render) fn page(v: &View)");
         assert_eq!(clean("method", "new", "Store.new", "pub fn new(path: &str) -> Self {", "a.rs"), "fn Store.new(path: &str) -> Self");
         assert_eq!(clean("struct", "Store", "Store", "pub struct Store<'a>", "a.rs"), "struct Store<'a>");
         assert_eq!(clean("method", "Get", "T.Get", "func (r *T) Get(k string) (string, error)", "a.go"), "fn T.Get(k string) (string, error)");
         assert_eq!(clean("function", "Run", "Run", "func Run(x int) error {", "a.go"), "fn Run(x int) error");
+        assert_eq!(clean("method", "Close", "Close.Close", "func (c *Close) Close() error", "a.go"), "fn Close.Close() error");
+        assert_eq!(clean("method", "Set", "Set.Set", "func (s Set[T]) Set(v T) bool", "a.go"), "fn Set.Set(v T) bool");
     }
 
     #[test]
@@ -215,6 +363,13 @@ mod tests {
         assert_eq!(clean("method", "add", "Calc.add", "public static int add(int a, int b)", "Calc.java"), "static int Calc.add(int a, int b)");
         assert_eq!(clean("function", "add", "add", "static int add(int a, int b)", "a.c"), "static int add(int a, int b)");
         assert_eq!(clean("class", "Calc", "Calc", "public final class Calc implements Op", "Calc.java"), "final class Calc implements Op");
+        assert_eq!(clean("method", "add", "Calc.add", "int Calc::add(int a)", "a.cpp"), "int Calc.add(int a)");
+        assert_eq!(clean("method", "List", "C.List", "public List<Foo> List(int a)", "C.cs"), "List<Foo> C.List(int a)");
+        assert_eq!(clean("method", "run", "R.run", "default void run()", "R.java"), "default void R.run()");
+        assert_eq!(clean("method", "add", "C.add", "@Named(\"add\") public int add(int a)", "C.java"), "int C.add(int a)");
+        assert_eq!(clean("function", "node", "node", "struct node *node(int x)", "a.c"), "struct node *node(int x)");
+        assert_eq!(clean("method", "Foo", "Foo.Foo", "Foo::Foo(int x) : a_(x)", "a.cpp"), "Foo.Foo(int x) : a_(x)");
+        assert_eq!(clean("method", "operator +", "Vec.operator +", "public static Vec operator +(Vec a, Vec b)", "V.cs"), "static Vec Vec.operator +(Vec a, Vec b)");
     }
 
     #[test]
@@ -226,6 +381,9 @@ mod tests {
         assert_eq!(clean("method", "x", "Q.x", "Weird x(", "a.ts"), "method Q.x  Weird x(");
         // the qualified name is printed as given, whatever it holds
         assert_eq!(clean("function", "f", "a.b$c.f", "def f(x)", "m.py"), "fn a.b$c.f(x)");
+        // a stored signature cut at 300 characters: as stored after the name
+        let long = format!("def f(a, {}…", "b".repeat(300));
+        assert_eq!(clean("function", "f", "f", &long, "m.py"), format!("fn f(a, {}…", "b".repeat(300)));
     }
 
     #[test]
@@ -233,5 +391,8 @@ mod tests {
         assert_eq!(clean_member("method", "sign", "def sign(self, value)", "s.py"), "sign(self, value)");
         assert_eq!(clean_member("method", "save", "private static function save()", "s.php"), "private static save()");
         assert_eq!(clean_member("class", "Signer", "class Signer(Base)", "s.py"), "class Signer(Base)");
+        // a fallback keeps its raw text, `fn ` inside it included
+        assert_eq!(clean_member("method", "go", "go = fn () => 1", "a.ts"), "method go  go = fn () => 1");
+        assert_eq!(clean_member("method", "gen", "async *gen(x)", "a.ts"), "async *gen(x)");
     }
 }

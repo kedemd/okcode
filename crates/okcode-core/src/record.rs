@@ -447,6 +447,14 @@ impl Json {
     pub fn bytes(&self) -> usize {
         self.0.as_deref().map_or(0, str::len)
     }
+    /// The very same text (a clone of this one, not merely equal), so what was read from one holds for the other.
+    pub fn same(&self, other: &Json) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
 }
 
 // ── the record ───────────────────────────────────────────────────────────────

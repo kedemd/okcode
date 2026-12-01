@@ -178,6 +178,29 @@ struct Binds {
     php: HashMap<(String, i64), String>,
 }
 
+/// The `references` field of this chunk's records, read once for the passes that each need it. Keyed by the record's
+/// extra text: a record replaced meanwhile (a re-ingest between two index locks) is read again.
+#[derive(Default)]
+struct FreshRefs(HashMap<String, (crate::record::Json, Option<Value>)>);
+
+impl FreshRefs {
+    /// `f.extra_get("references")`
+    fn get(&mut self, rel: &str, f: &FileRecord) -> Option<&Value> {
+        let hit = self.0.get(rel).is_some_and(|(t, _)| t.same(&f.extra));
+        if !hit {
+            self.0.insert(rel.to_string(), (f.extra.clone(), f.extra_get("references")));
+        }
+        self.0.get(rel).and_then(|(_, v)| v.as_ref())
+    }
+    /// `f.extra_get("references")`, taken over (the last pass that needs it)
+    fn take(&mut self, rel: &str, f: &FileRecord) -> Option<Value> {
+        match self.0.remove(rel) {
+            Some((t, v)) if t.same(&f.extra) => v,
+            _ => f.extra_get("references"),
+        }
+    }
+}
+
 /// A `bind` reference that is an extractor's proven fact, not a local's class: its `of` without the `=`.
 fn fact_of(r: &Value) -> Option<&str> {
     if r.get("kind").and_then(Value::as_str) != Some("bind") {
@@ -1845,9 +1868,10 @@ impl Workspace {
             }
             lap();
             // Call sites: a freshly parsed record carries its own; the rest are read from the store.
+            let mut fresh_refs = FreshRefs::default();
             let need: Vec<String> = {
                 let ix = self.read_ix();
-                chunk.iter().filter(|r| ix.files.get(*r).is_some_and(|f| f.extra_get("references").is_none())).cloned().collect()
+                chunk.iter().filter(|r| ix.files.get(*r).is_some_and(|f| fresh_refs.get(r, f).is_none())).cloned().collect()
             };
             let need: Vec<String> = need.into_iter().filter(|r| !is_doc(r)).collect();
             let mut stored = store.references_of(&need)?;
@@ -1918,8 +1942,8 @@ impl Workspace {
                 // Where this chunk's value references come from: those files' proven exports.
                 let mut from: HashSet<String> = HashSet::new();
                 for rel in chunk {
-                    let fresh = ix.files.get(rel).and_then(|f| f.extra_get("references"));
-                    let refs = match &fresh {
+                    let fresh = ix.files.get(rel).and_then(|f| fresh_refs.get(rel, f));
+                    let refs = match fresh {
                         Some(Value::Array(a)) => a.as_slice(),
                         _ => stored.get(rel).map(Vec::as_slice).unwrap_or(&[]),
                     };
@@ -1952,7 +1976,7 @@ impl Workspace {
                     .filter(|rel| !is_doc(rel))
                     .filter_map(|rel| {
                         let f = ix.files.get(rel)?;
-                        let refs = match f.extra_get("references") {
+                        let refs = match fresh_refs.take(rel, f) {
                             Some(Value::Array(a)) => a,
                             _ => stored.remove(rel).unwrap_or_default(),
                         };

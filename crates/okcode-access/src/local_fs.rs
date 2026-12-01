@@ -303,19 +303,15 @@ impl Access for LocalFs {
     }
 
     fn read(&self, paths: &[String]) -> Result<Vec<(String, Vec<u8>)>, String> {
-        use rayon::prelude::*;
         let files = paths.iter().map(|p| self.abs(p)).collect::<Result<Vec<_>, _>>()?;
         // (read in parallel, kept in the order asked)
-        let got: Vec<Option<Vec<u8>>> = files
-            .par_iter()
-            .map(|file| {
-                let m = fs::metadata(file).ok()?;
-                if !m.is_file() {
-                    return None;
-                }
-                fs::read(file).ok()
-            })
-            .collect();
+        let got: Vec<Option<Vec<u8>>> = crate::common::par_map(&files, |file| {
+            let m = fs::metadata(file).ok()?;
+            if !m.is_file() {
+                return None;
+            }
+            fs::read(file).ok()
+        });
         Ok(paths.iter().zip(got).filter_map(|(p, b)| Some((p.clone(), b?))).collect())
     }
 

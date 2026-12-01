@@ -237,3 +237,31 @@ mod tests {
         assert_eq!(super::mtime_of(-2, 500_000_000), -2.5);
     }
 }
+
+/// `items.iter().map(f).collect()` (in order) on a small pool of its own, for leaf work that never waits on anything
+/// (reads, decodes, matches). Not rayon's global pool: these run on the addon's call threads, which may wait on a
+/// JS thread mid-call, and sharing the global pool with that work stalled a terminated worker_threads Worker. Small
+/// inputs stay on this thread.
+pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    use rayon::prelude::*;
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let n = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+        rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("okcode-leaf-{i}")).build().ok()
+    });
+    match pool {
+        Some(p) if items.len() >= 8 => p.install(|| items.par_iter().map(&f).collect()),
+        _ => items.iter().map(f).collect(),
+    }
+}
+
+#[cfg(test)]
+mod par_map_tests {
+    #[test]
+    fn in_order() {
+        for n in [0usize, 1, 7, 8, 9, 64, 1000] {
+            let v: Vec<usize> = (0..n).collect();
+            assert_eq!(super::par_map(&v, |x| x * 2), v.iter().map(|x| x * 2).collect::<Vec<_>>());
+        }
+    }
+}

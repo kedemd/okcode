@@ -419,14 +419,9 @@ impl Workspace {
         let noop = |_: &str, _: &str| {};
         let got = self.read_many(rels, &|_: &str| 0, Some(&noop))?;
         // (decoded in parallel)
-        use rayon::prelude::*;
-        Ok(got
-            .into_par_iter()
-            .map(|(rel, buf)| {
-                let text = std::sync::Arc::from(okcode_analysis::text::text::decode(&buf).0);
-                (rel, Got { text, at: None, raw: Some(buf) })
-            })
-            .collect())
+        let got: Vec<(String, Vec<u8>)> = got.into_iter().collect();
+        let texts = okcode_analysis::access::common::par_map(&got, |(_, buf)| std::sync::Arc::<str>::from(okcode_analysis::text::text::decode(buf).0));
+        Ok(got.into_iter().zip(texts).map(|((rel, buf), text)| (rel, Got { text, at: None, raw: Some(buf) })).collect())
     }
 
     /// grepAll(pattern, o) — `o` is the JS options object as given (paths, glob, regex,
@@ -574,8 +569,7 @@ impl Workspace {
             // pages are cut from them in order below.
             let t_count = std::time::Instant::now();
             let counted: Vec<Option<usize>> = if tally.is_none() {
-                use rayon::prelude::*;
-                chunk.par_iter().map(|rel| texts.get(rel).map(|got| match_text(&got.text, &matcher, &MatchOpts { max_per_file: 0, ..Default::default() }).1)).collect()
+                okcode_analysis::access::common::par_map(chunk, |rel| texts.get(rel).map(|got| match_text(&got.text, &matcher, &MatchOpts { max_per_file: 0, ..Default::default() }).1))
             } else {
                 Vec::new()
             };

@@ -471,6 +471,19 @@ impl Workspace {
         t.valid = ok && t.dirs.contains_key("");
     }
 
+    /// A good walk that began at `began` (write epoch `epoch`) listed everything: it is a good check as of then,
+    /// so a lookup within the freshness window needs no other (grep and glob still check every time).
+    pub(super) fn fresh_walked(&self, began: Instant, epoch: u64) {
+        if !lock(&self.fresh.tree).valid {
+            return;
+        }
+        let mut c = lock(&self.fresh.checks);
+        if c.ok.is_none_or(|(t, _)| t < began) {
+            c.ok = Some((began, epoch));
+            self.fresh.cv.notify_all();
+        }
+    }
+
     /// How many directories the check stats (0: it does not run).
     pub fn fresh_dirs(&self) -> usize {
         let t = lock(&self.fresh.tree);

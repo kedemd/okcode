@@ -106,17 +106,16 @@ pub struct Session {
 
 impl Session {
     pub fn close(&self) {
+        okcode_core::trace_mark("command done");
         // A missing content index being built (a fresh store's, after its first scan): finished before this process
         // ends (the answer is already out), or the next run would find it missing again.
-        let building = self.oc.urgent_builds();
-        if !building.is_empty() {
-            eprintln!("# content index: building");
-            for st in building {
-                st.wait_content();
-            }
+        for st in self.oc.urgent_builds() {
+            st.wait_content();
         }
         let _ = self.oc.close();
+        okcode_core::trace_mark("okcode closed");
         let _ = self.db.close();
+        okcode_core::trace_mark("okdb closed");
     }
 }
 
@@ -132,6 +131,7 @@ pub fn open_okcode(b: &Boot, a: &Args) -> Result<Session, Exit> {
     let log = if verbose { json!({ "console": "stderr", "level": "info" }) } else { json!({ "console": "off" }) };
     let db = DbHost::new(&b.store_dir, DbOptions { raw: json!({ "log": log }) }).map_err(Exit::from_core)?;
     db.open().map_err(Exit::from_core)?;
+    okcode_core::trace_mark("okdb open");
     if a.flags.contains_key("license") {
         install_license(&db, a)?;
     }
@@ -203,7 +203,18 @@ pub fn open_ws(b: &Boot, a: &Args) -> Result<(Session, Opened), Exit> {
             access_root: Some(root),
             ..Default::default()
         };
-        s.oc.add_workspace(&b.ws_id, Arc::new(fs), Caps::LOCAL_FS, opts).map_err(Exit::from_core)
+        okcode_core::trace_mark("okcode open");
+        let r = s.oc.add_workspace(&b.ws_id, Arc::new(fs), Caps::LOCAL_FS, opts).map_err(Exit::from_core);
+        okcode_core::trace_mark("add_workspace");
+        // A fresh store builds its content indexes after the first scan. This process waits for that build before
+        // it ends anyway; waiting before the command makes its answer complete (and the same however fast the build
+        // is). Not `sync`: it builds the call graph meanwhile, then waits.
+        if r.is_ok() && a.cmd.as_deref() != Some("sync") {
+            for st in s.oc.urgent_builds() {
+                st.wait_content();
+            }
+        }
+        r
     })();
     match r {
         Ok(o) => Ok((s, o)),

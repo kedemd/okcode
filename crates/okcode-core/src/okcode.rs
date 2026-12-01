@@ -596,10 +596,16 @@ impl Okcode {
         rec.insert("added".into(), added);
         rec.insert("lastSync".into(), last_sync);
         rec.insert("access".into(), json!({ "kind": o.access_kind.filter(|k| !k.is_empty()), "root": o.access_root }));
-        self.meta_put(false, T_WS, id, Value::Object(rec))?;
+        // (a reopen with the same record writes nothing: a commit is a durable write)
+        if existing.as_ref() != Some(&Value::Object(rec.clone())) {
+            self.meta_put(false, T_WS, id, Value::Object(rec))?;
+        }
+        crate::trace_mark("registry");
         let opened = self.open_one(id, access, caps, &options, fts)?;
+        crate::trace_mark("store + workspace open");
         let t0 = now_ms();
         let r = opened.ws.refresh(RefreshOpts::default())?;
+        crate::trace_mark("refresh");
         self.reg_patch(id, json!({ "lastSync": now_ms(), "lastScan": sync_result(id, &r, now_ms() - t0) }))?;
         if let Some(s) = &opened.store {
             self.learn_dims(s)?;

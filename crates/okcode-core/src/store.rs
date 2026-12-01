@@ -1022,6 +1022,7 @@ impl Store {
             }
             false => {}
         }
+        crate::trace_mark("store: env");
         // Registered per PROCESS, before any profile attaches: okdb calls back into headedChunks.
         static CHUNK_FN: OnceLock<u64> = OnceLock::new();
         let chunk_fn = *CHUNK_FN.get_or_init(|| {
@@ -1048,6 +1049,7 @@ impl Store {
         for r in setup {
             r?;
         }
+        crate::trace_mark("store: types");
         // A new (or just rebuilt) store is in this okcode's layout.
         let marked = db.call("env", Some(&env_name), "get", vec![json!(META), json!("format")]).ok().and_then(|v| v.get("v").and_then(Value::as_u64));
         if marked != Some(STORE_FORMAT) {
@@ -1065,6 +1067,7 @@ impl Store {
             .ok()
             .and_then(|v| v.as_array().map(|a| !a.is_empty()))
             .unwrap_or(false);
+        crate::trace_mark("store: format + has_files");
         let builder = Builder::new(db.clone(), env_name.clone(), access.clone(), log.clone());
         builder.clean_legacy(db.path());
         // ── resolved content ────────────────────────────────────
@@ -1153,6 +1156,7 @@ impl Store {
         for (field, id) in [(CONTENT, content_fn), (PREPARED, prepared_fn)] {
             db.call("env", Some(&env_name), "resolveField", vec![json!(FILES), json!(field), Value::Null, json!({ "batch": fn_marker(id) })])?;
         }
+        crate::trace_mark("store: resolvers");
         let role = db.call("db", None, "role", vec![])?;
         struct Role {
             processors: bool,
@@ -1162,6 +1166,7 @@ impl Store {
         let (drains, creates) = (role.processors, role.engines);
         // ── full text ───────────────────────────────────────────
         let fts = ensure_fts(&db, &env_name, SYMBOLS, &fts_config(&["name", "path", "doc", "signature"]), drains, &log);
+        crate::trace_mark("store: symbol fts");
         // `fts: 'symbols'` drops the full-text index over file CONTENT; 'full' builds it if absent.
         // Flipping the option on a workspace that already has one takes effect on this very open.
         let content_fts = if mode == FtsMode::Symbols {
@@ -1210,6 +1215,7 @@ impl Store {
                 }
             }
         }
+        crate::trace_mark("store: content fts");
         // grep's trigram pre-filter rides on the content index (same type, so the docIds are shared).
         // Over an empty type it is registered here and now (deferred: after the scan); over existing rows it is built in
         // the background (grep uses its other paths until it is READY).
@@ -1226,6 +1232,7 @@ impl Store {
             builder.start(wanted, urgent);
         }
 
+        crate::trace_mark("store: trigram");
         let store = Store {
             id: opts.id.clone(),
             env_name,
@@ -2286,8 +2293,10 @@ impl Store {
                     None => p.skip().map_err(bad)?,
                 }
             }
-            let g = |x: &Option<std::borrow::Cow<str>>| x.as_deref().unwrap_or("").to_string();
-            if keep(&g(&name), &g(&path), &g(&doc), &g(&kind)) {
+            fn g<'x>(x: &'x Option<std::borrow::Cow<'_, str>>) -> &'x str {
+                x.as_deref().unwrap_or("")
+            }
+            if keep(g(&name), g(&path), g(&doc), g(&kind)) {
                 if let Some(v) = p.at(start).value().map_err(bad)?.and_then(|v| self.dec_row(v)) {
                     out.push(v);
                 }

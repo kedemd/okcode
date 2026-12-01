@@ -132,6 +132,7 @@ fn main() -> ExitCode {
 }
 
 fn run(a: &Args, no_args: bool) -> Result<(), Exit> {
+    okcode_core::trace_mark("start");
     let cmd = a.cmd.as_deref();
     if cmd.is_none() || cmd == Some("help") || a.flags.contains_key("help") || a.flags.contains_key("h") {
         let topic = if cmd == Some("help") { a.positional.first().map(String::as_str) } else { cmd };

@@ -21,13 +21,18 @@ created outside okcode are seen without a sync, and the first call-graph query a
 - A build needs a process that stays: a short CLI command never starts one; `okcode sync` waits for it.
 - A fresh store over the native `localFs` builds its content indexes (word and `tri`) after the initial scan, in one
   bulk build, instead of updating them file by file during it; a missing word index over existing rows is built the
-  same way in the background instead of at the open. `sync()` / `flush()` wait for the build (read-your-writes); the
-  CLI waits for one it started before it exits. Meanwhile grep scans, `find` / `ask` mark `contentEyeSkipped` with
+  same way in the background instead of at the open. `sync()` / `flush()` wait for the build (read-your-writes); a
+  CLI command on a fresh store waits for it before it answers. Meanwhile grep scans, `find` / `ask` mark `contentEyeSkipped` with
   `contentIndex: 'building'`, and `status()` says `building`. Remote facades keep the live path. django, fresh
   `okcode sync` (load 10–15 on 8 cores): 28.8 → 21.6 s CPU, 52.7 → 27.5 s wall; fdatasyncs 1858 → 856; bytes written
   1.57 → 0.60 GB.
 - The store records its fts mode, so a `status` that does not open the store reports it right while a content index is
   missing.
+- CLI command latency on django (CPU per command; wall depends on load): `read file#sym` 0.37 -> 0.16 s (it loads
+  the symbols of the files that can define the name, through the store's name index, instead of all of them),
+  callers 0.21 -> 0.17 s, refs 0.26 -> 0.21 s, outline 0.22 -> 0.18 s. The open's walk counts as a freshness check
+  (a lookup within `freshnessWindowMs` of it does not stat the tree again; grep and glob still check every call), and
+  a reopen with an unchanged registry record writes nothing. `OKCODE_TRACE_OPEN=1` prints where an open's time goes.
 - The call graph at index time. `okcode sync` brings the call graph up to date too (while the content indexes are
   built), so the first `callers` after it resolves nothing: django 0.2 s instead of 7.9 s. A long-lived process
   builds a never-built call graph in the background after its first scan (`callGraphAtScan`, default true; the CLI

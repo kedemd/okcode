@@ -22,7 +22,7 @@ pub const METHODS: &[&str] = &[
 ];
 pub const SYNC_METHODS: &[&str] = &["isLibraryPath", "scanWarnings"];
 /// The methods that never read a symbol: they run without loading them.
-const SYMBOL_FREE: &[&str] = &["refresh", "scanWarnings", "sync", "flush", "grep", "isLibraryPath", "glob", "close", "callers", "callees", "coverage", "docs", "subtypes", "supertypes", "symbols", "outline", "readFile", "readAt", "impact", "importers", "refs", "find", "mentions"];
+const SYMBOL_FREE: &[&str] = &["refresh", "scanWarnings", "sync", "flush", "grep", "isLibraryPath", "glob", "close", "callers", "callees", "coverage", "docs", "subtypes", "supertypes", "symbols", "outline", "readFile", "readAt", "impact", "importers", "refs", "find", "mentions", "read"];
 
 fn arg(args: &[Value], i: usize) -> Value {
     args.get(i).cloned().unwrap_or(Value::Null)
@@ -71,9 +71,12 @@ impl Workspace {
         if !SYMBOL_FREE.contains(&method) && !self.unindexed {
             if std::env::var("OKCODE_TRACE_SYMBOLS").is_ok() { eprintln!("TRACE gate {method}"); }
             self.ensure_symbols()?;
+            crate::trace_mark("ensure_symbols");
         }
         let _checked = self.freshen(method, args);
+        crate::trace_mark("freshen");
         let out = self.call_checked(method, args);
+        crate::trace_mark(method);
         // A file (or a name in one) that is not there: perhaps it is by now.
         if matches!(method, "read" | "readFile" | "readAt" | "outline" | "symbols") && super::fresh::missed(&out) && self.freshen_miss() {
             return self.call_checked(method, args);

@@ -498,12 +498,30 @@ describe('one round trip per grep, and okcode\'s own writes', () => {
         assert.equal(await n({ glob: '*.js', paths: ['a'] }), 41);
         assert.equal(await n({}), 82, 'outside the scope: seen by the next whole check');
         assert.equal((await ws.glob('z/y1/*.js', {})).total, 11);
-        // a scoped check is never taken for a whole one
-        const w = await openWorkspace({ id: 'w', access: localFs(root), options: { freshnessWindowMs: 60000 } });
+        // a scoped check is never taken for a whole one (the open walk is a whole check: it ages out of the window first)
+        const w = await openWorkspace({ id: 'w', access: localFs(root), options: { freshnessWindowMs: 400 } });
         await w.refresh();
+        await new Promise((r) => setTimeout(r, 600));
         await w.grep('alpha', { paths: ['a'] });
         put(root, 'z/later.js', 'function laterOutside() {}');
         assert.ok(JSON.stringify(await w.find('laterOutside')).includes('z/later.js'));
+    });
+
+    it('the open walk is a whole check: a lookup right after it stats nothing more', async () => {
+        const root = dir('walkcheck');
+        for (let i = 0; i < 20; i++) put(root, `d${i % 3}/f${i}.js`, `function f${i}() {}\n`);
+        const c = counting(localFs(root));
+        let trees = 0;
+        const st = c.access.statTree;
+        c.access.statTree = (p, d) => (trees++, st(p, d));
+        const ws = await openWorkspace({ id: 'x', access: c.access, options: { freshnessWindowMs: 60000 } });
+        await ws.refresh();
+        const before = trees;
+        assert.ok(JSON.stringify(await ws.find('f7')).includes('d1/f7.js'));
+        assert.equal(trees, before, 'no check of its own within the window');
+        // grep still checks every time
+        await ws.grep('function', {});
+        assert.ok(trees > before);
     });
 
     it('a write through the workspace makes the next lookup check again, within the window', async () => {

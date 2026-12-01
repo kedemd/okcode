@@ -34,6 +34,15 @@ pub use okcode_analysis::access::Access;
 
 /// Return freed heap pages to the OS (glibc keeps them reserved otherwise). Called after the bulk,
 /// short-lived allocations of a load, so a long-lived host's resident memory is what it holds.
+/// OKCODE_TRACE_OPEN: `TRACE +<ms since the first mark> <what>` on stderr at the steps of an open (where a CLI
+/// command's time goes).
+pub fn trace_mark(what: &str) {
+    static ON: std::sync::OnceLock<Option<std::time::Instant>> = std::sync::OnceLock::new();
+    if let Some(t0) = ON.get_or_init(|| std::env::var("OKCODE_TRACE_OPEN").is_ok().then(std::time::Instant::now)) {
+        eprintln!("TRACE +{:.1}ms {what}", t0.elapsed().as_secs_f64() * 1e3);
+    }
+}
+
 pub fn release_free_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {

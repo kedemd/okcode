@@ -1122,11 +1122,13 @@ impl Workspace {
             Some(st) => st.search(query, fts_limit, "and")?,
             None => Vec::new(),
         };
+        crate::trace_mark("find: symbol fts");
         let content_limit = fts_limit.max(6);
         let mut content_hits: Vec<Value> = match store {
             Some(st) => st.search_content(query, content_limit, "and")?,
             None => Vec::new(),
         };
+        crate::trace_mark("find: content fts");
         let mut loose = false;
         if let Some(st) = store {
             if query.split_whitespace().count() > 1 && symbol_hits.is_empty() && content_hits.is_empty() {
@@ -1135,6 +1137,7 @@ impl Workspace {
                 content_hits = st.search_content(query, content_limit, "or")?;
             }
         }
+        crate::trace_mark("find: loose");
         let prose: i64 = if loose { 18 } else { 40 };
         let content: i64 = if loose { 16 } else { 35 };
         // The ladder: exact name 100, prefix 70, substring 50, prose via full-text 40, prose via substring 25, content 35.
@@ -1169,6 +1172,7 @@ impl Workspace {
             })?),
             _ => None,
         };
+        crate::trace_mark("find: symbols streamed");
         if let Some(rows) = streamed {
             let ix = self.read_ix();
             for v in rows {
@@ -1731,7 +1735,10 @@ impl Workspace {
                 ReadLibraryOpts { from, to, symbol: cut.map(|c| query[c + 1..].to_string()), max_lines: None },
             );
         }
-        self.ensure_open()?;
+        // the walk, and the symbols of just the files that can define what the query names
+        self.ensure_open_files()?;
+        // (the name part as resolve() splits it)
+        self.ensure_symbols_named(if query.contains('#') { query.split('#').nth(1).unwrap_or("") } else { &query })?;
         let r = self.resolve(&query)?;
         let ok = truthy(r.get("ok"));
         let ambiguous = truthy(r.get("ambiguous"));

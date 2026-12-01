@@ -989,6 +989,35 @@ impl Workspace {
         Ok(())
     }
 
+    /// The stored symbols of the files that can define what `hint` names (resolve(): a symbol whose path is `hint`
+    /// or ends with `.hint`, or whose name is `hint`), found through the store's name index: every such symbol's
+    /// name is a dot-suffix of `hint`. A hint with too many such symbols loads them all.
+    pub fn ensure_symbols_named(&self, hint: &str) -> Result<()> {
+        if !self.read_ix().symbols_pending {
+            return Ok(());
+        }
+        let Some(store) = self.store.clone() else { return Ok(()) };
+        if hint.is_empty() {
+            return self.ensure_symbols();
+        }
+        let segs: Vec<&str> = hint.split('.').collect();
+        let mut rels: Vec<String> = Vec::new();
+        for i in 0..segs.len() {
+            let name = segs[i..].join(".");
+            if name.is_empty() {
+                continue;
+            }
+            let (rows, cut) = store.symbols_named(&name, 5000)?;
+            if cut {
+                return self.ensure_symbols();
+            }
+            rels.extend(rows.iter().filter_map(|r| r.get("file").and_then(Value::as_str).map(String::from)));
+        }
+        rels.sort();
+        rels.dedup();
+        self.ensure_file_symbols(&rels)
+    }
+
     /// Bring the stored symbols of every record still marked `syms_pending` into memory, once. A
     /// record re-ingested meanwhile already has its fresh symbols and is left alone.
     pub fn ensure_symbols(&self) -> Result<()> {
@@ -1286,8 +1315,12 @@ impl Workspace {
     /// The walk of a caller that already holds the `scanning` claim.
     fn refresh_claimed(&self, o: RefreshOpts) -> Result<Value> {
         let mut guard = ScanGuard { ws: self, ok: false };
+        let (began, epoch) = (std::time::Instant::now(), self.fresh.epoch.load(Ordering::SeqCst));
         let result = self.full_scan(o.rewrite, o.rehash);
         self.fresh_scanned(result.is_ok());
+        if result.is_ok() {
+            self.fresh_walked(began, epoch);
+        }
         guard.ok = result.is_ok();
         drop(guard);
         let result = result?;

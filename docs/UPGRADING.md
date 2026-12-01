@@ -36,7 +36,7 @@ changes the shape of `callers`, and the CLI is the native binary (some error tex
   `buildParks`) the word index and `tri` are built in one go once the initial scan is written, in the background:
   `addWorkspace` returns without them. Meanwhile grep scans (same answers), `find`/`ask` set `contentEyeSkipped` with
   `contentIndex: 'building'`, and `status()` says `building`. `ws.sync()` and `ws.flush()` wait for the build; so does
-  the CLI (`okcode sync`, and any command that started one, after printing its answer). A missing word index over
+  the CLI (`okcode sync`; any other command on a fresh store waits for it before it answers). A missing word index over
   existing rows (an interrupted build, `fts: 'symbols'` → `'full'`) is rebuilt the same way instead of at the open.
   Remote facades (shell, JS) keep building them as the files are written.
 - **The call graph is built after the first scan.** A long-lived process builds a never-built call graph in the

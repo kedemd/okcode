@@ -263,6 +263,7 @@ impl Workspace {
             // the OS now rather than keep it reserved for the life of the workspace.
             crate::release_free_memory();
         }
+        crate::trace_mark("workspace: load");
         let warm_at_start = !ix.files.is_empty();
         let fresh = fresh::FreshState::default();
         let access: Arc<dyn Access> = Arc::new(fresh::Watched { inner: access, epoch: fresh.epoch.clone() });

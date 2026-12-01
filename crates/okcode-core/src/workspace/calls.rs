@@ -49,8 +49,10 @@ pub struct CallsState {
     pub(crate) bg: Background,
 }
 
-/// Files resolved and written per round (bounds the rows alive at once).
+/// Files resolved per round (a close stops a sync at a round's end).
 const SYNC_CHUNK: usize = 64;
+/// Rounds whose rows are written in one commit (bounds the rows alive at once: WRITE_CHUNKS × SYNC_CHUNK files).
+const WRITE_CHUNKS: usize = 8;
 /// Ambiguous candidates listed (the total is still counted up to `CANDIDATES_COUNT`).
 const CANDIDATES_SHOWN: usize = 8;
 const CANDIDATES_COUNT: usize = 200;
@@ -943,7 +945,7 @@ pub(crate) fn is_mention(r: &Value) -> bool {
 /// The doc → code rows of every doc of `chunk`: each doc's text read in bounded batches (each_text),
 /// its mentions resolved against the index's files and the store's symbol names.
 impl Workspace {
-    fn doc_rows(&self, store: &crate::store::Store, chunk: &[String], cur: &HashMap<String, (String, String)>) -> Result<Vec<(String, Vec<Value>, (String, String))>> {
+    fn doc_rows(&self, store: &crate::store::Store, chunk: &[String], cur: &HashMap<String, (String, String)>, indexed: &HashSet<String>) -> Result<Vec<(String, Vec<Value>, (String, String))>> {
         let docs: Vec<String> = chunk.iter().filter(|r| is_doc(r)).cloned().collect();
         if docs.is_empty() {
             return Ok(Vec::new());
@@ -954,9 +956,6 @@ impl Workspace {
             true
         })?;
         let mut out = Vec::new();
-        // a snapshot, not the index guard: the lookup queries the store, a db round trip that may need
-        // the JS thread, which may itself be waiting for the index lock
-        let indexed: std::collections::HashSet<String> = self.read_ix().files.iter().filter(|(_, f)| f.indexed).map(|(r, _)| r.clone()).collect();
         let has = |r: &str| indexed.contains(r);
         let mut look = docs_links::StoreLookup { files: &has, store, cache: HashMap::new() };
         // a doc whose text could not be read is left out: its callfiles row is not written, so it is
@@ -1793,10 +1792,22 @@ impl Workspace {
         let first_build = done.is_empty();
         let (mut t_refs, mut t_edges, mut t_rows, mut t_docs, mut t_write) = (0.0, 0.0, 0.0, 0.0, 0.0);
         let listed = total < PENDING_MAX && !done.is_empty();
+        // the indexed files, for the docs' link lookups: a snapshot, not the index guard (the lookup queries the
+        // store, a db round trip that may need the JS thread, which may itself be waiting for the index lock)
+        let indexed: HashSet<String> = self.read_ix().files.iter().filter(|(_, f)| f.indexed).map(|(r, _)| r.clone()).collect();
+        // Rows are written WRITE_CHUNKS resolution chunks at a time (fewer, larger commits); a stop writes what it has
+        // first. The test hooks that count chunks (OKCODE_TEST_SYNC_CHUNK, OKCODE_TEST_KILL_SYNC) write every chunk.
+        let write_every = if std::env::var("OKCODE_TEST_SYNC_CHUNK").is_ok() { 1 } else { WRITE_CHUNKS };
+        let mut unwritten: Vec<(String, Vec<Value>, (String, String))> = Vec::new();
+        let mut held = 0usize;
         for (ci, chunk) in dirty.chunks(sync_chunk()).enumerate() {
             // `close()`: stop here; what this sync had not reached stays pending (or, a table that cannot be
             // trusted at all, keeps saying so). A question gets a clear error; the next one does the rest.
             if ci > 0 && self.closing() {
+                if held > 0 {
+                    store.calls_replace_owned(std::mem::take(&mut unwritten), &[], first_build)?;
+                    kill_point(&mut step);
+                }
                 if listed {
                     let mut rest: Vec<String> = dirty[ci * sync_chunk()..].to_vec();
                     rest.extend(pending.iter().cloned());
@@ -1945,11 +1956,16 @@ impl Workspace {
                 t_rows += lap();
                 out
             };
-            batch.extend(self.doc_rows(&store, chunk, &cur)?);
+            batch.extend(self.doc_rows(&store, chunk, &cur, &indexed)?);
             t_docs += lap();
-            store.calls_replace_owned(batch, &[], first_build)?;
-            t_write += lap();
-            kill_point(&mut step);
+            unwritten.extend(batch);
+            held += 1;
+            if held >= write_every || (ci + 1) * sync_chunk() >= dirty.len() {
+                store.calls_replace_owned(std::mem::take(&mut unwritten), &[], first_build)?;
+                held = 0;
+                t_write += lap();
+                kill_point(&mut step);
+            }
         }
         store.calls_replace(&[], &removed, false)?;
         kill_point(&mut step);

@@ -4596,3 +4596,223 @@ mod owner_read_tests {
         assert_eq!((got, calls.lock().unwrap().len()), (vec![Got::Text(good)], 3));
     }
 }
+
+/// `stage_record` (rows written straight from the record) against `stage(to_json).encoded()` (the Value path, still
+/// live for `save_files_json` and the fallbacks): the same bytes for edge records and seeded random ones.
+#[cfg(test)]
+mod stage_record_tests {
+    use super::*;
+
+    fn store() -> Option<(Store, std::path::PathBuf)> {
+        let dir = std::env::temp_dir().join(format!("okcode-stagerec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = match DbHost::new(&dir.join("db"), crate::db::DbOptions { raw: json!({ "auth": { "open": true }, "log": { "console": "off" } }) }) {
+            Ok(db) => db,
+            Err(e) => {
+                eprintln!("\n*** SKIPPED stage_record_tests: no okdb ({e:?}) ***\n");
+                return None;
+            }
+        };
+        db.open().unwrap();
+        let access: Arc<dyn Access> = Arc::new(okcode_analysis::access::local_fs::LocalFs::new(&dir).unwrap());
+        let st = Store::open(db, access, StoreOptions { id: "default".into(), profiles: vec![], fts: FtsMode::Symbols, log: None, defer_content: true, trigram: TriPolicy::default() }).unwrap();
+        Some((st, dir))
+    }
+
+    fn same(st: &Store, f: &FileRecord, what: &str) {
+        let _ = st.assign_ids(std::slice::from_ref(&f.rel));
+        let t = st.stage_record(f);
+        let v = st.stage(f.to_json(false)).encoded();
+        assert_eq!((t.n_puts, t.indexed, &t.hash, &t.warnings, &t.bad, t.logged), (v.n_puts, v.indexed, &v.hash, &v.warnings, &v.bad, v.logged), "{what}");
+        if t.puts != v.puts {
+            let at = t.puts.iter().zip(&v.puts).position(|(a, b)| a != b).unwrap_or(t.puts.len().min(v.puts.len()));
+            panic!("{what}: puts differ at byte {at} of {} / {}", t.puts.len(), v.puts.len());
+        }
+    }
+
+    const ODD: &[&str] = &["null", "\"\"", "\"x\"", "0", "5", "-1", "1.5", "4294967295", "4294967296", "true", "false", "[1]", "{\"a\":1}"];
+
+    fn base_sym(i: usize) -> Value {
+        json!({ "name": format!("s{i}"), "kind": "function", "path": format!("C.s{i}"), "parent": "C", "lineStart": i + 1, "lineEnd": i + 2,
+                "start": 3 * i, "end": 3 * i + 2, "signature": "def s()", "doc": "d", "exported": true })
+    }
+
+    fn rec(rel: &str, v: Value) -> FileRecord {
+        FileRecord::from_value(rel, v)
+    }
+
+    #[test]
+    fn stage_record_is_the_value_path() {
+        let Some((st, dir)) = store() else { return };
+        let base = json!({ "lang": "python", "lines": 10, "size": 120, "mtime": 1796160308.606981, "hash": "ABC", "parsed": true, "indexed": true,
+            "reason": "", "analyzerVersion": "py-3", "imports": [{"from": "x", "line": 1}], "exports": [],
+            "references": [{"kind": "call", "name": "f", "line": 2}, {"kind": "bind", "name": "x", "line": 3, "of": "=new:C"}, {"kind": "extends", "name": "B", "line": 4, "of": "A", "recv": "m"}],
+            "symbols": [base_sym(0), base_sym(1)] });
+        let mut n = 0;
+        let mut check = |f: &FileRecord, what: &str| {
+            same(&st, f, what);
+            n += 1;
+        };
+        check(&rec("a.py", base.clone()), "base");
+        // every symbol field absent, null, empty, mistyped, at the u32 edges
+        for k in ["name", "kind", "path", "parent", "signature", "doc", "lineStart", "lineEnd", "start", "end", "exported", "file", "extra"] {
+            let mut v = base.clone();
+            v["symbols"][0].as_object_mut().unwrap().remove(k);
+            check(&rec("a.py", v), &format!("symbol without {k}"));
+            for o in ODD {
+                let mut v = base.clone();
+                v["symbols"][0][k] = serde_json::from_str(o).unwrap();
+                check(&rec("a.py", v), &format!("symbol {k} = {o}"));
+            }
+        }
+        // references of every shape
+        for r in [
+            "null", "{}", "\"x\"", "7", "[]", "[1,\"x\",null,[1],{}]", r#"[{"kind":"call","kind":"bind","name":"a","name":"b","line":1,"line":2.5,"of":"=x"}]"#,
+            r#"[{"kind":"call"},{"kind":"bind"},{"kind":"extends"},{"kind":"other","name":"z","line":1},{"name":"nokind","line":1},{"kind":7,"name":"n"}]"#,
+            r#"[{"kind":"call","name":1,"line":"2","recv":null},{"kind":"bind","name":{"a":[1]},"line":18446744073709551615,"of":1e300},{"kind":"extends","name":"B","line":-3,"of":[],"recv":false}]"#,
+            r#"[{"kind":"call","name":"é😀","line":0,"recv":"$x","of":"ignored","zz":1}]"#,
+        ] {
+            let mut v = base.clone();
+            v["references"] = serde_json::from_str(r).unwrap();
+            check(&rec("a.py", v), &format!("references {r}"));
+        }
+        let mut v = base.clone();
+        v.as_object_mut().unwrap().remove("references");
+        check(&rec("a.py", v), "no references");
+        // syntaxErrors
+        for e in ["[]", "[3,4]", "{\"a\":1}", "\"x\"", "null", "[[1,{\"b\":2}]]"] {
+            let mut v = base.clone();
+            v["syntaxErrors"] = serde_json::from_str(e).unwrap();
+            check(&rec("a.py", v), &format!("syntaxErrors {e}"));
+        }
+        // the record's own fields
+        let mut f = rec("a.py", base.clone());
+        f.deps_pending = true;
+        check(&f, "deps pending");
+        for m in [None, Some(f64::NAN), Some(5.0), Some(-0.0), Some(1.5), Some(f64::INFINITY)] {
+            let mut f = rec("a.py", base.clone());
+            f.mtime = m;
+            check(&f, &format!("mtime {m:?}"));
+        }
+        for h in [None, Some(String::new()), Some("X".repeat(70_000))] {
+            let mut f = rec("a.py", base.clone());
+            f.hash = h;
+            check(&f, "hash");
+        }
+        for (size, lines) in [(0u64, 0u64), (15, 16), (1 << 53, (1 << 53) + 1), (u64::MAX, u64::MAX), (i64::MAX as u64 + 1, 3)] {
+            let mut f = rec("a.py", base.clone());
+            f.size = size;
+            f.lines = lines;
+            check(&f, &format!("size {size} lines {lines}"));
+        }
+        for (r, a) in [(None, None), (Some(String::new()), Some(String::new())), (Some("why".to_string()), Some("v".to_string()))] {
+            let mut f = rec("a.py", base.clone());
+            f.reason = r;
+            f.analyzer_version = a;
+            f.parsed = false;
+            f.indexed = false;
+            f.lossless = false;
+            check(&f, "reason / flags");
+        }
+        check(&rec("dir/é 😀\u{2028}.py", base.clone()), "non-ASCII rel");
+        // extra holding what only the Value path handles, or a typed field (to_json lets it override)
+        for x in [
+            r#"{"hash":"OTHER","references":[]}"#, r#"{"size":3}"#, r#"{"symbols":[{"name":"q"}]}"#, r#"{"lossless":false}"#, r#"{"rel":"b"}"#,
+            r#"{"__unencodable":"cycle","__logged":true}"#, r#"{"__unencodable":"cycle"}"#, r#"{"__logged":true,"references":[{"kind":"call","name":"f","line":1}]}"#,
+            r#"[1]"#, r#"{"references":[1]"#, r#"{"references":[{"kind":"call","name":"f","line":1e999}]}"#, r#"{"references":[{"kind":"call","name":"\uD800","line":1}]}"#,
+        ] {
+            let mut f = rec("a.py", base.clone());
+            f.extra = crate::record::Json::from_text(x.to_string());
+            check(&f, &format!("extra {x}"));
+        }
+        // nesting around serde_json's limit, in a field of its own and inside a reference
+        for d in [126usize, 127, 128, 129, 130] {
+            let deep = format!("{}{}", "[".repeat(d), "]".repeat(d));
+            for x in [format!(r#"{{"references":[{{"kind":"call","name":"f","line":1}}],"deep":{deep}}}"#), format!(r#"{{"references":[{{"kind":"call","name":{deep},"line":1}}]}}"#)] {
+                let mut f = rec("a.py", base.clone());
+                f.extra = crate::record::Json::from_text(x);
+                check(&f, &format!("nesting {d}"));
+            }
+        }
+        // sizes: >15 and >65,535 symbols and references, strings over 64 KiB, lines at u32::MAX
+        for count in [15usize, 16, 65_536] {
+            let mut v = base.clone();
+            v["symbols"] = Value::Array((0..count).map(base_sym).collect());
+            v["references"] = Value::Array((0..count).map(|i| json!({ "kind": "call", "name": format!("f{i}"), "line": i })).collect());
+            check(&rec("big.py", v), &format!("{count} symbols and references"));
+        }
+        let long = "é".repeat(40_000);
+        let mut v = base.clone();
+        v["symbols"][0]["doc"] = json!(long);
+        v["symbols"][0]["signature"] = json!(long);
+        v["symbols"][1]["name"] = json!(long);
+        v["symbols"][1]["lineStart"] = json!(u32::MAX);
+        v["symbols"][1]["lineEnd"] = json!(u32::MAX);
+        v["symbols"][1]["end"] = json!(u32::MAX);
+        v["references"][0]["name"] = json!(long);
+        v["syntaxErrors"] = json!([long]);
+        check(&rec("long.py", v), "strings over 64 KiB, u32::MAX lines");
+        // seeded random records
+        let mut seed = 0x9E3779B97F4A7C15u64;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for i in 0..3000 {
+            let mut v = base.clone();
+            let syms: Vec<Value> = (0..rnd(5))
+                .map(|j| {
+                    let mut s = base_sym(j as usize);
+                    for k in ["name", "kind", "path", "parent", "signature", "doc", "lineStart", "lineEnd", "start", "end", "exported"] {
+                        match rnd(6) {
+                            0 => {
+                                s.as_object_mut().unwrap().remove(k);
+                            }
+                            1 => s[k] = serde_json::from_str(ODD[rnd(ODD.len() as u64) as usize]).unwrap(),
+                            _ => {}
+                        }
+                    }
+                    s
+                })
+                .collect();
+            v["symbols"] = Value::Array(syms);
+            let refs: Vec<Value> = (0..rnd(6))
+                .map(|j| {
+                    let kind = ["call", "bind", "extends", "other"][rnd(4) as usize];
+                    let mut r = json!({ "kind": kind, "name": format!("n{j}"), "line": j, "recv": "r", "of": "=o" });
+                    for k in ["kind", "name", "line", "recv", "of"] {
+                        match rnd(5) {
+                            0 => {
+                                r.as_object_mut().unwrap().remove(k);
+                            }
+                            1 => r[k] = serde_json::from_str(ODD[rnd(ODD.len() as u64) as usize]).unwrap(),
+                            _ => {}
+                        }
+                    }
+                    if rnd(10) == 0 { json!(j) } else { r }
+                })
+                .collect();
+            match rnd(8) {
+                0 => {
+                    v.as_object_mut().unwrap().remove("references");
+                }
+                1 => v["references"] = serde_json::from_str(ODD[rnd(ODD.len() as u64) as usize]).unwrap(),
+                _ => v["references"] = Value::Array(refs),
+            }
+            if rnd(3) == 0 {
+                v["syntaxErrors"] = if rnd(2) == 0 { json!([i]) } else { serde_json::from_str(ODD[rnd(ODD.len() as u64) as usize]).unwrap() };
+            }
+            let mut f = rec(&format!("r{}.py", i % 50), v);
+            f.deps_pending = rnd(4) == 0;
+            f.mtime = [None, Some(f64::NAN), Some(7.0), Some(2.25)][rnd(4) as usize];
+            f.hash = [None, Some(String::new()), Some("H".into())][rnd(3) as usize].clone();
+            check(&f, &format!("random {i}"));
+        }
+        drop(check);
+        assert!(n > 3200, "{n} records");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

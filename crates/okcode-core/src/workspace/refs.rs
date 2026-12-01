@@ -239,7 +239,10 @@ impl<'de> de::Deserialize<'de> for Key {
                     "of" => Key::Of,
                     "references" => Key::References,
                     "syntaxErrors" => Key::SyntaxErrors,
-                    "__unencodable" | "__logged" => Key::Odd,
+                    // (and a typed record field, which `FileRecord` never keeps in extra: to_json would let it
+                    // override the typed one, so the store stages such a record the Value way)
+                    "__unencodable" | "__logged" | "path" | "rel" | "size" | "mtime" | "hash" | "lang" | "lines" | "symbols" | "imports"
+                    | "exports" | "parsed" | "indexed" | "reason" | "lossless" | "analyzerVersion" | "content" => Key::Odd,
                     _ => Key::Other,
                 })
             }
@@ -554,7 +557,8 @@ pub(crate) struct StageExtra<'a> {
 }
 
 /// None when the text is no JSON object, or carries a field only the `Value` path handles (`__unencodable`,
-/// `__logged`): the caller stages the record that way instead.
+/// `__logged`, or a typed record field: unreachable through `FileRecord::from_map`, `file_from_pull` and
+/// `extra_update`'s callers, which never put one in extra): the caller stages the record that way instead.
 pub(crate) fn stage_extra(text: Option<&str>) -> Option<StageExtra<'_>> {
     let Some(t) = text else { return Some(StageExtra::default()) };
     struct Top;

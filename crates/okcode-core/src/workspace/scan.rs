@@ -1465,6 +1465,7 @@ impl Workspace {
         // the content-index builder stops before the last flush (it reads through the text source let go below)
         if let Some(st) = &self.store {
             st.builder().stop();
+            st.join_prefetch();
         }
         let flushed = self.flush();
         self.scan.flush_closed.store(true, Ordering::SeqCst);

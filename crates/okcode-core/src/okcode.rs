@@ -165,6 +165,8 @@ pub struct ApiState {
     profiles: IndexMap<String, Prof>,
     active: Option<String>,
     opened: IndexMap<String, OpenWs>,
+    /// `find`'s symbol scan to start as soon as the next workspace's store is open (`prefetch_find`)
+    find_prefetch: Option<(String, Option<String>)>,
 }
 
 pub struct Okcode {
@@ -548,6 +550,10 @@ impl Okcode {
         let merged = merge_obj(&self.defaults, options);
         let trigram = crate::store::TriPolicy::from_options(&merged);
         let store = Arc::new(Store::open(self.db.clone(), access.clone(), StoreOptions { id: id.to_string(), profiles, fts, log: self.log.clone(), defer_content: true, trigram })?);
+        if let Some((q, kind)) = self.lock().find_prefetch.take() {
+            use crate::workspace::lookup::{stream_filter, stream_key};
+            store.prefetch_matching(stream_key(&q, kind.as_deref()), Box::new(stream_filter(q, kind)));
+        }
         let ws = Workspace::open(id, access.clone(), caps, Some(store.clone()), merged)?;
         let opened = Opened { ws, store: Some(store) };
         self.lock().opened.insert(id.to_string(), OpenWs { opened: opened.clone(), access, caps, options: options.clone(), index: "full".into() });
@@ -613,6 +619,13 @@ impl Okcode {
             self.learn_dims(s)?;
         }
         Ok(opened)
+    }
+
+    /// A one-shot process (the CLI) that will ask `find(query, { kind })` of the workspace it opens next: the
+    /// store's symbol scan that `find` needs starts as soon as the store is open, alongside the record load and
+    /// the open walk. Used only when nothing was written meanwhile; the answer is the same either way.
+    pub fn prefetch_find(&self, query: &str, kind: Option<&str>) {
+        self.lock().find_prefetch = Some((query.to_lowercase(), kind.map(String::from)));
     }
 
     /// workspace(id) — the open one, or None

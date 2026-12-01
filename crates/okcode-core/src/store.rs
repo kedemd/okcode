@@ -955,6 +955,34 @@ pub struct Store {
     log: LogFn,
     /// path ↔ id of symbol and link rows (see `fid`)
     ids: RwLock<Ids>,
+    /// symbol writes begun plus settled (`save_staged`): odd while one is in flight. A read started ahead
+    /// (`prefetch`) answers only while this has not moved.
+    sym_writes: std::sync::atomic::AtomicU64,
+    /// held while `ids` are read in (`ids_ensure`)
+    ids_loading: Mutex<()>,
+    /// a symbol scan started before it is asked for (`prefetch_matching`)
+    prefetch: Mutex<Option<Prefetch>>,
+}
+
+/// `symbols_matching` running ahead: what it was asked as, `sym_writes` when it started, its thread.
+struct Prefetch {
+    key: String,
+    at: u64,
+    handle: std::thread::JoinHandle<Result<Vec<Value>>>,
+}
+
+/// One more `sym_writes` step, now and when dropped (a write in flight leaves the count odd).
+struct WriteMark<'a>(&'a std::sync::atomic::AtomicU64);
+impl<'a> WriteMark<'a> {
+    fn new(n: &'a std::sync::atomic::AtomicU64) -> WriteMark<'a> {
+        n.fetch_add(1, Ordering::SeqCst);
+        WriteMark(n)
+    }
+}
+impl Drop for WriteMark<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// One in-flight attach attempt: its waiters block on `done` until the leader publishes the outcome.
@@ -1512,6 +1540,9 @@ impl Store {
             attaching: Mutex::new(HashMap::new()),
             log,
             ids: RwLock::new(Ids::default()),
+            sym_writes: std::sync::atomic::AtomicU64::new(0),
+            ids_loading: Mutex::new(()),
+            prefetch: Mutex::new(None),
         };
         for p in &opts.profiles {
             store.ensure_profile(p)?;
@@ -1673,6 +1704,11 @@ impl Store {
 
     /// The id map, read from the `fileids` table on first need.
     fn ids_ensure(&self) {
+        if self.ids.read().map_or(true, |g| g.loaded) {
+            return;
+        }
+        // one reader loads them; threads asking meanwhile (a parallel scan's) wait for it rather than read them too
+        let _one = self.ids_loading.lock().unwrap_or_else(|e| e.into_inner());
         if self.ids.read().map_or(true, |g| g.loaded) {
             return;
         }
@@ -3014,6 +3050,44 @@ impl Store {
         Ok(out)
     }
 
+    /// Start `symbols_matching(keep)` now on a thread of its own, for a question that asks it (as `key`) once the
+    /// workspace is loaded and walked: the scan runs alongside both. `symbols_matching_as` takes it.
+    pub fn prefetch_matching(self: &Arc<Self>, key: String, keep: Box<dyn Fn(&str, &str, &str, &str) -> bool + Send + Sync>) {
+        let at = self.sym_writes.load(Ordering::SeqCst);
+        if at % 2 == 1 {
+            return; // a write in flight: whatever it read could be half of it
+        }
+        let st = self.clone();
+        if let Ok(handle) = std::thread::Builder::new().name("okcode-prefetch".into()).spawn(move || st.symbols_matching(&*keep)) {
+            if let Some(old) = self.prefetch.lock().unwrap_or_else(|e| e.into_inner()).replace(Prefetch { key, at, handle }) {
+                let _ = old.handle.join();
+            }
+        }
+    }
+
+    /// `symbols_matching(keep)`: the prefetched answer when it was asked as `key`, nothing was written to the
+    /// symbols since it started, and the caller has nothing unwritten (`settled`); else read now.
+    pub fn symbols_matching_as(&self, key: &str, keep: &(dyn Fn(&str, &str, &str, &str) -> bool + Sync), settled: bool) -> Result<Vec<Value>> {
+        let ahead = self.prefetch.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(p) = ahead {
+            let got = p.handle.join();
+            if settled && p.key == key && self.sym_writes.load(Ordering::SeqCst) == p.at {
+                if let Ok(Ok(rows)) = got {
+                    return Ok(rows);
+                }
+            }
+        }
+        self.symbols_matching(keep)
+    }
+
+    /// A prefetch nobody took ends before the store is let go.
+    pub fn join_prefetch(&self) {
+        let ahead = self.prefetch.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(p) = ahead {
+            let _ = p.handle.join();
+        }
+    }
+
     /// Every distinct symbol name in the store, read in place (only the names are kept).
     pub fn symbol_names(&self) -> Result<HashSet<String>> {
         let mut out: HashSet<String> = HashSet::new();
@@ -3091,6 +3165,7 @@ impl Store {
 
     fn save_staged(&self, staged: Vec<StagedBytes>, removals: &[String]) -> Result<SaveOutcome> {
         use okcode_okdb::wire::put;
+        let _writing = WriteMark::new(&self.sym_writes);
         self.prefetch(&staged);
         let removals: Vec<String> = removals.to_vec();
         let (log, fts, content_fts, drains) = (self.log.clone(), self.fts, self.content_fts, self.drains);

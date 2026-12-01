@@ -518,6 +518,26 @@ fn rel_base(rel: &str) -> &str {
 }
 
 /// `hay.toLowerCase().includes(q)` for an already lowercased `q`, without allocating for ASCII.
+/// The stored symbols `find` streams for `q` (lowercase) and `kind` when the symbol table is not in memory.
+pub(crate) fn stream_filter(q: String, kind: Option<String>) -> impl Fn(&str, &str, &str, &str) -> bool + Send + Sync + 'static {
+    move |name, path, doc, k| {
+        if kind.as_deref().is_some_and(|want| want != k) {
+            return false;
+        }
+        let nm = (!name.is_empty()).then_some(name);
+        let pa = (!path.is_empty()).then_some(path);
+        name_score(&q, nm, pa) != 0 || contains_ci(doc, &q)
+    }
+}
+
+/// What a `stream_filter` is asked as (`Store::symbols_matching_as`).
+pub(crate) fn stream_key(q: &str, kind: Option<&str>) -> String {
+    match kind {
+        Some(k) => format!("k:{k}\u{0}{q}"),
+        None => format!("*\u{0}{q}"),
+    }
+}
+
 fn contains_ci(hay: &str, q: &str) -> bool {
     if hay.is_ascii() && q.is_ascii() {
         let (h, n) = (hay.as_bytes(), q.as_bytes());
@@ -1162,14 +1182,14 @@ impl Workspace {
         // Substring matching still runs and merges: FTS misses partial identifiers.
         // With the symbol table not in memory, the match streams from the store (rows read in place).
         let streamed: Option<Vec<Value>> = match store {
-            Some(st) if self.read_ix().symbols_pending => Some(st.symbols_matching(&|name, path, doc, k| {
-                if kind.is_some_and(|want| want != k) {
-                    return false;
-                }
-                let nm = (!name.is_empty()).then_some(name);
-                let pa = (!path.is_empty()).then_some(path);
-                name_score(&q, nm, pa) != 0 || contains_ci(doc, &q)
-            })?),
+            Some(st) if self.read_ix().symbols_pending => {
+                // (a scan the CLI started at open is this one when nothing was written since)
+                let settled = {
+                    let ix = self.read_ix();
+                    ix.pending.is_empty() && ix.flushing.is_empty()
+                };
+                Some(st.symbols_matching_as(&stream_key(&q, kind), &stream_filter(q.clone(), kind.map(String::from)), settled)?)
+            }
             _ => None,
         };
         crate::trace_mark("find: symbols streamed");

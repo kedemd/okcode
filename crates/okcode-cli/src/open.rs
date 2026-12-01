@@ -211,6 +211,12 @@ pub fn open_ws(b: &Boot, a: &Args) -> Result<(Session, Opened), Exit> {
             ..Default::default()
         };
         okcode_core::trace_mark("okcode open");
+        // `find` streams the stored symbols: started as soon as the store is open, alongside the load and the walk
+        if a.cmd.as_deref() == Some("find") {
+            if let (Some(q), false) = (a.positional.first(), a.on("kind")) {
+                s.oc.prefetch_find(q, a.get("kind").filter(|k| !k.is_empty()).as_deref());
+            }
+        }
         let r = s.oc.add_workspace(&b.ws_id, Arc::new(fs), Caps::LOCAL_FS, opts).map_err(Exit::from_core);
         okcode_core::trace_mark("add_workspace");
         // A fresh store builds its content indexes after the first scan. This process waits for that build before

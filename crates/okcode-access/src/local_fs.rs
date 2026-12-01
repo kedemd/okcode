@@ -79,9 +79,10 @@ impl LocalFs {
     /// `scan_dir` for a directory whose record will be trusted: not being allowed to read it is an empty
     /// directory (as a walk has it), any other failure is an error.
     fn scan_dir_strict(dir: &Path, rel_dir: &str, skip: &HashSet<&str>, out: &mut Vec<FileRow>) -> Result<Vec<(PathBuf, String)>, String> {
-        match fs::read_dir(dir).map(|es| es.filter_map(|e| e.err()).next()) {
-            Ok(None) => Ok(Self::scan_dir(dir, rel_dir, skip, out)),
-            Ok(Some(e)) => Err(e.to_string()),
+        // (one read of the directory: every entry first, so a failing one fails the directory before any row)
+        match fs::read_dir(dir).map(|es| es.collect::<std::io::Result<Vec<fs::DirEntry>>>()) {
+            Ok(Ok(entries)) => Ok(Self::scan_entries(entries.into_iter(), rel_dir, skip, out)),
+            Ok(Err(e)) => Err(e.to_string()),
             Err(e) if is_enoent(&e) || e.kind() == std::io::ErrorKind::PermissionDenied => Ok(vec![]),
             Err(e) => Err(e.to_string()),
         }
@@ -99,12 +100,16 @@ impl LocalFs {
 
     /// One directory: its files into `out` (readdir order), its subdirectories returned.
     fn scan_dir(dir: &Path, rel_dir: &str, skip: &HashSet<&str>, out: &mut Vec<FileRow>) -> Vec<(PathBuf, String)> {
-        let entries = match fs::read_dir(dir) {
-            Ok(e) => e,
-            Err(_) => return vec![],
-        };
+        match fs::read_dir(dir) {
+            Ok(e) => Self::scan_entries(e.flatten(), rel_dir, skip, out),
+            Err(_) => vec![],
+        }
+    }
+
+    /// [`scan_dir`](Self::scan_dir) of entries already read.
+    fn scan_entries(entries: impl Iterator<Item = fs::DirEntry>, rel_dir: &str, skip: &HashSet<&str>, out: &mut Vec<FileRow>) -> Vec<(PathBuf, String)> {
         let mut subdirs: Vec<(PathBuf, String)> = vec![];
-        for e in entries.flatten() {
+        for e in entries {
             let name = e.file_name().to_string_lossy().into_owned();
             let rel = if rel_dir.is_empty() { name.clone() } else { format!("{rel_dir}/{name}") };
             let ft = match e.file_type() {

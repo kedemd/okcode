@@ -540,7 +540,7 @@ impl<'t, 's> P<'t, 's> {
                 let mut ok = true;
                 for &v in at {
                     let p = a.p[v];
-                    let is = |f: &str| a.field(p, f) == Some(v);
+                    let is = |f: &'static str| a.field(p, f) == Some(v);
                     match a.kind(p) {
                         "assignment_expression" if is("left") && write.is_none() => write = Some(p),
                         "assignment_expression" if is("right") => {}

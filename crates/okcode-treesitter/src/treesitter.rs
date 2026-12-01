@@ -207,7 +207,9 @@ fn is_exported(id: &str, def: Node, name: &str, parent: Option<&str>, src: &[u8]
 static MANIFEST: &str = include_str!("../queries/manifest.json");
 
 fn manifest_version(id: &str) -> String {
-    let m: Value = serde_json::from_str(MANIFEST).unwrap_or(Value::Null);
+    // the manifest is parsed once (it is asked for every file)
+    static M: OnceLock<Value> = OnceLock::new();
+    let m = M.get_or_init(|| serde_json::from_str(MANIFEST).unwrap_or(Value::Null));
     let Some(man) = m.get(id) else { return "0".into() };
     let ver = man["version"].as_str().unwrap_or("");
     match man.get("extra") {

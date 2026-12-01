@@ -141,10 +141,10 @@ describe('compact answers (golden files)', () => {
     it('footers name the surface: --offset on the CLI, offset= in the tools; the legend is on every page', async () => {
         const p1 = cli(['callers', 'Hub.hit', '--names']);
         assert.match(p1, /^callers of hub\.ts#Hub\.hit: 110 site\(s\) — 110 \? \(rows 1-100\)\n/);
-        assert.match(p1, /\n\[rows 1-100 of 110; not shown: 10 \?; more: --offset 100\]\n$/);
+        assert.match(p1, /\n\[rows 1-100 of 110 \? sites; not shown: 10 \?; more: --names --offset 100\]\n$/);
         assert.equal(p1.split('\n').filter((l) => /^ {2}\d+ t\d+ \(x\.\)$/.test(l)).length, 100);
         const t = await tools.render('code_callers', { symbol: 'Hub.hit', names: true });
-        assert.match(t, /\n\[rows 1-100 of 110; not shown: 10 \?; more: offset=100\]$/);
+        assert.match(t, /\n\[rows 1-100 of 110 \? sites; not shown: 10 \?; more: names=true offset=100\]$/);
         assert.doesNotMatch(t, /--offset|--names/);
         const p2 = cli(['callers', 'Hub.hit', '--names', '--offset', '10']);
         assert.match(p2, /\n {2}\? = name only, not bound to this definition \(4 definitions share the name\); \(x\.\) = receiver\n/);
@@ -220,7 +220,7 @@ describe('compact answers (golden files)', () => {
         }
         // impact: the list's line sits right under the list, before tests
         const imp = cli(['impact', 'Hub.hit', '--names', '--limit', '5']);
-        assert.match(imp, /\(x\.\)\n\[rows 1-5 of 110; not shown: 105 \?; more: --offset 5\]\ntests \(bound\)/);
+        assert.match(imp, /\(x\.\)\n\[rows 1-5 of 110 \? sites; not shown: 105 \?; more: --names --offset 5\]\ntests \(bound\)/);
     });
 
     it('an explicit --limit sets the CLI page size (at most 500); the tools keep 100', async () => {
@@ -237,6 +237,7 @@ describe('compact answers (golden files)', () => {
         const p1 = cli(['callers', 'lib/many.ts#many', '--limit', '5']);
         assert.deepEqual(rows(p1), ['u00', 'u01', 'u02', 'u03', 'u04']);
         assert.match(p1, /^callers of lib\/many\.ts#many: 25 site\(s\) \(rows 1-5\)/);
+        assert.match(p1, /\n\[rows 1-5 of 25 callers; not shown: 20 bound; more: --offset 5\]\n$/);
         const p2 = cli(['callers', 'lib/many.ts#many', '--offset', '5', '--limit', '5']);
         assert.deepEqual(rows(p2), ['u05', 'u06', 'u07', 'u08', 'u09']);
         assert.doesNotMatch(p2, /capped/);
@@ -257,7 +258,7 @@ describe('compact answers (golden files)', () => {
         const small = createTools({ workspace: async () => ws, workspaces: () => [{ id: 'compact', root }], grepMaxChars: 2000 });
         const t = await small.render('code_impact', { symbol: 'Hub.hit', names: true });
         assert.ok(t.length <= 2000, `${t.length}`);
-        const more = /\[rows 1-(\d+) of 110; not shown: (\d+) \?; more: offset=(\d+)\]/.exec(t);
+        const more = /\[rows 1-(\d+) of 110 \? sites; not shown: (\d+) \?; more: names=true offset=(\d+)\]/.exec(t);
         assert.ok(more, t);
         assert.equal(Number(more[1]) + Number(more[2]), 110);
         assert.equal(more[1], more[3]);

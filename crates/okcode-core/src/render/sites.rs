@@ -132,6 +132,20 @@ pub fn more_tail(v: &View, n: u64, json_has_all: bool) -> String {
     if v.surface == Surface::Cli && json_has_all { format!("… {n} more (all: --json)") } else { format!("… {n} more, not listed") }
 }
 
+/// What a row of callers / impact is, said once in its bracketed line: a caller (bound or ~) or a ? site.
+fn unit_of(callers: usize, sites: usize) -> &'static str {
+    match (callers > 0, sites > 0) {
+        (true, true) => "callers and ? sites",
+        (false, true) => "? sites",
+        _ => "callers",
+    }
+}
+
+/// The next page of a callers / impact list: the offset, and --names again when this page listed ? sites by it.
+pub fn more_hint(v: &View, n: usize) -> String {
+    if v.names { format!("{} {}", names_hint(v), offset_hint(v, n)) } else { offset_hint(v, n) }
+}
+
 /// How the follow-up of a cut is spelled.
 pub fn offset_hint(v: &View, n: usize) -> String {
     match v.surface {
@@ -243,16 +257,18 @@ pub fn page(units: &[Unit], v: &View, budget: usize, single_tag: bool, total: us
     } else if end < total {
         let tier_end = |t: Tag| units.iter().filter(|u| u.tag <= t).count();
         let (b, u) = (tier_end(Tag::Bound), tier_end(Tag::Unique));
+        let unit = unit_of(b, total - b);
         let rest = [(b.saturating_sub(end), "bound"), (u.saturating_sub(end.max(b)), "~"), (total - end.max(u), "?")];
         let parts: Vec<String> = rest.iter().filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect();
         if end < units.len() || taken.len() >= v.page {
-            Some(format!("[rows {}-{end} of {total}{more}; not shown: {}; more: {}]", start + 1, parts.join(", "), offset_hint(v, end), more = if total_more { "+" } else { "" }))
+            Some(format!("[rows {}-{end} of {total}{more} {unit}; not shown: {}; more: {}]", start + 1, parts.join(", "), more_hint(v, end), more = if total_more { "+" } else { "" }))
         } else {
             // the page ran out of what was handed over, not out of room: a next page would come back empty
             Some(format!("[not shown: {} ? sites; this workspace lists only the first {}, no further page]", total - end.max(u), units.len() - u))
         }
     } else if start > 0 {
-        Some(format!("[rows {}-{end} of {total}; end]", start + 1))
+        let b = units.iter().filter(|u| u.tag != Tag::Name).count();
+        Some(format!("[rows {}-{end} of {total} {}; end]", start + 1, unit_of(b, total - b)))
     } else {
         None
     };

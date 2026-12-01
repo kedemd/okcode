@@ -163,7 +163,7 @@ name only; many name-only sites are counted in one line (`--names` lists them), 
 ```text
 $ okcode callers django/core/signing.py#Signer.signature
 callers of django/core/signing.py#Signer.signature: 16 site(s) — 2 bound, 14 ?
-  ? = name only, not bound to this definition (2 definitions share the name)
+  ? = name only, not bound to this definition (2 definitions share the name); (x.) = receiver
 django/core/signing.py
   245 Signer.sign
   252 Signer.unsign

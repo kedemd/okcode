@@ -20,4 +20,4 @@ tests/hub108.test.ts
   2 t108 (x.)
 tests/hub109.test.ts
   2 t109 (x.)
-[rows 101-110 of 110; end]
+[rows 101-110 of 110 ? sites; end]

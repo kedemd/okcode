@@ -122,7 +122,13 @@ fn top_colon(s: &str) -> Option<usize> {
 fn strip_attributes(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
-        if s.starts_with("#[") {
+        if s.starts_with('[') && !s.starts_with("[[") && s.len() > 1 && s[1..].starts_with(|c: char| c.is_ascii_uppercase()) {
+            // a C# attribute: [Theory], [TestCaseSource(nameof(X))]
+            match close_group(s, 0) {
+                Some(e) => s = &s[e..],
+                None => return s,
+            }
+        } else if s.starts_with("#[") {
             match close_group(s, 1) {
                 Some(e) => s = &s[e..],
                 None => return s,
@@ -378,6 +384,10 @@ fn clean_as(kind: &str, name: &str, qualified: &str, signature: &str, file: &str
         return format!("{k} {qualified}  {raw}");
     }
     let sig = strip_attributes(raw);
+    if sig.starts_with('#') {
+        // a preprocessor line (#if …) inside the declaration: not ours to read
+        return fallback();
+    }
     if is_type && lang == Lang::Go {
         // Go stores `Command struct`, `PositionalArgs func(cmd *Command, args []string) error`: name first
         if let Some(rest) = sig.strip_prefix(name).filter(|r| r.starts_with(char::is_whitespace) || r.starts_with('[')) {
@@ -394,6 +404,10 @@ fn clean_as(kind: &str, name: &str, qualified: &str, signature: &str, file: &str
     let mut prefix = &sig[..at];
     let rest = &sig[at + name.len()..];
     // a qualifier before the name (`int Calc::add`, `Foo::Foo`): the qualified name says it
+    // `object ICloneable.Clone()`: an explicit interface member, whose interface the qualified name does not say
+    if prefix.ends_with('.') {
+        return fallback();
+    }
     while let Some(p) = prefix.strip_suffix("::") {
         let id = p.trim_end_matches(is_ident);
         if id.len() == p.len() {
@@ -558,83 +572,302 @@ mod tests {
         assert_eq!(clean_member("method", "gen", "async *gen(x)", "a.ts"), "async *gen(x)");
     }
 
+    // ── the differential's rules, independent of the code under test (no shared name finder) ──────────────
+
+    /// Tokens: identifiers/numbers, `::` `=>` `->`, string literals ("…", `…`), any other single character.
+    fn tokens(s: &str) -> Vec<String> {
+        let c: Vec<char> = s.chars().collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < c.len() {
+            let ch = c[i];
+            if ch.is_whitespace() {
+                i += 1;
+            } else if is_ident(ch) {
+                let j = (i..c.len()).find(|&k| !is_ident(c[k])).unwrap_or(c.len());
+                out.push(c[i..j].iter().collect());
+                i = j;
+            } else if ch == '"' || ch == '`' {
+                let mut j = i + 1;
+                while j < c.len() && c[j] != ch {
+                    j += if c[j] == '\\' { 2 } else { 1 };
+                }
+                let j = (j + 1).min(c.len());
+                out.push(c[i..j].iter().collect());
+                i = j;
+            } else {
+                let two: String = c[i..(i + 2).min(c.len())].iter().collect();
+                if matches!(two.as_str(), "::" | "=>" | "->") {
+                    out.push(two);
+                    i += 2;
+                } else {
+                    out.push(ch.to_string());
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
+    const MODIFIERS: &[&str] = &["async", "static", "abstract", "unsafe", "const", "virtual", "override", "final", "private", "protected", "extern", "inline", "readonly", "get", "set", "sealed", "synchronized", "native", "internal", "partial"];
+
+    /// Why `out` (the compact form of `raw`) breaks a rule; empty when it keeps them all.
+    fn check(kind: &str, name: &str, path: &str, raw: &str, file: &str, out: &str, member: bool) -> Vec<&'static str> {
+        let mut why = Vec::new();
+        let is_code = matches!(kind, "function" | "method" | "constructor" | "getter" | "setter") || TYPE_KINDS.contains(&kind);
+        let raw = raw.trim();
+        let fallback = out == format!("{kind} {path}  {raw}") || out == raw;
+        let lang = lang_of(file);
+        let py = lang == Lang::Python;
+        // (iv) shape: the qualified name once; no declaring keyword left; no growth beyond the name's
+        if (is_code || path != name) && !out.contains(path) {
+            why.push("qualified name missing");
+        }
+        if fallback || !is_code {
+            return why;
+        }
+        // whole-word occurrences (the compact form's own `fn ` / `type ` keyword is no occurrence)
+        let words_at = |hay: &str, w: &str| -> Vec<usize> {
+            (0..hay.len())
+                .filter(|&i| hay.is_char_boundary(i) && hay[i..].starts_with(w))
+                .filter(|&i| !hay[..i].chars().next_back().is_some_and(is_ident) && !hay[i + w.len()..].chars().next().is_some_and(is_ident))
+                .filter(|&i| !(matches!(w, "fn" | "type") && hay[i + w.len()..].starts_with(' ') && hay[i + w.len() + 1..].starts_with(w)))
+                .collect()
+        };
+        if words_at(out, path).len() != 1 && words_at(raw, name).len() < 2 {
+            why.push("qualified name not once");
+        }
+        let before = &out[..out.find(path).unwrap_or(0)];
+        if [" def ", "function ", "func "].iter().any(|k| format!(" {before}").contains(k)) {
+            why.push("declaring keyword left");
+        }
+        if out.len() > raw.len() + path.len().saturating_sub(name.len()) + 5 && !raw.contains("=>") {
+            why.push("longer than the raw signature");
+        }
+        for pat in [":: ", ") fn ", "fn fn "] {
+            if out.contains(pat) && !raw.contains(pat) {
+                why.push("mangled");
+            }
+        }
+        let word_at = |hay: &str, w: &str| words_at(hay, w).first().copied();
+        // (i) token conservation: the output, without fn/type and the qualified name, is an in-order subsequence
+        // of the raw tokens; raw tokens left out are of the allowed kinds
+        // an arrow binding: the name is followed by `=` or `: Type =` / `:` and an arrow (`name = (x) =>`)
+        let arrow = lang == Lang::Js && raw.contains("=>") && {
+            let rt = tokens(raw);
+            rt.iter().position(|t| t == name).is_some_and(|k| rt.get(k + 1).is_some_and(|n| n == "=" || n == ":"))
+        };
+        // the qualified name stands where the bare name stood (its first whole-word occurrence)
+        let word = word_at(out, path);
+        let marked = match word {
+            Some(i) => format!("{} \u{1} {}", &out[..i], &out[i + path.len()..]),
+            None => out.to_string(),
+        };
+        let mut ot = tokens(&marked);
+        if let Some(k) = ot.iter().position(|t| t == "\u{1}") {
+            ot.splice(k..=k, tokens(name));
+            // the compact form's own keyword (fn / fn* / type), right before the name
+            let raw_type = tokens(raw).iter().any(|t| t == "type");
+            let kw = ot[..k].iter().rposition(|t| t == "fn" || (t == "type" && !raw_type)).filter(|&p| ot[p + 1..k].iter().all(|t| t == "*"));
+            if let Some(p) = kw {
+                ot.drain(p..k);
+            }
+        }
+        // an arrow's `async` stands after its name in the raw text
+        let ot: Vec<String> = ot.into_iter().filter(|t| !(arrow && (t == "(" || t == ")" || t == "async"))).collect();
+        if raw.contains("//") || raw.contains("/*") {
+            // a declaration stored with comments and body text: only the shape checks above
+            return why;
+        }
+        let rt = tokens(raw);
+        let allowed = |t: &str| {
+            matches!(t, "def" | "function" | "func" | "fn" | "export" | "public" | "pub" | "default" | "const" | "let" | "var" | "=" | "{" | ";" | ":" | "*" | "&" | "::" | "#" | "@" | "[" | "]" | "(" | ")" | "?")
+                || t == name
+                || (arrow && t == "async")
+        };
+        let mut j = 0;
+        let mut skipped_bad = false;
+        let mut in_body = false;
+        let mut depth_attr = 0i32;
+        let mut annot = 0usize;
+        let mut annot_paren = 0i32;
+        for t in &ot {
+            while j < rt.len() && rt[j] != *t {
+                let r = rt[j].as_str();
+                // `@a.b.C(…)`: an annotation, all of it
+                if r == "@" {
+                    annot = j + 1;
+                }
+                let in_annot = annot > 0 && (annot_paren > 0 || (r != "(" && (r == "@" || r == "." || r.chars().all(is_ident))) || (r == "(" && j > 0 && rt[j - 1] != "@"));
+                if in_annot && r == "(" {
+                    annot_paren += 1;
+                }
+                if annot_paren > 0 && r == ")" {
+                    annot_paren -= 1;
+                }
+                if !in_annot {
+                    annot = 0;
+                }
+                if r == "=>" {
+                    in_body = true;
+                }
+                // attributes, a Go receiver, a qualifier, a Python comment: tokens of any kind
+                // `#[…]` (Rust, PHP) and leading `[…]` (C#) attributes
+                if r == "[" && (depth_attr > 0 || j == 0 || matches!(rt[j - 1].as_str(), "#" | "]")) {
+                    depth_attr += 1;
+                }
+                let attr = r.starts_with('@') || depth_attr > 0 || (r == "#" && rt.get(j + 1).is_some_and(|x| x == "["));
+                if depth_attr > 0 && r == "]" {
+                    depth_attr -= 1;
+                }
+                let go_recv = lang == Lang::Go && rt.first().is_some_and(|f| f == "func") && rt[..j].iter().filter(|x| *x == ")").count() == 0 && j > 0;
+                let qual = rt.get(j + 1).is_some_and(|x| x == "::");
+                let annotation = j > 0 && rt[j - 1] == "@" || (j > 1 && rt[j - 2] == "@");
+                if !(allowed(r) || attr || go_recv || qual || annotation || in_annot || in_body || r == "pub" || (lang == Lang::Rust && r.starts_with("pub"))) {
+                    skipped_bad = true;
+                }
+                j += 1;
+            }
+            if j == rt.len() {
+                why.push("output token not in the raw text, in order");
+                return why;
+            }
+            j += 1;
+        }
+        // what follows the output's last token: a body, a trailing { ; :, a Python comment
+        let rest_ok = rt[j..].iter().all(|t| matches!(t.as_str(), "{" | ";" | ":")) || (py && rt[j..].first().is_some_and(|t| t == ":" || t == "#")) || arrow;
+        if skipped_bad || !rest_ok {
+            why.push("raw token dropped");
+        }
+        // (iii) modifiers before the name stay; what stands between the name and its parameters stays
+        let is_fn = !TYPE_KINDS.contains(&kind);
+        let at = (0..raw.len())
+            .filter(|&i| raw.is_char_boundary(i) && raw[i..].starts_with(name))
+            .filter(|&i| !raw[..i].chars().next_back().is_some_and(is_ident))
+            .find(|&i| raw[i + name.len()..].starts_with(['(', '<', '?']))
+            .filter(|_| is_fn);
+        if arrow {
+            // an arrow keeps its async; its body is not read
+            let rt = tokens(raw);
+            let k = rt.iter().position(|t| t == name).unwrap_or(0);
+            let bound = rt[k..].iter().position(|t| t == "=" || t == ":").map(|e| k + e + 1);
+            let is_async = bound.is_some_and(|b| rt.get(b).is_some_and(|t| t == "async")) || rt.windows(2).take(k + 4).any(|w| w[0] == "=" && w[1] == "async");
+            if is_async && !tokens(out).iter().any(|t| t == "async") {
+                why.push("modifier dropped");
+            }
+        } else if let Some(at) = at {
+            let pre = tokens(&raw[..at]);
+            for m in MODIFIERS {
+                let as_modifier = pre.iter().enumerate().any(|(k, t)| t == m && pre.get(k + 1).is_none_or(|n| n != "::"));
+                if as_modifier && !(arrow && *m == "const") && !tokens(out).iter().any(|t| t == m) {
+                    why.push("modifier dropped");
+                }
+            }
+            let after_raw = &raw[at + name.len()..];
+            let after_out = &out[word.map_or(0, |p| p + path.len())..];
+            let gen = |a: &str| a[..a.find('(').unwrap_or(0)].to_string();
+            if !arrow && gen(after_raw) != gen(after_out) && !member {
+                why.push("text between the name and its parameters changed");
+            }
+            // (ii) tail equality: after the parameter group, up to a trailing { ; or Python :
+            if !arrow {
+                let close = |a: &str| a.find('(').and_then(|o| close_group(a, o));
+                if let (Some(cr), Some(co)) = (close(after_raw), close(after_out)) {
+                    let mut tr = after_raw[cr..].trim().to_string();
+                    if py {
+                        // `-> T:` and `: # comment` end at the colon that ends the header
+                        let end = tr.char_indices().filter(|(_, c)| *c == ':').map(|(k, _)| k).find(|k| tr[*k + 1..].trim().is_empty() || tr[*k + 1..].trim_start().starts_with('#'));
+                        if let Some(k) = end {
+                            tr.truncate(k);
+                        }
+                    }
+                    let tr = tr.trim().trim_end_matches(['{', ';']).trim();
+                    let to = after_out[co..].trim();
+                    if tr != to && !(py && tr.starts_with('#')) {
+                        why.push("tail after the parameters changed");
+                    }
+                }
+            }
+        }
+        why
+    }
+
+    /// One dumped symbol through `clean` and `clean_member` (the outline's path); no panic either way.
+    fn check_both(kind: &str, name: &str, path: &str, sig: &str, file: &str) -> (bool, Vec<String>) {
+        let mut bad = Vec::new();
+        let run = |member: bool| std::panic::catch_unwind(|| if member { clean_member(kind, name, sig, file) } else { clean(kind, name, path, sig, file) });
+        let mut fell_back = false;
+        for (member, q) in [(false, path), (true, name)] {
+            match run(member) {
+                Err(_) => bad.push(format!("panic ({})", if member { "member" } else { "find" })),
+                Ok(out) => {
+                    if !member {
+                        fell_back = out == format!("{kind} {path}  {}", sig.trim());
+                    }
+                    for w in check(kind, name, q, sig, file, &out, member) {
+                        bad.push(format!("{w}{}: {sig:?} -> {out:?}", if member { " (member)" } else { "" }));
+                    }
+                }
+            }
+        }
+        (fell_back, bad)
+    }
+
+    fn run_lines(text: &str, per: &mut std::collections::BTreeMap<String, (usize, usize)>, bad: &mut Vec<String>, show: &str) -> usize {
+        let mut bad_n = 0;
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let v: serde_json::Value = serde_json::from_str(line).expect("json line");
+            let g = |k: &str| v[k].as_str().unwrap_or("").to_string();
+            let (file, kind, name, path, sig) = (g("file"), g("kind"), g("name"), g("path"), g("signature"));
+            let ext = file.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+            let is_code = matches!(kind.as_str(), "function" | "method" | "constructor" | "getter" | "setter") || TYPE_KINDS.contains(&kind.as_str());
+            let (fell_back, why) = check_both(&kind, &name, &path, &sig, &file);
+            if is_code {
+                let e = per.entry(ext.clone()).or_default();
+                e.0 += 1;
+                e.1 += usize::from(fell_back);
+            }
+            // OKCODE_SIG_SHOW=<ext> prints that language's fallbacks; <ext>:all every compact form
+            if is_code && fell_back && show == ext {
+                println!("FALLBACK {file} {kind} {name}: {sig:?}");
+            }
+            if show == format!("{ext}:all") {
+                println!("SHOW {kind} {sig:?} -> {:?}", clean(&kind, &name, &path, &sig, &file));
+            }
+            if !why.is_empty() {
+                bad_n += 1;
+                if bad.len() < 60 {
+                    bad.push(format!("{file} {kind} {path}: {}", why.join(" | ")));
+                }
+            }
+        }
+        bad_n
+    }
+
+    /// The rules over a committed sample: every fallback shape, and a slice of okcode's and okdb's own code.
+    #[test]
+    fn sample() {
+        let mut per = Default::default();
+        let mut bad = Vec::new();
+        let n = run_lines(include_str!("sig_sample.jsonl"), &mut per, &mut bad, "");
+        assert_eq!(n, 0, "{}", bad.join("\n"));
+    }
+
     /// Differential over real code (opt-in; corpora are not committed): OKCODE_SIG_CORPUS=a.jsonl:b.jsonl, lines
-    /// { file, kind, name, path, signature } as scripts/dump-signatures.js writes them. Every symbol's compact
-    /// form must (i) hold its qualified name, (ii) hold the raw parameter text, or be the fallback holding the
-    /// whole raw signature, (iii) never show `:: `, `) fn ` or `fn fn`. Prints the fallback rate per language.
+    /// { file, kind, name, path, signature } as scripts/dump-signatures.js writes them, every symbol through
+    /// `clean` and `clean_member` under the rules of `check`. Prints the fallback rate per language.
     ///   OKCODE_SIG_CORPUS=… cargo test --release -p okcode-core --lib render::sig::tests::corpus -- --ignored --nocapture
     #[test]
     #[ignore]
     fn corpus() {
         let Ok(list) = std::env::var("OKCODE_SIG_CORPUS") else { return };
+        let show = std::env::var("OKCODE_SIG_SHOW").unwrap_or_default();
         let mut per: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
         let mut bad: Vec<String> = Vec::new();
         let mut bad_n = 0usize;
         for f in list.split(':').filter(|f| !f.is_empty()) {
             let text = std::fs::read_to_string(f).unwrap_or_else(|e| panic!("{f}: {e}"));
-            for line in text.lines() {
-                let v: serde_json::Value = serde_json::from_str(line).expect("json line");
-                let g = |k: &str| v[k].as_str().unwrap_or("").to_string();
-                let (file, kind, name, path, sig) = (g("file"), g("kind"), g("name"), g("path"), g("signature"));
-                let out = clean(&kind, &name, &path, &sig, &file);
-                let ext = file.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-                let is_code = matches!(kind.as_str(), "function" | "method" | "constructor" | "getter" | "setter") || TYPE_KINDS.contains(&kind.as_str());
-                let raw = sig.trim();
-                let fallback = out == format!("{kind} {path}  {raw}");
-                // OKCODE_SIG_SHOW=<ext> prints that language's fallbacks; <ext>:all every compact form
-                let show = std::env::var("OKCODE_SIG_SHOW").unwrap_or_default();
-                if is_code && fallback && show == ext {
-                    println!("FALLBACK {file} {kind} {name}: {raw:?}");
-                }
-                if show == format!("{ext}:all") {
-                    println!("SHOW {kind} {raw:?} -> {out:?}");
-                }
-                if is_code {
-                    let e = per.entry(ext).or_default();
-                    e.0 += 1;
-                    e.1 += usize::from(fallback);
-                }
-                let mut why: Vec<&str> = Vec::new();
-                if (is_code || path != name) && !out.contains(&path) {
-                    why.push("qualified name missing");
-                }
-                if is_code && !fallback {
-                    let s = strip_attributes(raw);
-                    let at = if TYPE_KINDS.contains(&kind.as_str()) { type_name_at(s, &name) } else { fn_name_at(s, &name, lang_of(&file) == Lang::Rust) };
-                    let at = if lang_of(&file) == Lang::Js && arrow(s, &name, &path, false).is_some() { None } else { at };
-                    if at.is_none() {
-                        // read another way (an arrow): its parameter group, as printed, is in the raw text
-                        let t = out.splitn(2, path.as_str()).nth(1).unwrap_or("");
-                        let t = t.trim_start_matches(|c: char| c == '<').trim_start();
-                        let g = t.find('(').and_then(|o| close_group(t, o).map(|e| &t[o..e])).unwrap_or("");
-                        if !g.is_empty() && !raw.contains(g) && !raw.contains(g.trim_start_matches('(').trim_end_matches(')')) {
-                            why.push("parameters changed");
-                        }
-                    }
-                    if let Some(at) = at {
-                        let rest = s[at + name.len()..].trim_start();
-                        // the parameters: right after the name, or after its generics
-                        let o = if rest.starts_with('<') || rest.starts_with('[') { close_group(rest, 0).filter(|e| rest[*e..].starts_with('(')) } else { Some(0).filter(|_| rest.starts_with('(')) };
-                        let params = o.and_then(|o| close_group(rest, o).map(|e| &rest[o..e]));
-                        if let Some(p) = params {
-                            if !out.contains(p) {
-                                why.push("parameters changed");
-                            }
-                        }
-                    }
-                }
-                for pat in [":: ", ") fn ", "fn fn "] {
-                    if out.contains(pat) && !raw.contains(pat) {
-                        why.push("mangled");
-                    }
-                }
-                if !why.is_empty() {
-                    bad_n += 1;
-                    if bad.len() < 40 {
-                        bad.push(format!("{}: {file} {kind} {path}: {raw:?} -> {out:?}", why.join(", ")));
-                    }
-                }
-            }
+            bad_n += run_lines(&text, &mut per, &mut bad, &show);
         }
         for (ext, (n, fb)) in &per {
             println!("{ext:6} {n:7} code symbols, {fb:6} fallbacks ({:.1}%)", 100.0 * *fb as f64 / (*n).max(1) as f64);
@@ -645,4 +878,3 @@ mod tests {
         assert_eq!(bad_n, 0, "{bad_n} signatures break a rule");
     }
 }
-

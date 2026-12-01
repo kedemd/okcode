@@ -72,7 +72,7 @@ async function check(c, ids, what) {
         }
         const w = (await m.workspaces()).map((x) => x.id).sort();
         assert.deepEqual(w, [...ids].sort(), what);
-        const envs = fs.readdirSync(c.store).filter((f) => f.startsWith('okcode')).sort();
+        const envs = fs.readdirSync(c.store).filter((f) => f.startsWith('okcode') && !f.endsWith('.links.lock')).sort();
         assert.deepEqual(envs, ['okcode', ...ids.map((i) => `okcode_${i}`)].sort(), `${what}: one env each`);
         await m.close();
     } finally { await db.close(); }
@@ -138,7 +138,7 @@ describe('first open', () => {
         await db.open();
         try {
             const m = await oc.open({ db, log: {} });
-            const envs = () => fs.readdirSync(c.store).filter((f) => f.startsWith('okcode')).sort();
+            const envs = () => fs.readdirSync(c.store).filter((f) => f.startsWith('okcode') && !f.endsWith('.links.lock')).sort();
             assert.deepEqual(envs(), ['okcode']);
             await m.status();
             await m.workspaces();

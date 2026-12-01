@@ -50,11 +50,7 @@ const CHILD = `
         } catch (e) { console.log('FAIL ' + (e.code || '') + ' ' + e.stack); process.exit(1); }
     }, Math.max(0, at - Date.now()));`;
 function child(mode, c, at, ids) {
-    // OKDB_PROCESSOR_CATCHUP_MS: a full-text processor's lease moves between these processes, and the holder learns of the
-    // others' writes from okdb's UDP multicast bus. Where there is no multicast route (an offline network namespace, a
-    // container without network) every such poke is lost and a flush waits for the holder's idle catch-up, 15 s by default:
-    // the 15 / 30 / 45 s rounds this test used to show (okdb item, see the commit). What is tested here is the creation race.
-    const k = spawn(process.execPath, ['-e', CHILD, mode, c.root, c.store, String(at), ...ids], { stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, OKDB_PROCESSOR_CATCHUP_MS: '500' } });
+    const k = spawn(process.execPath, ['-e', CHILD, mode, c.root, c.store, String(at), ...ids], { stdio: ['ignore', 'pipe', 'ignore'] });
     kids.add(k);
     let out = '';
     k.stdout.on('data', (d) => { out += d; });

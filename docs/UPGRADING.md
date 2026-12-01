@@ -39,6 +39,10 @@ changes the shape of `callers`, and the CLI is the native binary (some error tex
   the CLI (`okcode sync`, and any command that started one, after printing its answer). A missing word index over
   existing rows (an interrupted build, `fts: 'symbols'` → `'full'`) is rebuilt the same way instead of at the open.
   Remote facades (shell, JS) keep building them as the files are written.
+- **The call graph is built after the first scan.** A long-lived process builds a never-built call graph in the
+  background once its first scan is written (CPU after `addWorkspace` returns; `callGraphAtScan: false` turns it
+  off), then keeps it up to date after refreshes and edits. `okcode sync` builds it too, so it takes longer and the
+  first call-graph command after it is fast.
 - **`includeAmbiguous`** (callers) lists name-only callers as their own group (`nameOnly`) instead of mixing them into
   `callers`; PHP callers bound by a unique name are in `uniqueName`, functions passed as values in `valueReferences`.
 

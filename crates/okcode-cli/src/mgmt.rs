@@ -44,7 +44,8 @@ pub fn status(b: &Boot, a: &Args) -> R {
 pub fn sync(b: &Boot, a: &Args) -> R {
     let (s, opened) = open_ws(b, a)?;
     with(s, |s| {
-        let r = s.oc.sync(Some(&b.ws_id), a.on("force")).map_err(Exit::from_core)?;
+        // the call graph too (built while the content indexes are): the first callers question after a sync is fast
+        let r = s.oc.sync_with(Some(&b.ws_id), okcode_core::workspace::scan::SyncOpts { force: a.on("force"), call_graph: true }).map_err(Exit::from_core)?;
         // No daemon: this process is what keeps indexing alive, so by default it stays until the
         // embeddings are current. Other commands leave unfinished embedding to the next run.
         if !a.on("no-wait") {

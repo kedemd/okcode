@@ -81,6 +81,10 @@ pub struct Options {
     pub trigram_and: bool,
     /// ... when the trigram answer has more than this many files. Default 64.
     pub trigram_and_min: usize,
+    /// After a scan, build a call graph never built (or not to be trusted at all) in the background, so the first
+    /// call-graph question finds it done. Default true; a short-lived host (the CLI) turns it off: its `sync` builds
+    /// it in the foreground and a close would only stop it.
+    pub call_graph_at_scan: bool,
 }
 
 impl Default for Options {
@@ -106,6 +110,7 @@ impl Default for Options {
             trigram: true,
             trigram_and: true,
             trigram_and_min: 64,
+            call_graph_at_scan: true,
         }
     }
 }

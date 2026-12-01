@@ -82,7 +82,6 @@ describe('content indexes of a fresh local store: built after the initial scan',
         try {
             // the open (addWorkspace's walk) is done and written; the indexes are being built in the background
             assert.equal(ready(a.entry('text')), false, 'not built during the scan');
-            delete process.env.OKCODE_FTS_STEP_MS;
             // an edit while the build runs (`text` registered, not READY)
             await until(() => a.entry('text'), 'the build registered `text`');
             assert.equal(ready(a.entry('text')), false, 'the edit lands during the build');
@@ -90,6 +89,7 @@ describe('content indexes of a fresh local store: built after the initial scan',
             fs.writeFileSync(path.join(c.root, 'd5/new_file.js'), 'export const edited_token_two = 2;\n');
             await a.ws.refresh({ force: true });
             assert.equal(ready(a.entry('text')), false, 'the edit was written during the build');
+            delete process.env.OKCODE_FTS_STEP_MS; // (read by each build when it starts: `tri`'s may still pause)
             // meanwhile (the readiness sampled AFTER each answer: it only ever turns true)
             const st = await a.fts();
             assert.equal(st.mode, 'full');

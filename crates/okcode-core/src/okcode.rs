@@ -671,6 +671,11 @@ impl Okcode {
 
     /// sync(id?, { force }) — `sync({ force })` (an object first arg) is handled by the caller/dispatch
     pub fn sync(&self, id: Option<&str>, force: bool) -> Result<Value> {
+        self.sync_with(id, SyncOpts { force, call_graph: false })
+    }
+
+    /// sync, with the workspace's sync options (`callGraph`: the call graph brought up to date too).
+    pub fn sync_with(&self, id: Option<&str>, so: SyncOpts) -> Result<Value> {
         let ids: Vec<String> = match id {
             Some(i) => vec![i.to_string()],
             None => self.lock().opened.keys().cloned().collect(),
@@ -679,7 +684,7 @@ impl Okcode {
         for wid in ids {
             let o = self.require_open(&wid, "sync")?;
             let t0 = now_ms();
-            let r = o.opened.ws.sync(SyncOpts { force })?;
+            let r = o.opened.ws.sync(so.clone())?;
             let res = sync_result(&wid, &r, now_ms() - t0);
             if let Some(s) = &o.opened.store {
                 self.reg_patch(&wid, json!({ "lastSync": now_ms(), "lastScan": res }))?;
@@ -1372,7 +1377,7 @@ impl Okcode {
             "sync" => {
                 // sync({ force }) ≡ sync(null, { force })
                 let (id, o) = if a(0).is_object() || a(0).is_array() { (None, a(0)) } else { (opt_s(0), a(1)) };
-                self.sync(id.as_deref(), truthy(o.get("force")))
+                self.sync_with(id.as_deref(), SyncOpts { force: truthy(o.get("force")), call_graph: truthy(o.get("callGraph")) })
             }
             "status" => self.status(opt_s(0).as_deref()),
             "reset" => self.reset(&opt_s(0).unwrap_or_default(), &a(1)),

@@ -1301,6 +1301,38 @@ impl Workspace {
         g.handle = h.ok();
     }
 
+    /// After a scan: a call graph never built is built whole, now, on the background thread (`call_graph_at_scan`), so
+    /// the first call-graph question finds it done; one arriving meanwhile waits on the sync lock and does the rest.
+    /// `close()` stops it at its next chunk (`halt_relink`); the next question does what it had not (a table that
+    /// cannot be trusted at all, as an interrupted first build or an older okcode leaves it, stays the first
+    /// question's). Once built, later changes are relinked in the background (as after a question).
+    pub(crate) fn build_calls_soon(&self) {
+        if !self.opts.call_graph_at_scan || std::env::var("OKCODE_TEST_NO_BACKGROUND").is_ok() {
+            return;
+        }
+        let Some(store) = self.store.as_ref() else { return };
+        let never_built = store.callfiles().is_ok_and(|d| d.is_empty());
+        if !never_built || !self.read_ix().files.values().any(|f| f.indexed) {
+            return;
+        }
+        let Some(me) = self.calls.me.get().cloned() else { return };
+        let mut g = self.calls.bg.st.lock().unwrap_or_else(|e| e.into_inner());
+        if g.stopped || g.handle.as_ref().is_some_and(|h| !h.is_finished()) {
+            return;
+        }
+        if let Some(h) = g.handle.take() {
+            let _ = h.join();
+        }
+        let h = std::thread::Builder::new().name("okcode-callgraph".into()).spawn(move || {
+            let Some(ws) = me.upgrade() else { return };
+            let Some(_in) = ws.admit() else { return };
+            if ws.sync_inner(Mode::All).is_ok() {
+                ws.calls.bg.st.lock().unwrap_or_else(|e| e.into_inner()).asked = true;
+            }
+        });
+        g.handle = h.ok();
+    }
+
     /// Stop the background relink at its next step boundary and wait for it (`close`). What it had not
     /// done stays pending in the link table's own row, for the next question or the next process.
     pub(crate) fn stop_relink(&self) {

@@ -237,6 +237,8 @@ pub struct RefreshOpts {
 #[serde(default, rename_all = "camelCase")]
 pub struct SyncOpts {
     pub force: bool,
+    /// also bring the call graph up to date (while the content indexes are built)
+    pub call_graph: bool,
 }
 
 /// verify() → `{ checked, changed, gone, unverified? }`
@@ -1294,13 +1296,19 @@ impl Workspace {
             self.flush()?;
             // a fresh store's content indexes, deferred until this scan was written, are built now (in the background)
             st.scan_done();
+            // and a call graph never built, too
+            self.build_calls_soon();
         }
         Ok(result)
     }
 
-    /// sync(): the walk, written, and the content indexes caught up (a build of them waited for: read-your-writes).
+    /// sync(): the walk, written, and the content indexes caught up (a build of them waited for: read-your-writes);
+    /// with `callGraph`, the call graph too (built while the content indexes are).
     pub fn sync(&self, o: SyncOpts) -> Result<Value> {
         let r = self.refresh(RefreshOpts { sync: true, rehash: o.force, ..Default::default() })?;
+        if o.call_graph && self.store.is_some() {
+            self.calls_sync()?;
+        }
         if let Some(st) = &self.store {
             st.wait_content();
         }

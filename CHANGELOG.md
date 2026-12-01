@@ -28,6 +28,13 @@ created outside okcode are seen without a sync, and the first call-graph query a
   1.57 → 0.60 GB.
 - The store records its fts mode, so a `status` that does not open the store reports it right while a content index is
   missing.
+- The call graph at index time. `okcode sync` brings the call graph up to date too (while the content indexes are
+  built), so the first `callers` after it resolves nothing: django 0.2 s instead of 7.9 s. A long-lived process
+  builds a never-built call graph in the background after its first scan (`callGraphAtScan`, default true; the CLI
+  turns it off); a call-graph question arriving meanwhile waits for it and does the rest, `close()` stops it at its
+  next chunk. Once built, later changes are relinked in the background (as after a question). `sync({ callGraph:
+  true })` (and `oc.sync(id, { callGraph: true })`) does the same in the foreground. django `okcode sync` incl. the
+  call graph: 24.5–27.4 s CPU, 25–37 s wall depending on load (was 30.0 + 6.9 s CPU over two commands).
 - `status()`: `workspaces[].fts.trigram` = `{ kind, status, reason? }` (`ready` | `building` | `pending` | `error` |
   `absent` | `unsupported`). grep's `via: 'trigram'` now means the trigram index took part in the answer.
 - Downgrade: an okcode without trigram support opens the store as before. Its okdb does not know `tri` as a trigram

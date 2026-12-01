@@ -195,6 +195,8 @@ pub fn open_ws(b: &Boot, a: &Args) -> Result<(Session, Opened), Exit> {
         let root = b.root.to_string_lossy().into_owned();
         let fs = LocalFs::new(Path::new(&root)).map_err(|e| Exit::fail(e))?;
         let opts = AddOptions {
+            // short-lived: no background call-graph build after the scan (`sync` builds it; a close would stop it)
+            options: json!({ "callGraphAtScan": false }),
             index: json!("full"),
             fts: fts.map(Value::String).unwrap_or(Value::Null),
             access_kind: Some("localFs".into()),

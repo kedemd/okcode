@@ -1311,9 +1311,13 @@ impl Store {
         self.content_fts && (self.content_deferred.load(std::sync::atomic::Ordering::SeqCst) || self.builder.active())
     }
 
-    /// Wait for a content-index build of ours (an explicit sync or flush: read-your-writes).
+    /// Wait for a content-index build of ours, then for the content indexes to take in what was written meanwhile
+    /// (an explicit sync or flush: read-your-writes; a write during the build may still be pending to them).
     pub fn wait_content(&self) {
         self.builder.wait();
+        if self.drains && self.content_fts && !self.db.on_js_thread() {
+            let _ = self.db.call("fts", None, "flush", vec![json!(FILES), json!(self.env_name)]);
+        }
     }
 
     fn log(&self, msg: &str) {

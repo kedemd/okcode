@@ -209,6 +209,21 @@ describe('impact of one symbol', () => {
         assert.match(await tools.render('code_impact', { symbol: 'hubFn' }), /\[showing \d+ of 60 callers/);
     });
 
+    it('ambiguousLimit / ambiguousOffset page the name-only sites listed; the counts stay whole', async () => {
+        const all = await ws.callers('Hub.hit', { ambiguousLimit: 100 });
+        assert.deepEqual([all.ambiguous.sites, all.ambiguous.shown.length], [60, 60]);
+        assert.equal((await ws.callers('Hub.hit')).ambiguous.shown.length, 8, 'default unchanged');
+        const page = await ws.callers('Hub.hit', { ambiguousLimit: 5, ambiguousOffset: 10 });
+        assert.deepEqual([page.ambiguous.sites, page.ambiguous.shown], [60, all.ambiguous.shown.slice(10, 15)]);
+        assert.deepEqual((await ws.callers('Hub.hit', { ambiguousLimit: 0 })).ambiguous.shown, []);
+        assert.deepEqual((await ws.callers('Hub.hit', { ambiguousOffset: 70 })).ambiguous.shown, []);
+        const imp = await ws.impact('Hub.hit', { limit: 1000, ambiguousLimit: 3, ambiguousOffset: 58 });
+        assert.deepEqual([imp.nameOnly.sites, imp.nameOnly.shown.length], [60, 2]);
+        const whole = await ws.impact('Hub.hit', { limit: 1000 });
+        assert.deepEqual(imp.nameOnly.shown, whole.nameOnly.shown.slice(58, 60));
+        assert.equal(whole.nameOnly.shown.length, 60, 'default (100) unchanged');
+    });
+
     it('a bad depth and a misplaced symbol are errors', async () => {
         for (const d of ['x', '0', '-1', '1.5', '']) {
             const r = cli('helper', `--depth=${d}`);

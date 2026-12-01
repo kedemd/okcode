@@ -205,7 +205,8 @@ impl Workspace {
         let (named, named_cut) = store.symbols_named(&d.name, ROWS_OF_A_NAME)?;
         let shown: Vec<Value> = loose
             .iter()
-            .take(NAME_ONLY_SHOWN)
+            .skip(o.ambiguous_offset)
+            .take(o.ambiguous_limit.unwrap_or(NAME_ONLY_SHOWN))
             .map(|r| {
                 let f = r["file"].as_str().unwrap_or("");
                 json!({ "caller": who(f, r["caller"].as_str()), "file": f, "line": r["line"], "recv": r["recv"], "test": is_test_file(f) })

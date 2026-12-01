@@ -57,6 +57,8 @@ const WRITE_CHUNKS: usize = 8;
 /// Ambiguous candidates listed (the total is still counted up to `CANDIDATES_COUNT`).
 const CANDIDATES_SHOWN: usize = 8;
 const CANDIDATES_COUNT: usize = 200;
+/// Most name-only sites one answer lists (`ambiguousLimit` above this is this).
+pub(crate) const AMBIGUOUS_MAX: usize = 10_000;
 pub(crate) const MAX_DEPTH: usize = 5;
 
 fn js_truthy(v: &Value) -> bool {
@@ -73,6 +75,17 @@ pub(crate) fn de_cap<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Res
 fn de_bool<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
     Ok(js_truthy(&Value::deserialize(d)?))
 }
+/// How many name-only sites to list (`ambiguousLimit`): a whole number >= 0, at most `AMBIGUOUS_MAX`; anything else
+/// is None (the caller's default).
+fn de_amb_limit<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<usize>, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(v.as_f64().filter(|f| *f >= 0.0).map(|f| (f as usize).min(AMBIGUOUS_MAX)))
+}
+/// Where the listed name-only sites start (`ambiguousOffset`): a whole number >= 0, else 0.
+pub(crate) fn de_offset<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<usize, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(v.as_f64().filter(|f| *f >= 0.0).map_or(0, |f| f as usize))
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -86,10 +99,16 @@ pub struct CallersOpts {
     /// most distinct callers collected before the walk stops (reported as capped / atLeast)
     #[serde(deserialize_with = "de_cap")]
     pub limit: usize,
+    /// name-only sites listed in `ambiguous.shown` (default 8); they are counted in `ambiguous.sites` either way
+    #[serde(deserialize_with = "de_amb_limit")]
+    pub ambiguous_limit: Option<usize>,
+    /// the first name-only site listed (default 0): with `ambiguousLimit`, pages through them
+    #[serde(deserialize_with = "de_offset")]
+    pub ambiguous_offset: usize,
 }
 impl Default for CallersOpts {
     fn default() -> Self {
-        CallersOpts { depth: 1, include_ambiguous: false, limit: 500 }
+        CallersOpts { depth: 1, include_ambiguous: false, limit: 500, ambiguous_limit: None, ambiguous_offset: 0 }
     }
 }
 
@@ -2091,6 +2110,7 @@ impl Workspace {
         let (nodes, capped, sites_total) = (&w.sure.nodes, w.sure.capped, w.sure.sites);
         // Name-only call sites of the target's name that could not be bound: reported, never counted as callers.
         let mut ambiguous: Vec<Value> = Vec::new();
+        let amb_limit = o.ambiguous_limit.unwrap_or(CANDIDATES_SHOWN);
         let mut amb_total = 0usize;
         let mut amb_cut = false;
         let mut cand_total = 0usize;
@@ -2107,7 +2127,7 @@ impl Workspace {
             let paths: Vec<&str> = targets.iter().filter(|t| t.2 == *n).map(|t| t.1.as_str()).collect();
             for r in expand_calls(rows).into_iter().filter(|r| r["status"] == "ambiguous" && !paths.iter().all(|p| php_mismatch(r, p))) {
                 amb_total += 1;
-                if ambiguous.len() < CANDIDATES_SHOWN {
+                if amb_total > o.ambiguous_offset && ambiguous.len() < amb_limit {
                     ambiguous.push(json!({ "file": r["file"], "line": r["line"], "caller": r["caller"], "recv": r.get("recv").cloned().unwrap_or(Value::Null) }));
                 }
             }
@@ -2335,10 +2355,16 @@ pub struct ImpactOpts {
     pub limit: usize,
     /// a unified diff given directly (instead of running git)
     pub diff: Option<String>,
+    /// impact of a symbol: name-only sites listed in `nameOnly.shown` (default 100; all are counted)
+    #[serde(deserialize_with = "de_amb_limit")]
+    pub ambiguous_limit: Option<usize>,
+    /// impact of a symbol: the first name-only site listed (default 0)
+    #[serde(deserialize_with = "de_offset")]
+    pub ambiguous_offset: usize,
 }
 impl Default for ImpactOpts {
     fn default() -> Self {
-        ImpactOpts { symbol: None, since: None, depth: 2, limit: 500, diff: None }
+        ImpactOpts { symbol: None, since: None, depth: 2, limit: 500, diff: None, ambiguous_limit: None, ambiguous_offset: 0 }
     }
 }
 

@@ -20,6 +20,7 @@ use crate::db::{fn_marker, register_callback, BatchCall};
 use okcode_okdb::wire::Pull;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 pub const FILES: &str = "files";
@@ -832,6 +833,9 @@ pub struct TriCandidates {
     pub unvouched: Vec<String>,
     pub pending: Vec<String>,
 }
+
+/// Files written between two compactions of the full-text live tiers by the save path (see `save_records`).
+const COMPACT_EVERY: usize = 1000;
 
 pub struct Store {
     pub id: String,
@@ -2945,13 +2949,20 @@ impl Store {
                 }
             }
             // FTS indexing is asynchronous — waiting for BOTH indexes here is what makes find() read its
-            // own writes, where this process drains them.
+            // own writes, where this process drains them. A wait only (catchUp); the live tiers are compacted once
+            // COMPACT_EVERY files were written since the last compaction (and by every sync's wait_content).
             if drains {
+                static SINCE: AtomicUsize = AtomicUsize::new(0);
+                let compact = SINCE.fetch_add(written, Ordering::Relaxed) + written >= COMPACT_EVERY;
+                if compact {
+                    SINCE.store(0, Ordering::Relaxed);
+                }
+                let wait = if compact { "flush" } else { "catchUp" };
                 if fts {
-                    let _ = self.db.call("fts", None, "flush", vec![json!(SYMBOLS), json!(self.env_name)]);
+                    let _ = self.db.call("fts", None, wait, vec![json!(SYMBOLS), json!(self.env_name)]);
                 }
                 if content_fts {
-                    let _ = self.db.call("fts", None, "flush", vec![json!(FILES), json!(self.env_name)]);
+                    let _ = self.db.call("fts", None, wait, vec![json!(FILES), json!(self.env_name)]);
                 }
             }
             Ok(SaveOutcome { written, failed })

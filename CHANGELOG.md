@@ -7,9 +7,13 @@ created outside okcode are seen without a sync, and the first call-graph query a
 
 **Changes**
 
-- Requires `@kedem/okdb` ^3.4.0 (was ^3.3.1): its builds park (`buildParks`), so the trigram index, the deferred
-  full-text builds and `containsQuery` are on by default. The whole suite passes on the published 3.4.0 (licence tests
-  skip there: the published bundle trusts only the vendor key; two 3-profile tests skip on its free-tier pipeline limit).
+- Requires `@kedem/okdb` ^3.4.1 (was ^3.3.1): its builds park (`buildParks`), so the trigram index, the deferred
+  full-text builds and `containsQuery` are on by default; its faster full-text builds and cross-process wake (no
+  multicast needed) bring a fresh django index to ~8.5 s. The licence tests skip on the published bundle (it trusts only
+  the vendor key); two 3-profile tests skip on its free-tier pipeline limit.
+- After each batch of writes okcode waits with `fts.catchUp` (okdb 3.4.1: the waiting half of `flush`, no compaction)
+  and compacts the full-text live tiers once per 1000 files written and at the end of every sync / `flush()`. On an
+  okdb without `catchUp` it flushes as before (detected on the first call).
 - The call graph is stored packed (store format 4): one pack per file (`linkpack` `p:<id36>:<c>`, 16 rows per chunk)
   and reverse postings (`tf:` / `ts:` / `n:` -> `"<id36>:<row>,…"`) diffed on every replace, in one okdb type with no
   okdb index (was `links` + 3 indexes). django: the call-graph build writes 2.8 s instead of 3.2 s, the store is 186 MB

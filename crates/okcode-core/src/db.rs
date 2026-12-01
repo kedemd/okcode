@@ -345,6 +345,9 @@ impl DbHost {
         if scope == "fts" && method == "flush" {
             return self.fts_flush(&args);
         }
+        if scope == "fts" && method == "catchUp" {
+            return self.fts_catch_up(&args);
+        }
         let req = request(scope, env, method, args);
         // The callers of these drive their own retries (ensure_fts / drive_build).
         if self.on_owner() || (scope == "fts" && matches!(method, "ensure" | "reset" | "buildStep")) {
@@ -568,6 +571,45 @@ impl DbHost {
                 Err(e) if is_flush_timeout(&e) && Instant::now() < end => parked_sleep(Duration::from_millis(2)),
                 Err(e) if matches!(e.code.as_deref(), Some("FIELD_RESOLVER_PENDING")) && Instant::now() < end => parked_sleep(Duration::from_millis(2)),
                 r => return r,
+            }
+        }
+    }
+
+    /// `fts.catchUp(type, env)`: the waiting half of `flush` (okdb >= 3.4.1: no compaction), in the same slices. An okdb
+    /// without it: `flush` (found out on the first call of the process, then remembered).
+    fn fts_catch_up(&self, a: &[Value]) -> Result<Value> {
+        // 0 unknown, 1 has it, 2 has not
+        static HAS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        if HAS.load(Ordering::Relaxed) == 2 {
+            return self.fts_flush(a);
+        }
+        let ty = a.first().cloned().unwrap_or(Value::Null);
+        let env = a.get(1).cloned().unwrap_or(Value::Null);
+        let slice = if self.on_owner() { None } else { Some(FLUSH_SLICE_MS) };
+        let end = Instant::now() + FTS_DEADLINE;
+        loop {
+            let mut args = vec![ty.clone(), env.clone()];
+            if let Some(ms) = slice {
+                args.push(json!(ms));
+            }
+            match self.send(&request("fts", None, "catchUp", args)) {
+                Ok(v) => {
+                    HAS.store(1, Ordering::Relaxed);
+                    return Ok(v);
+                }
+                Err(e) if is_flush_timeout(&e) || matches!(e.code.as_deref(), Some("FIELD_RESOLVER_PENDING")) => {
+                    HAS.store(1, Ordering::Relaxed);
+                    if slice.is_none() || Instant::now() >= end {
+                        return Err(e);
+                    }
+                    parked_sleep(Duration::from_millis(2))
+                }
+                // the first answer is an error of its own: an okdb without catchUp (an unknown method)
+                Err(_) if HAS.load(Ordering::Relaxed) == 0 => {
+                    HAS.store(2, Ordering::Relaxed);
+                    return self.fts_flush(a);
+                }
+                Err(e) => return Err(e),
             }
         }
     }

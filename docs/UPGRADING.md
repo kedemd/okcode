@@ -12,7 +12,8 @@ compact by default** (JSON and the library's return values are unchanged).
     `~` = a PHP call bound only because one definition has the name, `?` = a call site bound by name only. The header
     counts sites per tag and a legend line explains each tag that occurs. Name-only sites are listed when they are few
     (at most 30, and while bound or `~` rows exist only if at most 3 definitions share the name), else one line counts
-    them; `--names` / `names: true` lists them anyway. A long list pages with `--offset N` / `offset=N`, cutting `?`
+    them; `--names` / `names=true` lists them anyway. A long list pages with `--offset N` / `offset=N` (100 rows a
+    page; an explicit CLI `--limit N` sets the page size, up to 500), cutting `?`
     rows before `~` before bound ones. The binding kind (`[import]`, `[this]`, …) and `file#` caller prefixes are
     `--full` only; `×n` is on every row. impact keeps its tests per tier and ends with one `incomplete:` line of
     counts; the `scope:` prose is `--full` only.
@@ -21,7 +22,11 @@ compact by default** (JSON and the library's return values are unchanged).
     count of importers instead of the list, no docs, `at=` or read hint. importers: a directory shared by consecutive
     rows printed once, the kind only when it is not `import`. refs: per file its label once and per enclosing symbol
     its lines, text only for textual hits in code. grep and ask drop `at=` (read and the edit receipts keep it).
-  - Footers are written for the reader: the CLI says `--offset N` / `--names`, the tools `offset=N` / `names: true`.
+  - Every omission is one bracketed line directly under its list, starting `[rows` or `[not shown`
+    (`[rows 1-2 of 9; more: --offset 2]`, `[rows 5-9 of 9; end]`, `[not shown: 110 ? sites (name only; 4 definitions
+    share the name); list them: --names]`), and the header of a cut or continued list carries `(rows a-b)`. The CLI
+    says `--offset N` / `--names`, the tools `offset=N` / `names=true`; CLI `grep` names its flags too.
+  - `impact` of the current changes (no symbol) answers with the same one list, its changed symbols on one line.
 - **`callers` / `impact(symbol)` take `ambiguousLimit` and `ambiguousOffset`**: how many name-only sites
   `ambiguous.shown` / `nameOnly.shown` list (default 8 / 100, as before) and from where. A bridged workspace (a host's own
   object) may ignore them; the compact text then says how many sites it could not list.

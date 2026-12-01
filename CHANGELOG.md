@@ -11,7 +11,7 @@ created outside okcode are seen without a sync, and the first call-graph query a
   values are unchanged): `okcode callers / impact <symbol> / find / refs / importers / outline / grep / ask` and the
   `code_*` tools. callers and impact answer with one list of sites grouped by file (`~` = PHP unique name, `?` = name
   only, a legend for each tag that occurs, `×n` on every row, no binding kinds); name-only sites are listed while few,
-  else counted in one line (`--names` / `names: true` lists them); long lists page with `--offset N` (`offset=N` in the
+  else counted in one line (`--names` / `names=true` lists them); long lists page with `--offset N` (`offset=N` in the
   tools), dropping `?` before `~` before bound rows. find prints `fn Class.method(params)  file:a-b` in rank order,
   outline `a-b signature` rows with members indented and an importer count, importers share directories, refs print
   per file its label and per enclosing symbol its lines (text only for textual hits in code); grep and ask drop `at=`.
@@ -19,12 +19,23 @@ created outside okcode are seen without a sync, and the first call-graph query a
   surfaces live in `okcode-core` `render::`; `callers` / `impact(symbol)` take `ambiguousLimit` / `ambiguousOffset`;
   the tool schemas gain `full` (look-ups), `names` and `offset` (`code_callers`, `code_impact`), and their
   descriptions say what the compact answers hold. See UPGRADING.
+  Every omission is one bracketed line under its list (`[rows 1-8 of 14; not shown: 6 ?; more: --offset 8]`,
+  `[not shown: 110 ? sites (name only; 4 definitions share the name); list them: --names]`, `[rows 5-9 of 9; end]`)
+  and a cut or continued list says its rows in the header (`(rows 101-110)`). A compact callers / impact page holds
+  100 rows; an explicit CLI `--limit N` sets it, up to 500 (`--full` is unpaged). `impact` of the current changes is
+  compact too. CLI `grep` words its footers as flags. Signature cleanup keeps a member constant's or property's kind
+  and qualified name (`prop Author.name  name = …`) and was checked against ~707k signatures of Rust, Python, PHP,
+  TS/JS, Go, Java, C#, C and C++ code (an opt-in differential test).
   Measured on the 44 django and WordPress questions of the ADCode comparison (CLI text, tokens = chars/4): median
-  per question 328 → 158 tokens on django (ADCode 0.2.4: 311) and 311 → 106 on WordPress (ADCode: 71); totals 13,806
-  → 6,770 and 7,567 → 2,555. Per class, django / WordPress medians: callers 142 → 75 / 166 → 106 (ADCode 107 / 71),
-  find 484 → 182 / 618 → 174 (345 / 219), outline 676 → 253 / 331 → 72 (188 / 74), refs 516 → 283 / 938 → 256
-  (167 / 251), importers 232 → 201 / 25 → 21 (468 / 13), impact 832 → 378 / 458 → 167. `--full` reproduces the old
+  per question 328 → 170 tokens on django (ADCode 0.2.4: 311) and 311 → 120 on WordPress (ADCode: 71); totals 13,806
+  → 6,875 and 7,567 → 2,655. Per class, django / WordPress medians: callers 142 → 78 / 166 → 110 (ADCode 107 / 71),
+  find 484 → 195 / 618 → 190 (345 / 219), outline 676 → 253 / 331 → 72 (188 / 74), refs 516 → 283 / 938 → 256
+  (167 / 251), importers 232 → 201 / 25 → 21 (468 / 13), impact 832 → 383 / 458 → 167. `--full` reproduces the old
   text byte for byte on all 44; the JSON, and so the accuracy scores, are unchanged.
+  Read as text, the callers / impact answers list every name-only site (up to 30) where the old text showed an 8-site
+  sample: text precision with the `?` rows rose on most questions but fell on two, dj-C3 (`Signer.signature`) 0.89 →
+  0.53 and dj-T2 (its impact) 0.57 → 0.53, whose extra rows are tagged `?` and never counted as callers; the bound
+  rows alone are as precise as before. No general percentage is quoted until vscode is re-measured.
 
 - Requires `@kedem/okdb` ^3.4.1 (was ^3.3.1): its builds park (`buildParks`), so the trigram index, the deferred
   full-text builds and `containsQuery` are on by default; its faster full-text builds and cross-process wake (no

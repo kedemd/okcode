@@ -141,7 +141,7 @@ new `version` re-analyses those files on the next scan); every other path keeps 
 `{ schemas(), render(name, args), TOOLS }` for `code_map`, `code_find`, `code_callers`, `code_impact`, `code_grep`, `code_glob`, `code_outline`,
 `code_read`, `code_package`, `code_ask`, `code_edit`, `code_write`. `render` resolves to text and never throws. The
 look-up answers are compact (see the CLI below); `verbosity: 'full'`, or `full: true` on one call, gives okcode 1.x's
-fuller text (binding kinds, docs, spans, `at=`, scope prose). `code_callers` / `code_impact` take `names: true` and
+fuller text (binding kinds, docs, spans, `at=`, scope prose). `code_callers` / `code_impact` take `names=true` and
 `offset` as the CLI takes `--names` / `--offset`.
 
 ## CLI

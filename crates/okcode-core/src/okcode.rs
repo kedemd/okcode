@@ -795,6 +795,22 @@ impl Okcode {
         }
     }
 
+    /// After a reset: until the index is listed READY (or failed), in fts.ready slices, at most 60 s. A finished build
+    /// is published READY on a later turn of okdb's owner: fts.ready can answer before `status` would say so.
+    fn wait_fts_ready(&self, ty: &str, name: &str, env: &str) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let _ = self.db.call("fts", None, "ready", vec![json!(ty), json!(name), json!(env), json!(200)]);
+            let st = self.db.call("fts", None, "list", vec![json!(ty), json!(env)]).ok().and_then(|v| {
+                v.as_array().and_then(|a| a.iter().find(|x| x["name"] == name).and_then(|x| x.get("status").and_then(Value::as_str).map(String::from)))
+            });
+            if matches!(st.as_deref(), Some("ready") | Some("error") | None) || std::time::Instant::now() >= end {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     /// grep's trigram index: `{ kind, status, reason? }`. status: 'ready' (grep asks it) | 'building' (some process, or
     /// an interrupted build the next open rebuilds: with a `reason`) | 'error' | 'absent' | 'unsupported' (this okdb has
     /// no trigram index grep may build). Anything but 'ready': grep uses its other paths.
@@ -1116,6 +1132,11 @@ impl Okcode {
                 // The content index reads a RESOLVED field, served only where the access facade is.
                 let o = self.require_open(id, "reset({ scope: 'fts' })")?;
                 let env = o.opened.store.as_ref().map(|s| s.env_name.clone()).unwrap_or_default();
+                // the store's own background build first (a fresh store's deferred indexes): stepping on, it would find
+                // the index just reset not READY and reset it once more
+                if let Some(st) = &o.opened.store {
+                    st.builder().wait();
+                }
                 let drains = self.role().map(|r| r["processors"] != json!(false)).unwrap_or(true);
                 let mut out = Vec::new();
                 for ty in [SYMBOLS, FILES] {
@@ -1125,7 +1146,7 @@ impl Okcode {
                     }
                     self.db.call("fts", None, "reset", vec![json!(ty), json!(FTS_NAME), json!(true), json!(env)])?;
                     if drains {
-                        let _ = self.db.call("fts", None, "ready", vec![json!(ty), json!(FTS_NAME), json!(env)]);
+                        self.wait_fts_ready(ty, FTS_NAME, &env);
                     }
                     out.push(json!(ty));
                 }
@@ -1133,7 +1154,7 @@ impl Okcode {
                 if self.db.call("fts", None, "has", vec![json!(FILES), json!(crate::store::TRI_NAME), json!(env)]).ok() == Some(json!(true)) {
                     let _ = self.db.call("fts", None, "reset", vec![json!(FILES), json!(crate::store::TRI_NAME), json!(true), json!(env)]);
                     if drains {
-                        let _ = self.db.call("fts", None, "ready", vec![json!(FILES), json!(crate::store::TRI_NAME), json!(env)]);
+                        self.wait_fts_ready(FILES, crate::store::TRI_NAME, &env);
                     }
                 }
                 Ok(json!({ "id": id, "scope": scope, "reset": out }))
@@ -1152,6 +1173,10 @@ impl Okcode {
                 let n = self.open_one(id, o.access.clone(), o.caps, &o.options, fts)?;
                 let t0 = now_ms();
                 let r = n.ws.refresh(RefreshOpts::default())?;
+                // a rescan from nothing, as a sync: its full-text indexes (built after the scan) are waited for
+                if let Some(st) = &n.store {
+                    st.wait_content();
+                }
                 let res = sync_result(id, &r, now_ms() - t0);
                 self.reg_patch(id, json!({ "lastSync": now_ms(), "lastScan": res }))?;
                 if let Some(s) = &n.store {

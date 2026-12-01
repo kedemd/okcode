@@ -955,33 +955,33 @@ pub struct Store {
     log: LogFn,
     /// path ↔ id of symbol and link rows (see `fid`)
     ids: RwLock<Ids>,
-    /// symbol writes begun plus settled (`save_staged`): odd while one is in flight. A read started ahead
-    /// (`prefetch`) answers only while this has not moved.
-    sym_writes: std::sync::atomic::AtomicU64,
+    /// symbol writes begun and finished (`save_staged`). A read started ahead (`prefetch`) answers only when none
+    /// was in flight as it started and neither has moved since.
+    sym_writes: [std::sync::atomic::AtomicU64; 2],
     /// held while `ids` are read in (`ids_ensure`)
     ids_loading: Mutex<()>,
     /// a symbol scan started before it is asked for (`prefetch_matching`)
     prefetch: Mutex<Option<Prefetch>>,
 }
 
-/// `symbols_matching` running ahead: what it was asked as, `sym_writes` when it started, its thread.
+/// `symbols_matching` running ahead: what it was asked as, the writes begun (= finished) when it started, its thread.
 struct Prefetch {
     key: String,
     at: u64,
     handle: std::thread::JoinHandle<Result<Vec<Value>>>,
 }
 
-/// One more `sym_writes` step, now and when dropped (a write in flight leaves the count odd).
-struct WriteMark<'a>(&'a std::sync::atomic::AtomicU64);
+/// A symbol write: counted as begun now, as finished when dropped (`Store::sym_writes`).
+struct WriteMark<'a>(&'a [std::sync::atomic::AtomicU64; 2]);
 impl<'a> WriteMark<'a> {
-    fn new(n: &'a std::sync::atomic::AtomicU64) -> WriteMark<'a> {
-        n.fetch_add(1, Ordering::SeqCst);
+    fn new(n: &'a [std::sync::atomic::AtomicU64; 2]) -> WriteMark<'a> {
+        n[0].fetch_add(1, Ordering::SeqCst);
         WriteMark(n)
     }
 }
 impl Drop for WriteMark<'_> {
     fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.0[1].fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -1540,7 +1540,7 @@ impl Store {
             attaching: Mutex::new(HashMap::new()),
             log,
             ids: RwLock::new(Ids::default()),
-            sym_writes: std::sync::atomic::AtomicU64::new(0),
+            sym_writes: Default::default(),
             ids_loading: Mutex::new(()),
             prefetch: Mutex::new(None),
         };
@@ -3053,10 +3053,9 @@ impl Store {
     /// Start `symbols_matching(keep)` now on a thread of its own, for a question that asks it (as `key`) once the
     /// workspace is loaded and walked: the scan runs alongside both. `symbols_matching_as` takes it.
     pub fn prefetch_matching(self: &Arc<Self>, key: String, keep: Box<dyn Fn(&str, &str, &str, &str) -> bool + Send + Sync>) {
-        let at = self.sym_writes.load(Ordering::SeqCst);
-        if at % 2 == 1 {
+        let Some(at) = self.writes_quiet() else {
             return; // a write in flight: whatever it read could be half of it
-        }
+        };
         let st = self.clone();
         if let Ok(handle) = std::thread::Builder::new().name("okcode-prefetch".into()).spawn(move || st.symbols_matching(&*keep)) {
             if let Some(old) = self.prefetch.lock().unwrap_or_else(|e| e.into_inner()).replace(Prefetch { key, at, handle }) {
@@ -3068,16 +3067,28 @@ impl Store {
     /// `symbols_matching(keep)`: the prefetched answer when it was asked as `key`, nothing was written to the
     /// symbols since it started, and the caller has nothing unwritten (`settled`); else read now.
     pub fn symbols_matching_as(&self, key: &str, keep: &(dyn Fn(&str, &str, &str, &str) -> bool + Sync), settled: bool) -> Result<Vec<Value>> {
-        let ahead = self.prefetch.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(p) = ahead {
-            let got = p.handle.join();
-            if settled && p.key == key && self.sym_writes.load(Ordering::SeqCst) == p.at {
-                if let Ok(Ok(rows)) = got {
-                    return Ok(rows);
+        let mut slot = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
+        // one that cannot answer this is not waited for (it is joined when the workspace closes)
+        if slot.as_ref().is_some_and(|p| settled && p.key == key && self.writes_quiet() == Some(p.at)) {
+            if let Some(p) = slot.take() {
+                drop(slot);
+                let got = p.handle.join();
+                if self.writes_quiet() == Some(p.at) {
+                    if let Ok(Ok(rows)) = got {
+                        return Ok(rows);
+                    }
                 }
             }
+        } else {
+            drop(slot);
         }
         self.symbols_matching(keep)
+    }
+
+    /// The symbol writes begun so far, when every one of them has finished.
+    fn writes_quiet(&self) -> Option<u64> {
+        let begun = self.sym_writes[0].load(Ordering::SeqCst);
+        (self.sym_writes[1].load(Ordering::SeqCst) == begun).then_some(begun)
     }
 
     /// A prefetch nobody took ends before the store is let go.

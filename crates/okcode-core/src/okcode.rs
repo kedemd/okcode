@@ -554,7 +554,13 @@ impl Okcode {
             use crate::workspace::lookup::{stream_filter, stream_key};
             store.prefetch_matching(stream_key(&q, kind.as_deref()), Box::new(stream_filter(q, kind)));
         }
-        let ws = Workspace::open(id, access.clone(), caps, Some(store.clone()), merged)?;
+        let ws = match Workspace::open(id, access.clone(), caps, Some(store.clone()), merged) {
+            Ok(ws) => ws,
+            Err(e) => {
+                store.join_prefetch(); // ends before the db can close under it
+                return Err(e);
+            }
+        };
         let opened = Opened { ws, store: Some(store) };
         self.lock().opened.insert(id.to_string(), OpenWs { opened: opened.clone(), access, caps, options: options.clone(), index: "full".into() });
         Ok(opened)
@@ -612,7 +618,15 @@ impl Okcode {
         let opened = self.open_one(id, access, caps, &options, fts)?;
         crate::trace_mark("store + workspace open");
         let t0 = now_ms();
-        let r = opened.ws.refresh(RefreshOpts::default())?;
+        let r = match opened.ws.refresh(RefreshOpts::default()) {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(s) = &opened.store {
+                    s.join_prefetch(); // (the workspace stays registered; its close would join it too)
+                }
+                return Err(e);
+            }
+        };
         crate::trace_mark("refresh");
         self.reg_patch(id, json!({ "lastSync": now_ms(), "lastScan": sync_result(id, &r, now_ms() - t0) }))?;
         if let Some(s) = &opened.store {

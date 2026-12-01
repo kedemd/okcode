@@ -174,7 +174,7 @@ describe('compact answers (golden files)', () => {
     it('CLI grep speaks CLI: no tool names or tool arguments in its compact text', () => {
         const g = cli(['grep', 'hit', '--max', '3']);
         assert.match(g, /^grep "hit" in compact — /);
-        assert.match(g, /continue with --(offset|page) \d+\]/);
+        assert.match(g, /; more: --(offset|page) \d+\]/);
         assert.match(g, /\[okcode read <file>:<from>-<to> for more around a line; okcode edit to change one\]\n$/);
         assert.doesNotMatch(g, /code_grep|code_read|code_edit|offset=|output:'|max_per_file|glob\/paths/);
         assert.match(cli(['grep', 'hit', '--max', '3', '--full']), /^code_grep "hit"/);
@@ -190,6 +190,15 @@ describe('compact answers (golden files)', () => {
         const ask = spawnSync(CLI[0], [...CLI.slice(1), 'ask', 'how', 'numbers', '--root', root, '--store', store, '--id', 'compact'], { encoding: 'utf8' });
         assert.equal(ask.status, 1);
         assert.match(ask.stdout, /Use okcode find for names and doc prose, or okcode grep for exact text\./);
+    });
+
+    it('grep omissions are bracketed lines too, with rows in the header', async () => {
+        const g = cli(['grep', 'hit', '--max', '3']);
+        assert.match(g, /^grep "hit" in compact — \d+ matching lines in \d+ files \(.*\) \(rows 1-3\):\n/);
+        assert.match(g, /\n\[rows 1-3 of \d+ matching lines; not shown: \d+ in \d+ file\(s\); more: --(offset|page) \d+\]\n/);
+        const f = await tools.render('code_grep', { pattern: 'hit', output: 'files', max_files: 5 });
+        assert.match(f, /\n\[rows 1-5 of \d+ files; not shown: \d+ matching line\(s\) in \d+ file\(s\); more: (offset|page)=\d+\]/);
+        assert.match(cli(['impact', 'Hub.hit']), /tests \(\?\): .* … 90 more \(all: --names\)\n/);
     });
 
     it('every cut answer has its bracketed line and a header with its rows', async () => {

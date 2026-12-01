@@ -1455,6 +1455,12 @@ impl<'a> Cx<'a> {
         };
         let out_arg = |x: &str| if cli { format!("--output {x}") } else { format!("output:'{x}'") };
         let other = |o: &str| GREP_OUTPUTS.iter().filter(|x| **x != o).map(|x| out_arg(x)).collect::<Vec<_>>().join(" or ");
+        // the compact answer: one [rows …] / [not shown: …] line per omission, (rows a-b) in the header
+        let compact = !self.view(a).full;
+        let rows_head = |head: String, range: Option<(i64, i64)>| match range {
+            Some((x, y)) if compact => format!("{} (rows {x}-{y}):", head.strip_suffix(':').unwrap_or(&head)),
+            _ => head,
+        };
         const RESERVE: usize = 400;
         let fit = |head: &str, rows: &[String]| -> usize {
             let mut used = len16(head) + RESERVE;
@@ -1477,8 +1483,14 @@ impl<'a> Cx<'a> {
                 let rest_files = t_files - shown_to;
                 let rest_lines: i64 = counts.iter().skip(shown_to.max(0) as usize).map(|f| ni(get(f, "count"))).sum();
                 let how = if cut < rows.len() { off(shown_to) } else { pg(page + 1) };
-                tail.push(format!("  [{rest_files} more file(s) with {rest_lines} matching line(s) not shown — narrow with {narrow}, or continue with {how}]"));
+                if compact {
+                    tail.push(format!("[rows {}-{shown_to} of {t_files} files; not shown: {rest_lines} matching line(s) in {rest_files} file(s); more: {how}]", r_offset + 1));
+                } else {
+                    tail.push(format!("  [{rest_files} more file(s) with {rest_lines} matching line(s) not shown — narrow with {narrow}, or continue with {how}]"));
+                }
             }
+            let range = (shown_to < t_files || r_offset > 0).then_some((r_offset + 1, shown_to));
+            let head = rows_head(head, range);
             tail.push(if cli { "  [--output lines shows the lines themselves; --path <file> for one file]".to_string() } else { "  [output:'lines' shows the lines themselves; paths:[\"<file>\"] for one file]".to_string() });
             let mut all = vec![head];
             all.extend(rows[..cut].iter().cloned());
@@ -1512,8 +1524,14 @@ impl<'a> Cx<'a> {
             let mut tail = vec![];
             if shown_to < t_distinct {
                 let how = if cut < rows.len() { off(shown_to) } else { pg(page + 1) };
-                tail.push(format!("  [{} more distinct match(es) not shown — narrow the pattern or {narrow}, or continue with {how}]", t_distinct - shown_to));
+                if compact {
+                    tail.push(format!("[rows {}-{shown_to} of {t_distinct} distinct matches; more: {how}]", r_offset + 1));
+                } else {
+                    tail.push(format!("  [{} more distinct match(es) not shown — narrow the pattern or {narrow}, or continue with {how}]", t_distinct - shown_to));
+                }
             }
+            let range = (shown_to < t_distinct || r_offset > 0).then_some((r_offset + 1, shown_to));
+            let head = rows_head(head, range);
             tail.push(if cli { "  [--output lines (with --path/--glob) shows where a match is; --output files counts per file]".to_string() } else { "  [output:'lines' (with paths/glob) shows where a match is; output:'files' counts per file]".to_string() });
             let mut all = vec![head];
             all.extend(rows[..cut].iter().cloned());
@@ -1594,17 +1612,36 @@ impl<'a> Cx<'a> {
                 Some(rs) => off(rs),
                 None => pg(page + 1),
             };
-            tail.push(format!("  [{rest_lines} more matching line(s) in {rest_files} file(s) not shown — narrow with {narrow}, use {} for the whole picture in one answer, or continue with {how}]", other("lines")));
+            if compact {
+                let first = rows[..cut].iter().find_map(|x| x.s).unwrap_or(rf);
+                tail.push(format!("[rows {}-{rf} of {t_lines} matching lines; not shown: {rest_lines} in {rest_files} file(s); more: {how}]", first + 1));
+            } else {
+                tail.push(format!("  [{rest_lines} more matching line(s) in {rest_files} file(s) not shown — narrow with {narrow}, use {} for the whole picture in one answer, or continue with {how}]", other("lines")));
+            }
         }
         let passed: i64 = files.iter().map(|f| ni(get(f, "passed"))).sum();
         if passed != 0 && resume.is_none() {
-            tail.push(format!("  [{passed} matching line(s) passed over by {per_file} (see the file headings) — raise {per_file}, narrow with {narrow}, or use {}]", other("lines")));
+            if compact {
+                tail.push(format!("[not shown: {passed} matching line(s) over {per_file} (see the file headings); more: raise {per_file}, or {}]", other("lines")));
+            } else {
+                tail.push(format!("  [{passed} matching line(s) passed over by {per_file} (see the file headings) — raise {per_file}, narrow with {narrow}, or use {}]", other("lines")));
+            }
         }
         if !paged && truthy(get(&r, "unsearched")) {
-            tail.push(format!("  [stopped at {} lines — {} more candidate file(s) not searched; narrow with {narrow} or raise {}]", matches.len(), sg(&r, "unsearched"), if cli { "--max" } else { "max_matches" }));
+            if compact {
+                tail.push(format!("[not shown: {} candidate file(s) not searched (stopped at {} lines); more: narrow with {narrow} or raise {}]", sg(&r, "unsearched"), matches.len(), if cli { "--max" } else { "max_matches" }));
+            } else {
+                tail.push(format!("  [stopped at {} lines — {} more candidate file(s) not searched; narrow with {narrow} or raise {}]", matches.len(), sg(&r, "unsearched"), if cli { "--max" } else { "max_matches" }));
+            }
         } else if matches.is_empty() {
-            tail.push(format!("  [page {}{} is past the end — {} page(s) in all]", sg(&r, "page"), if r_offset != 0 { format!(" from {}", sg(&r, "offset")) } else { String::new() }, sg(&r, "pages")));
+            if compact {
+                tail.push(format!("[page {}{} is past the end; {} page(s) in all]", sg(&r, "page"), if r_offset != 0 { format!(" from {}", sg(&r, "offset")) } else { String::new() }, sg(&r, "pages")));
+            } else {
+                tail.push(format!("  [page {}{} is past the end — {} page(s) in all]", sg(&r, "page"), if r_offset != 0 { format!(" from {}", sg(&r, "offset")) } else { String::new() }, sg(&r, "pages")));
+            }
         }
+        let range = if paged { rest_from.map(|rf| (rows[..cut].iter().find_map(|x| x.s).unwrap_or(rf) + 1, rf)) } else { None };
+        let head = rows_head(head, range);
         tail.push(read_hint.to_string());
         Ok(with_cap(format!("{head}\n{body}{}{}", if body.is_empty() { "" } else { "\n" }, tail.join("\n"))))
     }

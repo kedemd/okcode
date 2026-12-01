@@ -267,7 +267,16 @@ pub fn impact_symbol(r: &Value, v: &View) -> String {
             out.push(format!("tests ({what}{}): {}", if truthy(get(x, "testsAtLeast")) { ", at least" } else { "" }, joined(v, t, total)));
         }
     };
-    maybe(&mut out, n, "?");
+    // the test files of the ? sites: listing the sites (--names) shows them all
+    let nt = list(n, "tests");
+    if !nt.is_empty() {
+        let total = n_or(n, "testsTotal", nt.len() as u64);
+        let mut line = nt.iter().take(20).map(js_str).collect::<Vec<_>>().join(", ");
+        if total > nt.len().min(20) as u64 {
+            line += &format!(" … {} more (all: {})", total - nt.len().min(20) as u64, names_hint(v));
+        }
+        out.push(format!("tests (?{}): {line}", if truthy(get(n, "testsAtLeast")) { ", at least" } else { "" }));
+    }
     maybe(&mut out, deep, "? of callers");
     maybe(&mut out, un, "~");
     for x in up {

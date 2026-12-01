@@ -9,6 +9,7 @@
 
 mod args;
 mod edit;
+mod fastgrep;
 mod help;
 mod look;
 mod mgmt;
@@ -159,6 +160,11 @@ fn run(a: &Args, no_args: bool) -> Result<(), Exit> {
         return Err(Exit::fail(format!("unknown command \"{cmd}\" — okcode --help")));
     };
     let b = Boot::new(a);
+    if cmd == "grep" {
+        if let Some(r) = fastgrep::try_run(&b, a) {
+            return r;
+        }
+    }
     let verb = match how {
         Run::Mgmt(f) => return f(&b, a),
         Run::Ws(f) => f,

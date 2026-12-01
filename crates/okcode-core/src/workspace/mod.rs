@@ -90,6 +90,9 @@ pub struct Options {
     /// call-graph question finds it done. Default true; a short-lived host (the CLI) turns it off: its `sync` builds
     /// it in the foreground and a close would only stop it.
     pub call_graph_at_scan: bool,
+    /// A grep or glob before the first walk starts that walk in the background. Default true; false = they list the tree
+    /// themselves and nothing else (the CLI's store-less grep: a walk would parse every file for nothing).
+    pub warm_up: bool,
 }
 
 impl Default for Options {
@@ -118,6 +121,7 @@ impl Default for Options {
             trigram_and: true,
             trigram_and_min: 64,
             call_graph_at_scan: true,
+            warm_up: true,
         }
     }
 }

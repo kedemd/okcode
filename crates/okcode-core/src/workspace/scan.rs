@@ -757,18 +757,29 @@ impl Workspace {
         };
         let gitignored = Gitignore::compile(gi_text.as_deref().unwrap_or(""));
         self.fresh_listed(gi_text.as_deref());
-        let mut out = Vec::new();
-        for r in listed {
-            if dot_prune().is_match(&r.path) || own_transient().is_match(&r.path) || gitignored.matches(&r.path) {
-                continue;
+        // (in parallel, in order; the warnings after, in order)
+        use rayon::prelude::*;
+        let access = &self.access;
+        let kept: Vec<Option<std::result::Result<Row, (String, String)>>> = listed
+            .into_par_iter()
+            .map(|r| {
+                if dot_prune().is_match(&r.path) || own_transient().is_match(&r.path) || gitignored.matches(&r.path) {
+                    return None;
+                }
+                // A name the facade cannot address is skipped with a warning before it can reach a
+                // batched stat or read and fail every other file with it.
+                if let Err(e) = access.check_path(&r.path) {
+                    return Some(Err((r.path, e)));
+                }
+                Some(Ok(Row { path: r.path, size: r.size, mtime: Some(r.mtime), hash: None }))
+            })
+            .collect();
+        let mut out = Vec::with_capacity(kept.len());
+        for k in kept.into_iter().flatten() {
+            match k {
+                Ok(row) => out.push(row),
+                Err((path, e)) => warn(&path, &e),
             }
-            // A name the facade cannot address is skipped with a warning before it can reach a
-            // batched stat or read and fail every other file with it.
-            if let Err(e) = self.access.check_path(&r.path) {
-                warn(&r.path, &e);
-                continue;
-            }
-            out.push(Row { path: r.path, size: r.size, mtime: Some(r.mtime), hash: None });
         }
         Ok(out)
     }

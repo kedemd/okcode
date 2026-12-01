@@ -19,6 +19,8 @@ pub struct GrepState {
     universe: std::sync::Mutex<Option<(u64, std::sync::Arc<Vec<String>>)>>,
     /// what the last trigram narrowing asked and got (grep `timing`)
     last_tri: std::sync::Mutex<Option<Value>>,
+    /// a listing its caller just made (`prelisted`), taken by the next not-ready universe instead of listing again
+    prelisted: std::sync::Mutex<Option<Vec<super::scan::Row>>>,
 }
 
 /// JS string order (UTF-16 code units).
@@ -167,8 +169,14 @@ impl Workspace {
             *cache = Some((gen, std::sync::Arc::new(out.clone())));
             return Ok(out);
         } else {
-            self.warm_up();
-            let rows = self.list_tree(&|_: &str| {})?;
+            if self.opts.warm_up {
+                self.warm_up();
+            }
+            let pre = self.grep.prelisted.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let rows = match pre {
+                Some(r) => r,
+                None => self.list_tree(&|_: &str| {})?,
+            };
             out = rows.into_iter().filter(|r| is_textual(&r.path, Some(r.size))).map(|r| r.path).collect();
         }
         out.sort_by(|a, b| cmp_js(a, b));
@@ -770,6 +778,11 @@ impl Workspace {
 
     // ── api ─────────────────────────────────────────────────────────────
 
+    /// The listing (`list_tree`) the caller just made: the next grep before the first walk uses it instead of listing.
+    pub fn prelisted(&self, rows: Vec<super::scan::Row>) {
+        *self.grep.prelisted.lock().unwrap_or_else(|e| e.into_inner()) = Some(rows);
+    }
+
     pub fn grep(&self, pattern: &Value, o: &Value) -> Result<Value> {
         self.grep_all(pattern, o)
     }
@@ -800,7 +813,9 @@ impl Workspace {
                 rows.push((f.rel.clone(), opt_size(f.size), lines, json!(f.lang), f.indexed));
             }
         } else {
-            self.warm_up();
+            if self.opts.warm_up {
+                self.warm_up();
+            }
             for r in self.list_tree(&|_: &str| {})? {
                 let ind = is_textual(&r.path, Some(r.size));
                 let lang = json!(lang_of(&r.path));

@@ -135,33 +135,21 @@ impl LocalFs {
         subdirs
     }
 
-    /// The whole tree, its top-level directories walked in parallel; rows come out in exactly the
-    /// order of the sequential walk.
+    /// The whole tree walked in parallel at every level (rayon); rows come out in exactly the order of the sequential
+    /// walk (each directory's files in readdir order, then its subdirectories' rows, in that order).
     fn walk_parallel(&self, dir: &Path, rel_dir: &str, skip: &HashSet<&str>, out: &mut Vec<FileRow>) {
-        let subdirs = Self::scan_dir(dir, rel_dir, skip, out);
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
-        if subdirs.len() < 2 || workers < 2 {
-            for (full, rel) in subdirs {
-                self.walk(&full, &rel, skip, usize::MAX, out);
-            }
-            return;
+        out.extend(Self::walk_tree(dir, rel_dir, skip));
+    }
+
+    fn walk_tree(dir: &Path, rel_dir: &str, skip: &HashSet<&str>) -> Vec<FileRow> {
+        use rayon::prelude::*;
+        let mut rows = Vec::new();
+        let subdirs = Self::scan_dir(dir, rel_dir, skip, &mut rows);
+        let below: Vec<Vec<FileRow>> = subdirs.par_iter().map(|(full, rel)| Self::walk_tree(full, rel, skip)).collect();
+        for b in below {
+            rows.extend(b);
         }
-        let next = AtomicU64::new(0);
-        let slots: Vec<std::sync::Mutex<Vec<FileRow>>> = subdirs.iter().map(|_| std::sync::Mutex::new(Vec::new())).collect();
-        std::thread::scope(|sc| {
-            for _ in 0..workers.min(subdirs.len()) {
-                sc.spawn(|| loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed) as usize;
-                    let Some((full, rel)) = subdirs.get(i) else { break };
-                    let mut rows = Vec::new();
-                    self.walk(full, rel, skip, usize::MAX, &mut rows);
-                    *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = rows;
-                });
-            }
-        });
-        for s in slots {
-            out.extend(s.into_inner().unwrap_or_else(|e| e.into_inner()));
-        }
+        rows
     }
 }
 

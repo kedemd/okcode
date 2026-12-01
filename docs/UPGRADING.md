@@ -39,6 +39,10 @@ changes the shape of `callers`, and the CLI is the native binary (some error tex
   between 1.x and 2.0.
 - **`OKCODE_BUSY`**: a call-graph question (callers, callees, impact, importers, refs, …) while another process relinks
   the same store waits up to 10 s, then rejects with `OKCODE_BUSY` (naming that process). Retry it.
+- **CLI `grep` on a small workspace does not update the index.** It reads the files as they are (as fresh as the
+  indexed grep after its freshness check) but no longer re-indexes changed files or creates a missing store on the
+  way; the next indexed command (find, callers, sync, …) does. Larger workspaces (10,000+ text files or 100 MB+), a
+  shared `--store`, and `OKCODE_GREP_FAST=0` keep the indexed path.
 - **grep's trigram index** needs an okdb whose builds park (`capabilities().buildParks`; 3.3.1 does not: grep works as
   before). With one it is built in the background for remote stores and for local stores of 10,000+ indexed files or
   100 MB+ of indexed text (`trigram: 'auto'`); a smaller local store that has one from an earlier version drops it at

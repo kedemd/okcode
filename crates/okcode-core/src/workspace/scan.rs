@@ -841,8 +841,17 @@ impl Workspace {
         let mut seen = rustc_hash::FxHashSet::default();
         let reparsed = self.take_rows(&rows, rewrite, rehash, &mut seen)?;
         crate::trace_mark("walk: rows taken");
+        // A walk on the early listing (it predates the record load): what the records have and it did not list is
+        // confirmed gone first (`listed_too_early`; normally there is nothing to confirm).
+        let keep: HashSet<String> = match self.early_listing_now() {
+            Some(now) => {
+                let gone: Vec<String> = self.read_ix().files.keys().filter(|r| !seen.contains(r.as_str())).cloned().collect();
+                if gone.is_empty() { HashSet::new() } else { self.listed_too_early(&gone, now) }
+            }
+            None => HashSet::new(),
+        };
         let mut ix = self.write_ix();
-        let removed = ix.drop_where(|rel| !seen.contains(rel));
+        let removed = ix.drop_where(|rel| !seen.contains(rel) && !keep.contains(rel));
         crate::trace_mark("walk: removed");
         ix.last_scan_at = now_ms();
         let mut out = json!({

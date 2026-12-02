@@ -58,8 +58,16 @@ pub struct FreshState {
     paths: Mutex<Option<(u64, Arc<Vec<String>>)>>,
     /// the open walk's listing, started at open beside the record load (`start_early_walk`); taken by that walk
     early: Mutex<Option<EarlyWalk>>,
-    /// when the listing the last full walk took over began, and the write epoch then (`take_early_began`)
-    early_used: Mutex<Option<(Instant, u64)>>,
+    /// the listing the running open walk took over: when it began, the write epoch then, and the target's wall clock
+    /// at its start (`take_early_began`, `early_listing_now`)
+    early_used: Mutex<Option<EarlyUsed>>,
+}
+
+#[derive(Clone, Copy)]
+struct EarlyUsed {
+    began: Instant,
+    epoch: u64,
+    now: Option<f64>,
 }
 
 type Listing = (DirList, Option<StatRow>, Instant, Instant);
@@ -500,13 +508,42 @@ impl Workspace {
         if e.skip != skip {
             return None;
         }
-        *lock(&self.fresh.early_used) = Some((e.began, e.epoch));
+        *lock(&self.fresh.early_used) = Some(EarlyUsed { began: e.began, epoch: e.epoch, now: got.as_ref().and_then(|g| g.0.now) });
         Some(got)
     }
 
     /// A full walk that took over the early listing began when that listing did: Some((then, the write epoch then)).
     pub(super) fn take_early_began(&self) -> Option<(Instant, u64)> {
-        lock(&self.fresh.early_used).take()
+        lock(&self.fresh.early_used).take().map(|u| (u.began, u.epoch))
+    }
+
+    /// The running walk took over the early listing: Some(the target's wall clock when that listing began, if known).
+    pub(super) fn early_listing_now(&self) -> Option<Option<f64>> {
+        lock(&self.fresh.early_used).map(|u| u.now)
+    }
+
+    /// Of `gone` (recorded, not in the walk's listing), the ones that may be there all the same: an early listing
+    /// predates the record load, so a file created after the listing passed its directory and recorded meanwhile by
+    /// another process is in the records and not in the listing. One stat each: still a regular file the listing
+    /// would have taken (filters, skipped and pruned directories) and changed since that listing began (minus the
+    /// coarsest timestamp granularity). Such a file stays (the next walk sees it); everything else goes, as before.
+    pub(super) fn listed_too_early(&self, gone: &[String], listing_now: Option<f64>) -> HashSet<String> {
+        let mut keep = HashSet::new();
+        let Ok(rows) = self.access.stat(gone, false) else { return keep };
+        let gi = Gitignore::compile(&lock(&self.fresh.tree).ignore_text);
+        let skip: HashSet<String> = self.fresh_skip().into_iter().collect();
+        let since = listing_now.map(|n| n - GRANULARITY.as_secs_f64());
+        for (p, row) in rows {
+            let StatRow::Found { mtime, .. } = row else { continue };
+            if since.is_some_and(|s| mtime < s) {
+                continue;
+            }
+            let dirs_ok = p.split('/').rev().skip(1).all(|d| !skip.contains(d) && !okcode_analysis::access::PRUNE_DOT_DIRS.contains(&d));
+            if dirs_ok && !dot_prune().is_match(&p) && !own_transient().is_match(&p) && !gi.matches(&p) && self.access.check_path(&p).is_ok() {
+                keep.insert(p);
+            }
+        }
+        keep
     }
 
     /// An early listing no walk took over ends before the workspace does.

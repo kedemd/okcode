@@ -548,7 +548,8 @@ impl Workspace {
 
     fn ensure_texts_batch(&self, rels: &[String]) -> Result<()> {
         let mut seen = HashSet::new();
-        let mut need: Vec<String> = Vec::new();
+        // (rel, recorded hash)
+        let mut need: Vec<(String, Option<String>)> = Vec::new();
         let mut sizes: HashMap<String, u64> = HashMap::new();
         {
             let ix = self.read_ix();
@@ -558,7 +559,7 @@ impl Workspace {
                 }
                 if let Some(f) = ix.files.get(rel) {
                     if f.content.is_none() && f.indexed && !okcode_analysis::is_secret(rel) {
-                        need.push(rel.clone());
+                        need.push((rel.clone(), f.hash.clone()));
                         sizes.insert(rel.clone(), f.size);
                     }
                 }
@@ -567,31 +568,52 @@ impl Workspace {
         if need.is_empty() {
             return Ok(());
         }
-        let got = self.read_many(&need, &|p| sizes.get(p).copied().unwrap_or(0), None)?;
-        let mut changed = false;
-        for rel in &need {
-            let Some(buf) = got.get(rel) else {
-                self.drop_file(rel); // JS schedules a flush only after a re-ingest
-                continue;
-            };
+        let rels_needed: Vec<String> = need.iter().map(|(r, _)| r.clone()).collect();
+        let got = self.read_many(&rels_needed, &|p| sizes.get(p).copied().unwrap_or(0), None)?;
+        // Hashed, and decoded where unchanged, in parallel on the leaf pool (not rayon's global pool: see par_map).
+        // None = gone; Some((hash, None)) = changed; Some((hash, Some(text, lossless))) = as recorded.
+        let checked = okcode_analysis::access::common::par_map(&need, |(rel, recorded)| {
+            let buf = got.get(rel)?;
             let h = crate::workspace::state::sha1_upper(buf);
-            let same = self.read_ix().files.get(rel).map(|c| c.hash.as_deref() == Some(h.as_str()));
-            match same {
-                Some(true) => {
-                    let (text, lossless) = okcode_analysis::text::text::decode(buf);
-                    let mut ix = self.write_ix();
-                    ix.cache_content(rel, Arc::from(text));
-                    if let Some(cur) = ix.files.get_mut(rel) {
-                        cur.lossless = lossless;
-                    }
+            let text = (recorded.as_deref() == Some(h.as_str())).then(|| {
+                let (text, lossless) = okcode_analysis::text::text::decode(buf);
+                (Arc::<str>::from(text), lossless)
+            });
+            Some((h, text))
+        });
+        let mut gone: Vec<&str> = Vec::new();
+        let mut moved: Vec<&str> = Vec::new();
+        {
+            let mut ix = self.write_ix();
+            for ((rel, _), c) in need.iter().zip(checked) {
+                let Some((h, text)) = c else {
+                    gone.push(rel);
+                    continue;
+                };
+                // (as the record says now: it may have moved on since the hash was snapshot)
+                if !ix.files.get(rel).is_some_and(|f| f.hash.as_deref() == Some(h.as_str())) {
+                    moved.push(rel);
+                    continue;
                 }
-                _ => {
-                    // mtime unknown for these bytes: None makes the next verify re-check
-                    // rather than trust a pairing it never observed.
-                    self.ingest_one(&Row { path: rel.clone(), size: buf.len() as u64, mtime: None, hash: None }, Some(buf));
-                    changed = true;
+                let (text, lossless) = text.unwrap_or_else(|| {
+                    let (t, l) = okcode_analysis::text::text::decode(&got[rel]);
+                    (Arc::from(t), l)
+                });
+                ix.cache_content(rel, text);
+                if let Some(cur) = ix.files.get_mut(rel) {
+                    cur.lossless = lossless;
                 }
             }
+        }
+        for rel in gone {
+            self.drop_file(rel); // JS schedules a flush only after a re-ingest
+        }
+        let changed = !moved.is_empty();
+        for rel in moved {
+            let buf = &got[rel];
+            // mtime unknown for these bytes: None makes the next verify re-check
+            // rather than trust a pairing it never observed.
+            self.ingest_one(&Row { path: rel.to_string(), size: buf.len() as u64, mtime: None, hash: None }, Some(buf));
         }
         if changed {
             self.schedule_flush();
@@ -710,18 +732,28 @@ impl Workspace {
                 Ok(b) => b,
                 Err(e) => return fail(e.message, VerifyOut { checked: want.len(), changed, gone, unverified: false }),
             };
-            for (p, size, mtime) in &need_read {
-                let Some(buf) = bufs.get(p) else {
+            // Hashed, and decoded where the bytes are as recorded, in parallel on the leaf pool.
+            let recorded: Vec<Option<String>> = {
+                let ix = self.read_ix();
+                need_read.iter().map(|(p, _, _)| ix.files.get(p).filter(|r| r.indexed).and_then(|r| r.hash.clone())).collect()
+            };
+            let pre = okcode_analysis::access::common::par_map(&need_read.iter().zip(&recorded).collect::<Vec<_>>(), |((p, _, _), rec)| {
+                let buf = bufs.get(p)?;
+                let h = crate::workspace::state::sha1_upper(buf);
+                let text = (rec.as_deref() == Some(h.as_str())).then(|| okcode_analysis::text::text::decode(buf));
+                Some((h, text))
+            });
+            for ((p, size, mtime), pre) in need_read.iter().zip(pre) {
+                let (Some(buf), Some((h, text))) = (bufs.get(p), pre) else {
                     // Vanished between the stat and the read, or unreadable: nothing to quote.
                     if self.drop_file(p) {
                         gone.push(p.clone());
                     }
                     continue;
                 };
-                let h = crate::workspace::state::sha1_upper(buf);
                 let same = self.read_ix().files.get(p).map(|r| r.hash.as_deref() == Some(h.as_str()) && r.indexed).unwrap_or(false);
                 if same {
-                    let (text, lossless) = okcode_analysis::text::text::decode(buf);
+                    let (text, lossless) = text.unwrap_or_else(|| okcode_analysis::text::text::decode(buf));
                     let mut ix = self.write_ix();
                     ix.cache_content(p, Arc::from(text));
                     if let Some(prior) = ix.files.get_mut(p) {

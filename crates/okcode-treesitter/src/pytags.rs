@@ -99,6 +99,9 @@ impl<'t> At<'_, 't> {
     }
     /// The first child of `i` in field `field` that is a `kind` (the children before `before` only).
     fn child(&self, i: usize, field: u16, kind: Option<u16>, before: usize) -> Option<usize> {
+        if i == NONE {
+            return None;
+        }
         let mut c = i + 1;
         while c < self.a.z[i] && c < before {
             if self.a.f[c] == field && kind.is_none_or(|k| self.a.id[c] == k) {

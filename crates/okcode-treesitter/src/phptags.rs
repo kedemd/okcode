@@ -108,6 +108,9 @@ impl<'t> At<'_, 't> {
     }
     /// The first child of `i` that is a `kind` in field `field` (`None`: any field), among those before `before`.
     fn child(&self, i: usize, field: Option<u16>, kind: u16, before: usize) -> Option<usize> {
+        if i == NONE {
+            return None;
+        }
         let mut c = i + 1;
         while c < self.a.z[i] && c < before {
             if self.a.id[c] == kind && field.is_none_or(|f| self.a.f[c] == f) {
@@ -119,6 +122,9 @@ impl<'t> At<'_, 't> {
     }
     /// The first child of `i` that is a `kind` in field `field` (`None`: any field), after the child `after`.
     fn child_after(&self, i: usize, field: Option<u16>, kind: u16, after: usize) -> Option<usize> {
+        if i == NONE || after == NONE {
+            return None;
+        }
         let mut c = self.a.z[after];
         while c < self.a.z[i] {
             if self.a.id[c] == kind && field.is_none_or(|f| self.a.f[c] == f) {
@@ -163,7 +169,8 @@ pub fn tags<'t>(a: &Arena<'t>, src: &[u8]) -> Vec<TagCaps<'static, 't>> {
         } else {
             t.is(clause, ids.class_interface_clause) && t.is(decl, ids.class_declaration)
         };
-        if let Some(of) = t.decl_name(decl, clause).filter(|_| ok) {
+        // `ok` first: in a recovered tree the clause's parent can be missing (`decl` NONE: a name under the root)
+        if let Some(of) = ok.then(|| t.decl_name(decl, clause)).flatten() {
             out.push(TagCaps { rf: Some(("extends", t.node(x))), of: Some(t.node(of)), ..Default::default() });
         }
     };

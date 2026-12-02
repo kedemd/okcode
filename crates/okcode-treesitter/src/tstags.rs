@@ -273,6 +273,9 @@ impl<'t> At<'_, 't> {
     /// The first child of `i` in field `field` (a query step `field: (kind)` takes the first one; no field here
     /// has two children of the kinds asked for).
     fn field(&self, i: usize, field: u16) -> usize {
+        if i == NONE {
+            return NONE;
+        }
         let mut c = i + 1;
         while c < self.a.z[i] {
             if self.a.f[c] == field {
@@ -288,8 +291,8 @@ impl<'t> At<'_, 't> {
         if self.id(c) == kind { c } else { NONE }
     }
     fn children(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
-        let end = self.a.z[i];
-        std::iter::successors(Some(i + 1).filter(|&c| c < end), move |&c| Some(self.a.z[c]).filter(|&n| n < end))
+        let end = if i == NONE { 0 } else { self.a.z[i] };
+        std::iter::successors(Some(i.wrapping_add(1)).filter(|&c| c < end), move |&c| Some(self.a.z[c]).filter(|&n| n < end))
     }
     /// The named sibling before `i` (NONE: `i` is its parent's first named child).
     fn prev_named(&self, i: usize) -> usize {

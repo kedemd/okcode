@@ -48,6 +48,19 @@ fn samples() {
     }
 }
 
+/// A truncated file whose recovered tree has a `qualified_name` directly under the root (no class above the clause
+/// it seems to sit in) once panicked in the `extends` pattern.
+#[test]
+fn truncated_qualified_name_at_root() {
+    let src = "<?php\nclass Item implements RegistryAware\n{\npublic function __destruct()\n{\n* See {@see \\SimplePie\\SimplePie::get_feed_tags()} for a description of the return value";
+    same("t.php", src).unwrap();
+    for cut in 0..=src.len() {
+        if src.is_char_boundary(cut) {
+            same("t.php", &src[..cut]).unwrap();
+        }
+    }
+}
+
 fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {

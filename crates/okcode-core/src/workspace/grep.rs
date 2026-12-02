@@ -17,7 +17,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 /// Files per chunk of a direct scan (only the matching ones' texts are kept until the chunk's lines are cut).
-const SCAN_CHUNK: usize = 256;
+const SCAN_CHUNK: usize = 1024;
 
 #[derive(Default)]
 pub struct GrepState {
@@ -623,11 +623,13 @@ impl Workspace {
                 // A file gone since the listing is passed over; a chunk no file of which could be read is an error
                 // (as `read_many` treats a batch).
                 let t = std::time::Instant::now();
-                let got = par_map(chunk, |rel| -> std::result::Result<Option<(usize, usize, Option<Local>, Got)>, String> {
+                // (bytes read, the count and text of a file that matches: one that does not is dropped right there)
+                type Read = Option<(usize, Option<(usize, Option<Local>, Got)>)>;
+                let got = par_map(chunk, |rel| -> std::result::Result<Read, String> {
                     let Some((_, buf)) = self.access.read(std::slice::from_ref(rel))?.into_iter().next() else { return Ok(None) };
                     let got = Got::read(buf);
                     let (c, local) = count_one(rel, &got);
-                    Ok(Some((got.text().len(), c, local, got)))
+                    Ok(Some((got.text().len(), (c > 0).then_some((c, local, got)))))
                 });
                 if let Some(Err(e)) = got.iter().find(|g| g.is_err()).filter(|_| got.iter().all(|g| g.is_err())) {
                     return Err(Error::msg(e.clone()));
@@ -635,9 +637,9 @@ impl Workspace {
                 texts = HashMap::new();
                 counted = Vec::with_capacity(chunk.len());
                 for (rel, g) in chunk.iter().zip(got) {
-                    counted.push(g.ok().flatten().and_then(|(len, c, local, got)| {
+                    counted.push(g.ok().flatten().and_then(|(len, hit)| {
                         scanned_bytes += len; // (`bytesMatched`: every file read, as on the other paths)
-                        (c > 0).then(|| {
+                        hit.map(|(c, local, got)| {
                             texts.insert(rel.clone(), got);
                             (c, local)
                         })

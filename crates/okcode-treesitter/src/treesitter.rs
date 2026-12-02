@@ -268,8 +268,8 @@ struct Grammar {
 }
 
 impl Grammar {
-    /// The tags and imports queries, compiled once per process when first run (Python's are not run:
-    /// pytags.rs) and shared by every parse thread.
+    /// The tags and imports queries, compiled once per process when first run (Python's, PHP's and
+    /// TypeScript's are not run: pytags.rs, phptags.rs, tstags.rs) and shared by every parse thread.
     fn queries(&self) -> Result<&'static (Query, usize), String> {
         static QUERIES: [OnceLock<Result<(Query, usize), String>>; 2 * LANGUAGE_COUNT] = [const { OnceLock::new() }; 2 * LANGUAGE_COUNT];
         let (id, lang) = (self.id, &self.lang);
@@ -1151,11 +1151,12 @@ fn build_imports(src: &Src, matches: Vec<ImportCaps>) -> Vec<(usize, Value)> {
 
 /// Everything read from one parse: (symbols, imports, references).
 fn read_tree(id: &str, cfg: &Cfg, src: &Src, root: Node, g: &Grammar) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>), String> {
-    // Python and PHP: both queries and the scope pass from one walk over one arena (pytags.rs, phptags.rs); the
-    // other languages run the queries.
-    let arena = (matches!(id, "python" | "php") && !by_queries()).then(|| Arena::new(root));
+    // Python, PHP, TypeScript/TSX: both queries (and the scope pass) from one walk over one arena (pytags.rs,
+    // phptags.rs, tstags.rs); the other languages run the queries.
+    let arena = (matches!(id, "python" | "php" | "typescript") && !by_queries()).then(|| Arena::new(root));
     let (tags, import_matches) = match (&arena, id) {
         (Some(a), "python") => (crate::pytags::tags(a), crate::pytags::imports(a)),
+        (Some(a), "typescript") => crate::tstags::tags_and_imports(a, src.b, g.tsx),
         (Some(a), _) => (crate::phptags::tags(a, src.b), crate::phptags::imports(a)),
         (None, _) => {
             let (query, split) = g.queries()?;
@@ -1219,14 +1220,42 @@ fn by_queries() -> bool {
     BY_QUERIES.with(|q| q.get())
 }
 
-/// `extract_for` with every language read by the query cursors, Python and PHP too instead of pytags.rs and
-/// phptags.rs: what tests/pytags.rs and tests/phptags.rs hold the two to.
+/// `extract_for` with every language read by the query cursors, Python, PHP and TypeScript too instead of
+/// pytags.rs, phptags.rs and tstags.rs: what tests/{pytags,phptags,tstags}.rs hold the two to.
 #[doc(hidden)]
 pub fn extract_for_by_queries(id: &str, path: &str, text: &str) -> Result<Value, String> {
     BY_QUERIES.with(|q| q.set(true));
     let r = extract_for(id, path, text);
     BY_QUERIES.with(|q| q.set(false));
     r
+}
+
+/// A TypeScript/TSX file's tags and imports matches as text, from tstags.rs (`direct`) or from the query cursor: what
+/// tests/tstags.rs compares match by match (extract_for's result hides some differences, e.g. a dropped duplicate).
+#[doc(hidden)]
+pub fn ts_matches(path: &str, text: &str, direct: bool) -> Result<(Vec<String>, Vec<String>), String> {
+    let g = grammar_for("typescript", path)?;
+    let tree = g.parser.borrow_mut().parse(text, None).ok_or("tree-sitter parse failed")?;
+    let root = tree.root_node();
+    let r = |n: &Node| format!("{}-{}", n.start_byte(), n.end_byte());
+    let o = |n: &Option<Node>| n.as_ref().map_or("-".into(), r);
+    let show = |tags: Vec<TagCaps>, imports: Vec<ImportCaps>| {
+        let t = tags.iter().map(|m| {
+            let k = |x: &Option<(&str, Node)>| x.as_ref().map_or("-".into(), |(k, n)| format!("{k}@{}", r(n)));
+            format!("def={} rf={} name={} recv={} of={} parent={} docs={:?}", k(&m.def), k(&m.rf), o(&m.name), o(&m.recv), o(&m.of), o(&m.parent), m.docs.iter().map(r).collect::<Vec<_>>())
+        });
+        let i = imports.iter().map(|m| format!("{}@{} source={} local={} imported={}", m.stmt.1, r(&m.stmt.0), o(&m.source), o(&m.local), o(&m.imported)));
+        (t.collect(), i.collect())
+    };
+    if direct {
+        let a = Arena::new(root);
+        let (t, i) = crate::tstags::tags_and_imports(&a, text.as_bytes(), g.tsx);
+        Ok(show(t, i))
+    } else {
+        let (query, split) = g.queries()?;
+        let (t, i) = query_both(query, *split, root, text.as_bytes());
+        Ok(show(t, i))
+    }
 }
 
 /// `extractFor`: the symbols/imports/exports/references/analyzerVersion object.

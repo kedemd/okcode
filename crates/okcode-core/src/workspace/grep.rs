@@ -3,15 +3,21 @@
 //! indexReady/warmUp/grepUniverse/narrow/grepTexts, grepAll; api grep, glob. Matching itself is okcode-grep
 //! (compile_matcher, match_text, tally_text, path_matcher, index_terms); content candidates come
 //! from the store (`Store::content_candidates`) and the facade (`files_containing`).
-//! A library path / unindexed workspace is listed and read directly (library.rs helpers).
+//! A library path / unindexed workspace is listed and read directly (library.rs helpers). A workspace not indexed
+//! (yet) on the native local filesystem is scanned: each file read, decoded and counted once, in parallel, with no
+//! pre-filter pass; `at` is hashed only for the files the answer carries.
 use super::Workspace;
 use super::library::LibPath;
 use crate::error::{Error, Result};
 use okcode_analysis::grep::{compile_matcher, match_text, path_matcher, CaseMode, MatchOpts, Matcher, Tally};
+use okcode_analysis::access::common::par_map;
 use okcode_analysis::{is_secret, is_textual, lang_of};
 use serde_json::{json, Map, Value};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+
+/// Files per chunk of a direct scan (only the matching ones' texts are kept until the chunk's lines are cut).
+const SCAN_CHUNK: usize = 1024;
 
 #[derive(Default)]
 pub struct GrepState {
@@ -35,17 +41,47 @@ fn cmp_js(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// A file's text as grep sees it: the text and the hash it was read at.
+/// A file's text as grep sees it, and where its `at` (the SHA-1 of the bytes read) comes from.
 struct Got {
-    text: std::sync::Arc<str>,
+    text: Text,
+    /// the record's hash (a text served from the records)
     at: Option<String>,
-    /// the bytes read (a direct read): `at` is their hash, taken only for a file that matches
+    /// the bytes read, kept only when the text is not those very bytes (a lossy decode)
     raw: Option<Vec<u8>>,
+    /// read directly (not from the records): `at` is the hash of the bytes read, taken only for a file that is answered
+    direct: bool,
+}
+
+enum Text {
+    Shared(std::sync::Arc<str>),
+    Owned(String),
 }
 
 impl Got {
+    fn text(&self) -> &str {
+        match &self.text {
+            Text::Shared(t) => t,
+            Text::Owned(t) => t,
+        }
+    }
+
+    /// The bytes as read: decoded without loss (the text's own bytes, not copied) or kept beside a lossy text.
+    fn read(buf: Vec<u8>) -> Got {
+        let (text, raw) = match String::from_utf8(buf) {
+            Ok(t) => (t, None),
+            Err(e) => {
+                let buf = e.into_bytes();
+                (okcode_analysis::text::text::decode(&buf).0, Some(buf))
+            }
+        };
+        Got { text: Text::Owned(text), at: None, raw, direct: true }
+    }
+
     fn at(&self) -> Option<String> {
-        self.at.clone().or_else(|| self.raw.as_deref().map(super::state::sha1_upper))
+        if self.at.is_some() || !self.direct {
+            return self.at.clone();
+        }
+        Some(super::state::sha1_upper(self.raw.as_deref().unwrap_or(self.text().as_bytes())))
     }
 }
 
@@ -399,7 +435,7 @@ impl Workspace {
         if ready {
             let mut put = |f: &crate::record::FileRecord, _: &str| {
                 if let Some(t) = &f.content {
-                    out.insert(f.rel.clone(), Got { text: t.clone(), at: f.hash.clone(), raw: None });
+                    out.insert(f.rel.clone(), Got { text: Text::Shared(t.clone()), at: f.hash.clone(), raw: None, direct: false });
                 }
                 true
             };
@@ -419,9 +455,12 @@ impl Workspace {
         let noop = |_: &str, _: &str| {};
         let got = self.read_many(rels, &|_: &str| 0, Some(&noop))?;
         // (decoded in parallel)
-        let got: Vec<(String, Vec<u8>)> = got.into_iter().collect();
-        let texts = okcode_analysis::access::common::par_map(&got, |(_, buf)| std::sync::Arc::<str>::from(okcode_analysis::text::text::decode(buf).0));
-        Ok(got.into_iter().zip(texts).map(|((rel, buf), text)| (rel, Got { text, at: None, raw: Some(buf) })).collect())
+        let got: Vec<std::sync::Mutex<Option<(String, Vec<u8>)>>> = got.into_iter().map(|x| std::sync::Mutex::new(Some(x))).collect();
+        let texts = par_map(&got, |m| {
+            let (rel, buf) = m.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+            Some((rel, Got::read(buf)))
+        });
+        Ok(texts.into_iter().flatten().collect())
     }
 
     /// grepAll(pattern, o) — `o` is the JS options object as given (paths, glob, regex,
@@ -458,6 +497,8 @@ impl Workspace {
         let page = int(g("page"), 1, 1, 9007199254740991);
         let ready = self.index_ready();
         let timing = truthy(g("timing"));
+        // `countsAt: false`: the caller does not use the `at` of the files counted but not shown (a text answer)
+        let counts_at = !matches!(g("countsAt"), Some(Value::Bool(false)));
 
         let given: Vec<String> = as_list(g("paths")).iter().map(path_string).collect();
         // `paths` entries are strings in practice; keep the raw JS list for the matcher
@@ -472,6 +513,8 @@ impl Workspace {
         }
         let lib_roots: Vec<(String, String)> = named.iter().filter_map(|(p, l)| l.clone().map(|l| (p.clone(), l))).collect();
         let globs = only_strings(g("glob"));
+        // Not ready on the native local filesystem: the files are scanned here (read once, in parallel).
+        let scan_here = !ready && lib_roots.is_empty() && self.access.local();
 
         let mut universe_n: usize;
         let mut rels: Vec<String>;
@@ -488,7 +531,13 @@ impl Workspace {
             let uni: Vec<String> = self.grep_universe(ready)?.into_iter().filter(|r| in_path.as_ref().map_or(true, |m| m.matches(r))).collect();
             universe_ns = t_narrow.elapsed().as_nanos() as u64;
             universe_n = uni.len();
-            (rels, via, moved) = self.narrow(uni, &matcher, ready);
+            (rels, via, moved) = if scan_here {
+                // every file is read once below; a pre-filter would read it twice
+                *self.grep.last_tri.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                (uni, "direct", None)
+            } else {
+                self.narrow(uni, &matcher, ready)
+            };
         } else {
             let own: Vec<String> = named.iter().filter(|(_, l)| l.is_none()).map(|(p, _)| p.clone()).collect();
             let in_path = if own.is_empty() { None } else { path_matcher(&globs, &own).map_err(Error::msg)? };
@@ -547,41 +596,72 @@ impl Workspace {
         let mut page_end: Option<usize> = None;
         let mut begun = false;
         let b = self.opts.read_batch_files.max(1);
-        for chunk in rels.chunks(b) {
-            let mut texts;
-            match &lib_set {
-                None => {
-                    let t = std::time::Instant::now();
-                    texts = self.grep_texts(chunk, ready, moved.as_ref())?;
-                    read_ns += t.elapsed().as_nanos() as u64;
-                }
-                Some(ls) => {
-                    // Library files are always read directly: never verified into the working
-                    // set, never recorded.
-                    let (lib, own): (Vec<String>, Vec<String>) = chunk.iter().cloned().partition(|r| ls.contains(r));
-                    let t = std::time::Instant::now();
-                    texts = self.grep_texts(&own, ready, moved.as_ref())?;
-                    texts.extend(self.grep_texts(&lib, false, None)?);
-                    read_ns += t.elapsed().as_nanos() as u64;
-                }
-            }
-            // Each file's line count, worked out in parallel (every candidate is read to the end anyway); the
-            // pages are cut from them in order below.
-            let t_count = std::time::Instant::now();
-            let counted: Vec<Option<usize>> = if tally.is_none() {
-                okcode_analysis::access::common::par_map(chunk, |rel| texts.get(rel).map(|got| match_text(&got.text, &matcher, &MatchOpts { max_per_file: 0, ..Default::default() }).1))
+        let count_opts = MatchOpts { max_per_file: 0, ..Default::default() };
+        // The `at` of each answered file, hashed in parallel at the end of its chunk: (file, its `counts` row, its
+        // `files` row on the page).
+        let mut need_at: Vec<(String, usize, Option<usize>)> = vec![];
+        // `matches`: each file tallied alone (in parallel), then folded in, in order (same order and counts as one Map)
+        let tallying = tally.is_some();
+        type Local = Vec<(String, Tally)>;
+        let count_one = |rel: &String, got: &Got| -> (usize, Option<Local>) {
+            if tallying {
+                let mut local: Local = vec![];
+                let n = okcode_analysis::grep::tally_text(got.text(), &matcher, &mut local, Some(rel));
+                (n, Some(local))
             } else {
-                Vec::new()
-            };
-            match_ns += t_count.elapsed().as_nanos() as u64;
+                (match_text(got.text(), &matcher, &count_opts).1, None)
+            }
+        };
+        for chunk in rels.chunks(if scan_here { b.max(SCAN_CHUNK) } else { b }) {
+            let mut texts: HashMap<String, Got>;
+            // Each file's line count (and tally), worked out in parallel (every candidate is read to the end anyway);
+            // the pages are cut from them in order below.
+            let mut counted: Vec<Option<(usize, Option<Local>)>>;
+            if scan_here {
+                // Read, decoded and counted in one pass per file on the leaf pool; only a file that matches is kept.
+                let t = std::time::Instant::now();
+                let got = par_map(chunk, |rel| {
+                    let (_, buf) = self.access.read(std::slice::from_ref(rel)).ok()?.into_iter().next()?;
+                    let got = Got::read(buf);
+                    let (c, local) = count_one(rel, &got);
+                    (c > 0).then_some((c, local, got))
+                });
+                texts = HashMap::new();
+                counted = Vec::with_capacity(chunk.len());
+                for (rel, g) in chunk.iter().zip(got) {
+                    counted.push(g.map(|(c, local, got)| {
+                        texts.insert(rel.clone(), got);
+                        (c, local)
+                    }));
+                }
+                read_ns += t.elapsed().as_nanos() as u64;
+            } else {
+                match &lib_set {
+                    None => {
+                        let t = std::time::Instant::now();
+                        texts = self.grep_texts(chunk, ready, moved.as_ref())?;
+                        read_ns += t.elapsed().as_nanos() as u64;
+                    }
+                    Some(ls) => {
+                        // Library files are always read directly: never verified into the working
+                        // set, never recorded.
+                        let (lib, own): (Vec<String>, Vec<String>) = chunk.iter().cloned().partition(|r| ls.contains(r));
+                        let t = std::time::Instant::now();
+                        texts = self.grep_texts(&own, ready, moved.as_ref())?;
+                        texts.extend(self.grep_texts(&lib, false, None)?);
+                        read_ns += t.elapsed().as_nanos() as u64;
+                    }
+                }
+                let t_count = std::time::Instant::now();
+                counted = par_map(chunk, |rel| texts.get(rel).map(|got| count_one(rel, got)));
+                match_ns += t_count.elapsed().as_nanos() as u64;
+            }
             for (i, rel) in chunk.iter().enumerate() {
                 let Some(got) = texts.get(rel) else { continue };
                 let t_match = std::time::Instant::now();
-                bytes_matched += got.text.len();
-                let c = if let Some(t) = tally.as_mut() {
-                    // tally this file alone, then fold it in (same order and counts as one Map)
-                    let mut local: Vec<(String, Tally)> = vec![];
-                    let n = okcode_analysis::grep::tally_text(&got.text, &matcher, &mut local, Some(rel));
+                bytes_matched += got.text().len();
+                let (c, local) = counted.get_mut(i).and_then(Option::take).unwrap_or((0, None));
+                if let (Some(t), Some(local)) = (tally.as_mut(), local) {
                     for (k, lt) in local {
                         match tally_ix.get(&k) {
                             Some(&i) => {
@@ -596,18 +676,18 @@ impl Workspace {
                             }
                         }
                     }
-                    n
-                } else {
-                    counted[i].unwrap_or(0)
-                };
+                }
                 match_ns += t_match.elapsed().as_nanos() as u64;
                 if c == 0 {
                     continue;
                 }
                 let start = stream;
                 stream += c;
-                let at = got.at();
-                counts.push(Count { file: rel.clone(), count: c, at: at.clone() });
+                let ci = counts.len();
+                counts.push(Count { file: rel.clone(), count: c, at: None });
+                if counts_at {
+                    need_at.push((rel.clone(), ci, None));
+                }
                 if output != "lines" {
                     continue;
                 }
@@ -657,7 +737,7 @@ impl Workspace {
                     }
                 }
                 let Some((skip, take, passed)) = win else { continue };
-                let (ms, _) = match_text(&got.text, &matcher, &MatchOpts { before, after, skip, max_per_file: take });
+                let (ms, _) = match_text(got.text(), &matcher, &MatchOpts { before, after, skip, max_per_file: take });
                 let shown = ms.len();
                 for m in ms {
                     matches.push(json!({
@@ -669,14 +749,29 @@ impl Workspace {
                 row.insert("file".into(), json!(rel));
                 row.insert("count".into(), json!(c));
                 row.insert("shown".into(), json!(shown));
-                row.insert("at".into(), json!(at));
+                row.insert("at".into(), Value::Null); // (filled in below)
                 if skip > 0 {
                     row.insert("from".into(), json!(skip));
                 }
                 if passed > 0 {
                     row.insert("passed".into(), json!(passed));
                 }
+                if counts_at {
+                    if let Some(last) = need_at.last_mut() {
+                        last.2 = Some(per_file.len());
+                    }
+                } else {
+                    need_at.push((rel.clone(), ci, Some(per_file.len())));
+                }
                 per_file.push(Value::Object(row));
+            }
+            // `at` only for the files answered, in parallel, from the bytes this grep read (or the record's hash)
+            let hashes = par_map(&need_at, |(rel, _, _)| texts.get(rel).and_then(Got::at));
+            for ((_, ci, row), h) in need_at.drain(..).zip(hashes) {
+                if let Some(Value::Object(r)) = row.and_then(|j| per_file.get_mut(j)) {
+                    r.insert("at".into(), json!(h));
+                }
+                counts[ci].at = h;
             }
         }
         let total_lines = stream;
@@ -865,5 +960,95 @@ impl Workspace {
             "via": if ready { "index" } else { "direct" },
             "files": files,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::scan::RefreshOpts;
+    use super::super::{Caps, Workspace};
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+
+    /// The answer without what says how it was reached.
+    fn answer(ws: &Workspace, pattern: &str, o: Value) -> Value {
+        let mut r = ws.grep(&json!(pattern), &o).unwrap();
+        for k in ["via", "candidates", "indexed", "elapsedMs", "timing"] {
+            r.as_object_mut().unwrap().remove(k);
+        }
+        r
+    }
+
+    fn at_of(r: &Value, list: &str, file: &str) -> Value {
+        r[list].as_array().unwrap().iter().find(|f| f["file"] == file).map_or(Value::Null, |f| f["at"].clone())
+    }
+
+    /// The direct scan (a workspace not indexed yet, on the local filesystem) answers as the indexed grep, its `at` is
+    /// the SHA-1 of the bytes on disk (raw bytes for a file that is not valid UTF-8), a change on disk is seen at once,
+    /// and `countsAt: false` leaves out only the `at` of files counted but not shown.
+    #[test]
+    fn direct_scan_answers_as_the_index() {
+        let dir = std::env::temp_dir().join(format!("okcode-grep-direct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        for i in 0..1500 {
+            let body = if i % 3 == 0 { format!("// needle {i}\nconst x{i} = 'Needle';\n") } else { format!("const y{i} = {i};\n") };
+            std::fs::write(dir.join(format!("src/f{i:04}.ts")), body).unwrap();
+        }
+        std::fs::write(dir.join("src/latin1.ts"), b"// caf\xe9 needle\n").unwrap();
+        std::fs::write(dir.join("src/nul.ts"), b"\x00needle\x00\n").unwrap();
+        let open = || {
+            let fs = okcode_analysis::access::LocalFs::new(&dir).unwrap();
+            Workspace::open("t", Arc::new(fs), Caps::LOCAL_FS, None, json!({ "warmUp": false, "textCacheMaxBytes": 4096 })).unwrap()
+        };
+        let cases = [
+            ("needle", json!({})),
+            ("needle", json!({ "maxMatches": 7, "page": 3 })),
+            ("needle", json!({ "output": "files", "maxFiles": 10, "offset": 5 })),
+            ("needle", json!({ "output": "matches" })),
+            ("needle", json!({ "caseSensitive": true, "context": 1 })),
+            ("x1\\d+", json!({ "regex": true, "maxPerFile": 1 })),
+            ("nothing_here", json!({})),
+        ];
+        let direct = open();
+        assert!(!direct.index_ready());
+        let before: Vec<Value> = cases.iter().map(|(p, o)| answer(&direct, p, o.clone())).collect();
+        let r = direct.grep(&json!("needle"), &json!({})).unwrap();
+        assert_eq!((r["indexed"].clone(), r["via"].clone()), (json!(false), json!("direct")));
+        let indexed = open();
+        indexed.refresh(RefreshOpts::default()).unwrap();
+        assert!(indexed.index_ready());
+        for ((p, o), b) in cases.iter().zip(&before) {
+            assert_eq!(&answer(&indexed, p, o.clone()), b, "{p} {o}");
+        }
+        let sha = |rel: &str| json!(super::super::state::sha1_upper(&std::fs::read(dir.join(rel)).unwrap()));
+        let all = json!({ "output": "files" });
+        let r = answer(&direct, "needle", all.clone());
+        for rel in ["src/f0000.ts", "src/latin1.ts", "src/nul.ts"] {
+            assert_eq!(at_of(&r, "counts", rel), sha(rel), "{rel}");
+        }
+        // countsAt: false: the page's files keep their `at`, the counts do not carry one
+        let r = answer(&direct, "needle", json!({ "maxMatches": 2, "countsAt": false }));
+        assert_eq!(at_of(&r, "files", "src/f0000.ts"), sha("src/f0000.ts"));
+        assert_eq!(at_of(&r, "counts", "src/f0000.ts"), sha("src/f0000.ts"));
+        assert_eq!(at_of(&r, "counts", "src/f1497.ts"), Value::Null);
+        let full = answer(&direct, "needle", json!({ "maxMatches": 2 }));
+        assert_eq!(r["files"], full["files"]);
+        assert_eq!(r["total"], full["total"]);
+        // changed, new and deleted files: seen at once by both paths
+        std::fs::write(dir.join("src/f0000.ts"), "needle\nneedle\nneedle\n").unwrap();
+        std::fs::write(dir.join("src/new.ts"), "needle new\n").unwrap();
+        std::fs::remove_file(dir.join("src/f0003.ts")).unwrap();
+        let d = answer(&direct, "needle", all.clone());
+        assert_eq!(d["counts"].as_array().unwrap().iter().find(|f| f["file"] == "src/f0000.ts").unwrap()["count"], json!(3));
+        assert_eq!(at_of(&d, "counts", "src/f0000.ts"), sha("src/f0000.ts"));
+        assert_eq!(at_of(&d, "counts", "src/new.ts"), sha("src/new.ts"));
+        assert_eq!(at_of(&d, "counts", "src/f0003.ts"), Value::Null);
+        // (a long-lived workspace sees a new file by its walk: brought up to date here)
+        indexed.refresh(RefreshOpts { force: true, ..Default::default() }).unwrap();
+        assert_eq!(answer(&indexed, "needle", all), d);
+        let _ = direct.close();
+        let _ = indexed.close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

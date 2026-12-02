@@ -1366,6 +1366,8 @@ impl<'a> Cx<'a> {
             ("maxMatches", Some(jnum(max_matches))),
             ("maxPerFile", Some(jnum(num(coalesce(a, &["max_per_file", "maxPerFile"])).unwrap_or(10.0)))),
             ("maxFiles", opt_num(max_files)),
+            // the text shows no `at`: none is hashed for the files only counted
+            ("countsAt", Some(json!(false))),
         ]);
         let r = match self.call("grep", &[json!(q), opts]) {
             Ok(r) => r,

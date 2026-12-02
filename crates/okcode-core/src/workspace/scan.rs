@@ -804,30 +804,26 @@ impl Workspace {
             Err(_) => None,
         };
         let gitignored = Gitignore::compile(gi_text.as_deref().unwrap_or(""));
-        self.fresh_listed(gi_text.as_deref());
+        self.fresh_listed(gi_text.as_deref(), &gitignored);
         crate::trace_mark("walk: dirs recorded");
-        // (in parallel, in order; the warnings after, in order)
-        use rayon::prelude::*;
+        // (in parallel on the leaf pool, a chunk per job, in order; the warnings after, in order)
         let access = &self.access;
-        let kept: Vec<Option<std::result::Result<Row, (String, String)>>> = listed
-            .into_par_iter()
-            .map(|r| {
-                if dot_prune().is_match(&r.path) || own_transient().is_match(&r.path) || gitignored.matches(&r.path) {
-                    return None;
-                }
-                // A name the facade cannot address is skipped with a warning before it can reach a
-                // batched stat or read and fail every other file with it.
-                if let Err(e) = access.check_path(&r.path) {
-                    return Some(Err((r.path, e)));
-                }
-                Some(Ok(Row { path: r.path, size: r.size, mtime: Some(r.mtime), hash: None }))
-            })
-            .collect();
-        let mut out = Vec::with_capacity(kept.len());
-        for k in kept.into_iter().flatten() {
+        let keep = |r: &okcode_analysis::access::FileRow| -> Option<std::result::Result<(), String>> {
+            if dot_prune().is_match(&r.path) || own_transient().is_match(&r.path) || gitignored.matches(&r.path) {
+                return None;
+            }
+            // A name the facade cannot address is skipped with a warning before it can reach a
+            // batched stat or read and fail every other file with it.
+            Some(access.check_path(&r.path).map(|_| ()))
+        };
+        let chunks: Vec<&[okcode_analysis::access::FileRow]> = listed.chunks(1024).collect();
+        let kept = okcode_analysis::access::common::par_map(&chunks, |c| c.iter().map(keep).collect::<Vec<_>>());
+        let mut out = Vec::with_capacity(listed.len());
+        for (r, k) in listed.into_iter().zip(kept.into_iter().flatten()) {
             match k {
-                Ok(row) => out.push(row),
-                Err((path, e)) => warn(&path, &e),
+                None => {}
+                Some(Ok(())) => out.push(Row { path: r.path, size: r.size, mtime: Some(r.mtime), hash: None }),
+                Some(Err(e)) => warn(&r.path, &e),
             }
         }
         crate::trace_mark("walk: filtered");

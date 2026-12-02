@@ -514,7 +514,8 @@ impl Workspace {
         self.fresh.join_early();
     }
 
-    pub(super) fn fresh_listed(&self, ignore_text: Option<&str>) {
+    /// `gi`: `ignore_text` compiled.
+    pub(super) fn fresh_listed(&self, ignore_text: Option<&str>, gi: &Gitignore) {
         let pending = PENDING.with(|p| p.take());
         if !RECORDING.with(|r| r.get()) {
             return; // a cold grep's own listing: nothing is taken in, nothing recorded
@@ -522,10 +523,13 @@ impl Workspace {
         let mut t = lock(&self.fresh.tree);
         t.valid = false;
         let Some((got, ignore, began, ended)) = pending else { return };
-        let gi = Gitignore::compile(ignore_text.unwrap_or(""));
+        // (which directories are recorded: decided in parallel on the leaf pool, a chunk per job; recorded in order)
+        let usable = |d: &DirRow| d.path.is_empty() || (!d.path.contains('\u{FFFD}') && !dot_prune().is_match(&format!("{}/", d.path)) && !gi.matches(&d.path) && self.access.check_path(&d.path).is_ok());
+        let chunks: Vec<&[DirRow]> = got.dirs.chunks(256).collect();
+        let keep = okcode_analysis::access::common::par_map(&chunks, |c| c.iter().map(usable).collect::<Vec<bool>>());
         let mut old = std::mem::take(&mut t.dirs);
-        for d in &got.dirs {
-            if d.path.is_empty() || (!d.path.contains('\u{FFFD}') && !dot_prune().is_match(&format!("{}/", d.path)) && !gi.matches(&d.path) && self.access.check_path(&d.path).is_ok()) {
+        for (d, keep) in got.dirs.iter().zip(keep.into_iter().flatten()) {
+            if keep {
                 if let Some(o) = old.remove(&d.path) {
                     t.dirs.insert(d.path.clone(), o);
                 }

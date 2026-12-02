@@ -99,6 +99,9 @@ describe('CLI grep without the store', () => {
         if (!fs.existsSync(BIN)) return t.skip(`no standalone binary (${BIN})`);
         assert.equal(JSON.parse(cli(['needle', '--json'], true).stdout).indexed, false);
         assert.equal(JSON.parse(cli(['needle', '--json'], false).stdout).indexed, true);
+        // over the size ceiling: the store path
+        const over = spawnSync(BIN, ['grep', 'needle', '--json', '--root', root], { encoding: 'utf8', timeout: 60000, env: { ...process.env, OKCODE_GREP_SCAN_MAX_BYTES: '1000' } });
+        assert.equal(JSON.parse(over.stdout).indexed, true);
         // store flags: the store path (and its validation)
         assert.equal(JSON.parse(cli(['needle', '--json', '--trigram', 'auto'], true).stdout).indexed, true);
         assert.match(cli(['needle', '--fts', 'nonsense'], true).stderr, /--fts must be full or symbols/);

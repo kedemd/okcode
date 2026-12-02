@@ -242,6 +242,13 @@ the later CPU work). The licence tests skip on the published bundle (it trusts o
   is now recorded as not parsed (shown by `coverage`, with no symbols) and indexing goes on with the other files; and a
   very deeply nested JavaScript or TypeScript file (generated code, a long `else if` chain, thousands of open
   brackets) is parsed without overflowing the stack, which used to end the whole process.
+- A broken okjs component (`.ok.js`, `.ok.mjs`, `.ok.html`; for example one cut off inside an import's path) no
+  longer makes indexing hang forever. The component analyser now stops after 10 seconds on one file (real components
+  take well under a second); that file is recorded as not parsed, with the reason, and indexing goes on.
+- A file of thousands of nested definitions (generated or broken code: nested classes, functions in functions) no
+  longer takes gigabytes of memory or minutes to index: each symbol's path named every enclosing symbol, and finding
+  those was slow on a very deep tree. Past 64 levels of nesting (real code stays under 10) the deeper symbols are
+  listed under the symbol at the 64th level; a 512 KiB file of nested classes now indexes in about a second.
 - refs and importers listed the files of a freshly indexed workspace in the order the filesystem lists a directory
   (ext4: hash order), and in path order once the index came back from the store: the same question answered two ways.
   A fresh walk now installs the files in path order too.
@@ -278,6 +285,8 @@ the later CPU work). The licence tests skip on the published bundle (it trusts o
 - `close()` / `reset()` wait for calls in flight, so they may wait up to 120 s behind an `ask` whose embedder is slow.
   A call-graph question waiting for another process's relink gives up after 10 s (`OKCODE_BUSY`), and a close ends
   that wait, and a relink of its own, at once.
+- Go, Rust, Java, C#, C and C++ files nested tens of thousands of levels deep (generated code) can take tens of
+  seconds to index.
 
 ## [1.1.0] - 2026-11-27
 

@@ -136,8 +136,58 @@ fn text_of<'a>(n: Node, src: &'a [u8]) -> std::borrow::Cow<'a, str> {
     String::from_utf8_lossy(&src[n.start_byte()..n.end_byte()])
 }
 
-fn has_ancestor_type(node: Node, ty: &str, max_up: usize) -> bool {
-    let mut n = node.parent();
+/// `Node::parent`, which walks down from the root each time: on a tree thousands of levels deep, asked for every symbol,
+/// that is quadratic (minutes on a 512 KiB file of nested classes). On such a tree (deeper than DEEP_TREE: no real file
+/// comes near) the parents come from the arena instead, looked up by node id.
+pub(crate) struct Up<'t> {
+    map: Option<HashMap<usize, Node<'t>>>,
+}
+
+/// Tree depth (named nodes) past which `Up` keeps a parent table.
+const DEEP_TREE: usize = 512;
+
+impl<'t> Up<'t> {
+    fn new(arena: Option<&Arena<'t>>) -> Self {
+        let map = arena.and_then(|a| {
+            let mut depth = vec![0usize; a.n.len()];
+            let mut deep = false;
+            for i in 0..a.n.len() {
+                let p = a.p[i];
+                if p != crate::arena::NONE {
+                    depth[i] = depth[p] + 1;
+                    deep |= depth[i] > DEEP_TREE;
+                }
+            }
+            deep.then(|| (0..a.n.len()).filter(|&i| a.p[i] != crate::arena::NONE).map(|i| (a.n[i].id(), a.n[a.p[i]])).collect())
+        });
+        Up { map }
+    }
+    fn parent(&self, n: Node<'t>) -> Option<Node<'t>> {
+        match &self.map {
+            Some(m) if n.is_named() => m.get(&n.id()).copied().or_else(|| n.parent()),
+            _ => n.parent(),
+        }
+    }
+    /// `Node::prev_sibling` (which also starts from the root), through `parent` on a deep tree.
+    fn prev_sibling(&self, n: Node<'t>) -> Option<Node<'t>> {
+        if self.map.is_none() {
+            return n.prev_sibling();
+        }
+        let p = self.parent(n)?;
+        let mut cur = p.walk();
+        let mut prev = None;
+        for c in p.children(&mut cur) {
+            if c.id() == n.id() {
+                return prev;
+            }
+            prev = Some(c);
+        }
+        n.prev_sibling()
+    }
+}
+
+fn has_ancestor_type<'t>(up: &Up<'t>, node: Node<'t>, ty: &str, max_up: usize) -> bool {
+    let mut n = up.parent(node);
     let mut i = 0;
     while let Some(x) = n {
         if i >= max_up {
@@ -146,16 +196,16 @@ fn has_ancestor_type(node: Node, ty: &str, max_up: usize) -> bool {
         if x.kind() == ty {
             return true;
         }
-        n = x.parent();
+        n = up.parent(x);
         i += 1;
     }
     false
 }
 
-fn is_exported(id: &str, def: Node, name: &str, parent: Option<&str>, src: &[u8]) -> bool {
+fn is_exported<'t>(up: &Up<'t>, id: &str, def: Node<'t>, name: &str, parent: Option<&str>, src: &[u8]) -> bool {
     let kids = || (0..def.child_count()).filter_map(move |i| def.child(i));
     match id {
-        "typescript" => def.kind() == "export_statement" || has_ancestor_type(def, "export_statement", 2),
+        "typescript" => def.kind() == "export_statement" || has_ancestor_type(up, def, "export_statement", 2),
         "python" => parent.is_none() && !name.is_empty() && !name.starts_with('_'),
         "go" => name.chars().next().map_or(false, |c| c.is_ascii_uppercase()),
         "rust" => kids().any(|c| c.kind() == "visibility_modifier"),
@@ -657,13 +707,13 @@ fn signature_of(src: &Src, content_start: usize, node: Node, re: &SigRe) -> Stri
 
 // ── decorators / widening ──────────────────────────────────────────────────
 
-fn decorated_span<'t>(node: Node<'t>, dec: &Option<Decorators>) -> (usize, usize, usize) {
+fn decorated_span<'t>(up: &Up<'t>, node: Node<'t>, dec: &Option<Decorators>) -> (usize, usize, usize) {
     let mut start = node.start_byte();
     let mut end = node.end_byte();
     let mut content_start = node.start_byte();
     let Some(dec) = dec else { return (start, content_start, end) };
     if !dec.wrapper.is_empty() {
-        if let Some(p) = node.parent() {
+        if let Some(p) = up.parent(node) {
             if dec.wrapper.contains(&p.kind()) {
                 start = p.start_byte();
                 end = p.end_byte();
@@ -671,13 +721,13 @@ fn decorated_span<'t>(node: Node<'t>, dec: &Option<Decorators>) -> (usize, usize
         }
     }
     if !dec.sibling.is_empty() {
-        let mut prev = node.prev_sibling();
+        let mut prev = up.prev_sibling(node);
         while let Some(p) = prev {
             if !dec.sibling.contains(&p.kind()) {
                 break;
             }
             start = p.start_byte();
-            prev = p.prev_sibling();
+            prev = up.prev_sibling(p);
         }
     }
     if !dec.leading.is_empty() {
@@ -697,10 +747,10 @@ fn decorated_span<'t>(node: Node<'t>, dec: &Option<Decorators>) -> (usize, usize
     (start, content_start, end)
 }
 
-fn widen_to_parent<'t>(node: Node<'t>, widen: &Option<(&'static [&'static str], bool)>) -> Node<'t> {
+fn widen_to_parent<'t>(up: &Up<'t>, node: Node<'t>, widen: &Option<(&'static [&'static str], bool)>) -> Node<'t> {
     let Some((types, sole)) = widen else { return node };
     let mut at = node;
-    while let Some(p) = at.parent() {
+    while let Some(p) = up.parent(at) {
         if !types.contains(&p.kind()) {
             break;
         }
@@ -777,6 +827,60 @@ struct Def<'t> {
     path: Option<String>, // None until settled (JS: undefined)
 }
 
+/// How deep symbols nest in their paths (see build_symbols). The deepest seen in ~26,000 real files of 13 languages: 5.
+const MAX_NESTING: usize = 64;
+
+/// For each span (sorted by start, then end descending), the index of the innermost other span containing it: the
+/// one of least `len` (ties: the lowest index) among those with start <= its start and end >= its end, identical spans
+/// included. Spans may cross. O(n log n): a span earlier in the order has start <= this start, so it contains this one
+/// when its end is >= this end (a minimum over ends, kept in a segment tree); a span later in the order contains it only
+/// with the same start and end (the next one, if any, is the best of those).
+fn innermost_containing(spans: &[(usize, usize)], len: &dyn Fn(usize) -> usize) -> Vec<Option<usize>> {
+    let n = spans.len();
+    let mut ends: Vec<usize> = spans.iter().map(|s| s.1).collect();
+    ends.sort_unstable();
+    ends.dedup();
+    let size = ends.len().next_power_of_two().max(1);
+    // per end position: the least (len, index) seen so far
+    let mut tree: Vec<(usize, usize)> = vec![(usize::MAX, usize::MAX); 2 * size];
+    let mut out = vec![None; n];
+    for i in 0..n {
+        let at = ends.partition_point(|&e| e < spans[i].1);
+        // min over positions at..size
+        let (mut lo, mut hi) = (at + size, 2 * size);
+        let mut best = (usize::MAX, usize::MAX);
+        while lo < hi {
+            if lo & 1 == 1 {
+                best = best.min(tree[lo]);
+                lo += 1;
+            }
+            if hi & 1 == 1 {
+                hi -= 1;
+                best = best.min(tree[hi]);
+            }
+            lo >>= 1;
+            hi >>= 1;
+        }
+        let mut pick = (best.1 != usize::MAX).then_some(best);
+        if i + 1 < n && spans[i + 1] == spans[i] {
+            let l = len(i + 1);
+            if pick.is_none_or(|(bl, _)| l < bl) {
+                pick = Some((l, i + 1));
+            }
+        }
+        out[i] = pick.map(|(_, j)| j);
+        let mut x = at + size;
+        let v = (len(i), i);
+        while x >= 1 {
+            if v < tree[x] {
+                tree[x] = v;
+            }
+            x >>= 1;
+        }
+    }
+    out
+}
+
 fn truthy(o: &Option<String>) -> bool {
     o.as_ref().map_or(false, |s| !s.is_empty())
 }
@@ -847,7 +951,8 @@ fn tag_caps<'q, 't>(names: &[&'q str], captures: &[tree_sitter::QueryCapture<'t>
     t
 }
 
-fn build_symbols(cfg: &Cfg, src: &Src, matches: Vec<TagCaps>) -> (Vec<Value>, Vec<Ref>) {
+fn build_symbols<'t>(cfg: &Cfg, src: &Src, matches: Vec<TagCaps<'_, 't>>, arena: Option<&Arena<'t>>) -> (Vec<Value>, Vec<Ref>) {
+    let up = Up::new(arena);
     let style = cfg.comment;
     let sre = StyleRe::get(&style);
 
@@ -926,8 +1031,8 @@ fn build_symbols(cfg: &Cfg, src: &Src, matches: Vec<TagCaps>) -> (Vec<Value>, Ve
     let mut defs: Vec<Def> = order
         .into_iter()
         .map(|d| {
-            let node = widen_to_parent(d.node, &cfg.widen);
-            let (start, content_start, end) = decorated_span(node, &cfg.decorators);
+            let node = widen_to_parent(&up, d.node, &cfg.widen);
+            let (start, content_start, end) = decorated_span(&up, node, &cfg.decorators);
             Def {
                 name: d.name.unwrap(),
                 kind: d.kind,
@@ -975,33 +1080,32 @@ fn build_symbols(cfg: &Cfg, src: &Src, matches: Vec<TagCaps>) -> (Vec<Value>, Ve
     // Nesting.
     defs.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
     let n = defs.len();
+    let spans: Vec<(usize, usize)> = defs.iter().map(|d| (d.start, d.end)).collect();
+    let parents = innermost_containing(&spans, &|i| src.u(spans[i].1) - src.u(spans[i].0));
     for i in 0..n {
         if truthy(&defs[i].explicit_parent) {
             defs[i].parent = defs[i].explicit_parent.clone();
             continue;
         }
-        let mut parent: Option<usize> = None;
-        for j in 0..n {
-            if j == i {
-                continue;
-            }
-            if defs[j].start <= defs[i].start && defs[j].end >= defs[i].end {
-                let better = match parent {
-                    None => true,
-                    Some(p) => (src.u(defs[j].end) - src.u(defs[j].start)) < (src.u(defs[p].end) - src.u(defs[p].start)),
-                };
-                if better {
-                    parent = Some(j);
-                }
-            }
-        }
-        defs[i].parent_def = parent;
+        defs[i].parent_def = parents[i];
         defs[i].parent = None;
     }
+    // A symbol's path names all its ancestors: past MAX_NESTING levels (no real file comes near) the deeper symbols
+    // hang off the ancestor at that level, so a pathological file (thousands of nested classes) makes paths of
+    // bounded length instead of a quadratic amount of text.
+    let mut level = vec![0usize; n];
     for i in 0..n {
         if truthy(&defs[i].explicit_parent) {
             defs[i].path = Some(format!("{}.{}", defs[i].explicit_parent.as_ref().unwrap(), defs[i].name));
-        } else if let Some(p) = defs[i].parent_def {
+        } else if let Some(mut p) = defs[i].parent_def {
+            if level[p] >= MAX_NESTING {
+                // p sits below the cap: its own parent is the ancestor at the cap
+                if let Some(q) = defs[p].parent_def.filter(|_| level[p] > MAX_NESTING) {
+                    p = q;
+                }
+                defs[i].parent_def = Some(p);
+            }
+            level[i] = level[p] + 1;
             let pp = defs[p].path.clone();
             defs[i].parent = pp.clone();
             defs[i].path = Some(format!("{}.{}", pp.as_deref().unwrap_or("undefined"), defs[i].name));
@@ -1058,7 +1162,7 @@ fn build_symbols(cfg: &Cfg, src: &Src, matches: Vec<TagCaps>) -> (Vec<Value>, Ve
             o.insert("lineEnd".into(), json!(src.line_of(d.end)));
             o.insert("signature".into(), json!(signature_of(src, d.content_start, d.node, sig_re)));
             o.insert("doc".into(), json!(d.doc.clone().unwrap_or_default()));
-            if is_exported(cfg.id, d.node, &d.name, d.parent.as_deref().filter(|s| !s.is_empty()), src.b) {
+            if is_exported(&up, cfg.id, d.node, &d.name, d.parent.as_deref().filter(|s| !s.is_empty()), src.b) {
                 o.insert("exported".into(), json!(true));
             }
             Value::Object(o)
@@ -1180,7 +1284,7 @@ fn read_tree(id: &str, path: &str, cfg: &Cfg, src: &Src, root: Node, g: &Grammar
             query_both(query, *split, root, src.b)
         }
     };
-    let (symbols, mut refs) = build_symbols(cfg, src, tags);
+    let (symbols, mut refs) = build_symbols(cfg, src, tags, arena.as_ref());
     let mut imports = build_imports(src, import_matches);
     let mut binds: Vec<(usize, String, String)> = Vec::new();
     match id {
@@ -1531,5 +1635,51 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
             validate_source(rel, text)
         }
         _ => Err(format!("unknown fn {name}")),
+    }
+}
+
+#[cfg(test)]
+mod nesting_tests {
+    use super::innermost_containing;
+
+    /// The search innermost_containing replaced: every pair.
+    fn by_pairs(spans: &[(usize, usize)], len: &dyn Fn(usize) -> usize) -> Vec<Option<usize>> {
+        (0..spans.len())
+            .map(|i| {
+                let mut parent: Option<usize> = None;
+                for j in 0..spans.len() {
+                    if j != i && spans[j].0 <= spans[i].0 && spans[j].1 >= spans[i].1 && parent.is_none_or(|p| len(j) < len(p)) {
+                        parent = Some(j);
+                    }
+                }
+                parent
+            })
+            .collect()
+    }
+
+    #[test]
+    fn same_as_every_pair() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n) as usize
+        };
+        for round in 0..3000 {
+            let n = 1 + rnd(40);
+            let width = 2 + rnd(if round % 2 == 0 { 8 } else { 200 }) as u64;
+            let mut spans: Vec<(usize, usize)> = (0..n)
+                .map(|_| {
+                    let a = rnd(width);
+                    (a, a + rnd(width))
+                })
+                .collect();
+            spans.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+            // lengths as the UTF-16 measure gives them: monotone in the span, with equal lengths for different spans
+            let squash = |x: usize| x / 2;
+            let len = |i: usize| squash(spans[i].1) - squash(spans[i].0);
+            assert_eq!(innermost_containing(&spans, &len), by_pairs(&spans, &len), "{spans:?}");
+        }
     }
 }

@@ -99,9 +99,21 @@ describe('CLI grep without the store', () => {
         if (!fs.existsSync(BIN)) return t.skip(`no standalone binary (${BIN})`);
         assert.equal(JSON.parse(cli(['needle', '--json'], true).stdout).indexed, false);
         assert.equal(JSON.parse(cli(['needle', '--json'], false).stdout).indexed, true);
-        // over the size ceiling: the store path
-        const over = spawnSync(BIN, ['grep', 'needle', '--json', '--root', root], { encoding: 'utf8', timeout: 60000, env: { ...process.env, OKCODE_GREP_SCAN_MAX_BYTES: '1000' } });
-        assert.equal(JSON.parse(over.stdout).indexed, true);
+        // over the size limit with an indexed store: the store path; a limit above the tree's size: the scan
+        const sized = (dir, max) => JSON.parse(spawnSync(BIN, ['grep', 'needle', '--json', '--root', dir], { encoding: 'utf8', timeout: 60000, env: { ...process.env, OKCODE_GREP_SCAN_MAX_BYTES: max } }).stdout);
+        assert.equal(sized(root, '1000').indexed, true);
+        assert.equal(sized(root, '100000000000').indexed, false);
+        // over the limit without a store: scanned all the same, and no store is made
+        const bare = path.join(base, 'bare');
+        fs.mkdirSync(bare);
+        fs.writeFileSync(path.join(bare, 'a.py'), 'needle = 1\n' + 'x = 2\n'.repeat(500));
+        const b = sized(bare, '1000');
+        assert.equal(b.indexed, false);
+        assert.equal(b.total.lines, 1);
+        assert.equal(fs.existsSync(path.join(bare, '.okcode')), false);
+        // a store folder whose workspace was never indexed: scanned too
+        fs.mkdirSync(path.join(bare, '.okcode'));
+        assert.equal(sized(bare, '1000').indexed, false);
         // store flags: the store path (and its validation)
         assert.equal(JSON.parse(cli(['needle', '--json', '--trigram', 'auto'], true).stdout).indexed, true);
         assert.match(cli(['needle', '--fts', 'nonsense'], true).stderr, /--fts must be full or symbols/);

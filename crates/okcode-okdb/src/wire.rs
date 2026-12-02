@@ -571,21 +571,27 @@ impl<'a> Pull<'a> {
     }
     /// Step over the next value without building it.
     pub fn skip(&mut self) -> Result<(), String> {
-        if let Some(n) = self.map_len()? {
-            for _ in 0..n * 2 {
-                self.skip()?;
+        // (one look at the type byte: a map, an array, a string — not decoded — or a scalar)
+        match self.peek()? {
+            0x80..=0x8f | 0xde | 0xdf => {
+                let n = self.map_len()?.unwrap_or(0);
+                for _ in 0..n * 2 {
+                    self.skip()?;
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        if let Some(n) = self.arr_len()? {
-            for _ in 0..n {
-                self.skip()?;
+            0x90..=0x9f | 0xdc | 0xdd => {
+                let n = self.arr_len()?.unwrap_or(0);
+                for _ in 0..n {
+                    self.skip()?;
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        // (a string stepped over is not decoded)
-        if self.str_bytes()?.is_some() {
-            return Ok(());
+            0xa0..=0xbf | 0xd9..=0xdb => {
+                self.str_bytes()?;
+                return Ok(());
+            }
+            _ => {}
         }
         let t = self.rd.u8()?;
         let n = match t {
@@ -758,6 +764,61 @@ mod pull_tests {
         Pull::new(&b).json_text(&mut s).unwrap();
         assert_eq!(s, r#"{"a":1,"l":[null,2]}"#);
         assert_eq!(s, serde_json::to_string(&decode(&b).unwrap()).unwrap());
+    }
+
+    /// The skip it replaced: map, array, string (decoded), then the scalar table.
+    fn skip_before(p: &mut Pull) -> Result<(), String> {
+        if let Some(n) = p.map_len()? {
+            for _ in 0..n * 2 {
+                skip_before(p)?;
+            }
+            return Ok(());
+        }
+        if let Some(n) = p.arr_len()? {
+            for _ in 0..n {
+                skip_before(p)?;
+            }
+            return Ok(());
+        }
+        if p.str()?.is_some() {
+            return Ok(());
+        }
+        // (the scalar table is the same code: the new skip takes it for everything that is not a container or a string)
+        p.skip()
+    }
+
+    #[test]
+    fn skip_lands_where_it_did() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        // well-formed values, then the same bytes cut short and with random bytes spliced in
+        let mut bufs: Vec<Vec<u8>> = Vec::new();
+        for v in [json!({"a": [1, "xé", {"b": null}], "c": "y".repeat(300), "d": 1.5}), json!(["z".repeat(70000), -1, 70000, true]), json!({})] {
+            bufs.push(encode(&v));
+        }
+        for _ in 0..20000 {
+            let base = bufs[(next() % 3) as usize].clone();
+            let mut b = base.clone();
+            match next() % 3 {
+                0 => b.truncate((next() as usize) % (b.len() + 1)),
+                1 => {
+                    let i = (next() as usize) % b.len();
+                    b[i] = next() as u8;
+                }
+                _ => b = (0..(next() % 24)).map(|_| next() as u8).collect(),
+            }
+            let (mut p, mut q) = (Pull::new(&b), Pull::new(&b));
+            let (r, s) = (p.skip(), skip_before(&mut q));
+            assert_eq!(r, s, "{b:?}");
+            if r.is_ok() {
+                assert_eq!(p.pos(), q.pos(), "{b:?}");
+            }
+        }
     }
 
     #[test]

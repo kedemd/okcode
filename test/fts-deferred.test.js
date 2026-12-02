@@ -216,10 +216,20 @@ describe('content indexes of a fresh local store: built after the initial scan',
         };
         const k = spawn(bin, ['sync', '--root', c.root, '--store', c.store, '--trigram', 'on'], { env: { ...process.env, OKCODE_FTS_STEP_MS: '3000' }, stdio: 'ignore' });
         kids.add(k);
-        const exit = new Promise((r) => k.on('exit', () => { kids.delete(k); r(); }));
+        let gone = false;
+        const exit = new Promise((r) => k.on('exit', () => { gone = true; kids.delete(k); r(); }));
+        // `status` on a store where the workspace is not registered yet opens (and so indexes) it itself, with no
+        // step pause: polled before `sync` registers it, it would build every index and leave `sync` nothing to do.
+        // `workspaces` never indexes: poll it until `sync` has registered the workspace; `status` only reads after that.
+        const registered = () => {
+            const r = cli('workspaces', '--json');
+            try { return JSON.parse(r.stdout).length > 0; } catch { return false; }
+        };
+        const alive = (v) => { if (gone) throw new Error('sync ended before the word index build was seen'); return v; };
+        assert.ok(await until(() => alive(registered()), 'sync registers the workspace', 120000));
         // the word index's build is running (built after the symbol index)
         const live = (s) => s && s.files && s.files.status === 'building' && !s.files.reason;
-        assert.ok(await until(() => live(fts()), 'the build runs', 120000));
+        assert.ok(await until(() => alive(live(fts())), 'the build runs', 120000));
         k.kill('SIGKILL');
         await exit;
         const after = fts();

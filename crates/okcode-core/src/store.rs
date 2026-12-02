@@ -964,6 +964,8 @@ pub struct Store {
     prefetch: Mutex<Option<Prefetch>>,
     /// okdb filters range reads by text (`range_match_supported`)
     range_match: bool,
+    /// `symbols_matching`'s last scan: (okdb filtered it by text, rows okdb sent) — what `symbolStream` reports (tests)
+    last_stream: Mutex<(bool, u64)>,
 }
 
 /// `symbols_matching` running ahead: what it was asked as, the writes begun (= finished) when it started, its thread.
@@ -1056,6 +1058,14 @@ fn range_match_supported(db: &Arc<DbHost>) -> bool {
     }
     let info = db.call("bridge", None, "info", vec![]).ok();
     info.as_ref().and_then(|v| v.get("features")).and_then(Value::as_array).is_some_and(|f| f.iter().any(|x| x.as_str() == Some("rangeMatch")))
+}
+
+/// Is `text` (lowercased) one okdb's range `match` may filter on? Only a non-empty ASCII one: okdb lowercases the stored text
+/// with its own build's Unicode tables, okcode the query with its own; for an ASCII query the two cannot disagree (the only
+/// characters that lowercase into ASCII are ASCII, U+212A KELVIN SIGN and U+0130), so okdb never drops a row okcode keeps. A
+/// query with any other character is matched here on every row.
+pub(crate) fn okdb_filters(text: &str) -> bool {
+    !text.is_empty() && text.is_ascii()
 }
 
 /// None = this okdb has no `capabilities()` (or it threw): probe as before.
@@ -1557,6 +1567,7 @@ impl Store {
             ids_loading: Mutex::new(()),
             prefetch: Mutex::new(None),
             range_match,
+            last_stream: Mutex::new((false, 0)),
         };
         for p in &opts.profiles {
             store.ensure_profile(p)?;
@@ -3115,8 +3126,9 @@ impl Store {
     /// then an okdb that can (`range_match`) sends only those rows; `keep` still decides every row it sends.
     pub fn symbols_matching(&self, keep: &(dyn Fn(&str, &str, &str, &str) -> bool + Sync), text: Option<&str>) -> Result<Vec<Value>> {
         let bad = |e: String| Error::msg(format!("okdb reply: {e}"));
-        let filter = text.filter(|t| self.range_match && !t.is_empty()).map(|t| json!({ "fields": ["name", "path", "doc"], "contains": t, "ignoreCase": true }));
-        let parts = self.scan_rows_raw_par_where(SYMBOLS, filter.as_ref(), &Vec::new, &|out: &mut Vec<Value>, _, p| {
+        let filter = text.filter(|t| self.range_match && okdb_filters(t)).map(|t| json!({ "fields": ["name", "path", "doc"], "contains": t, "ignoreCase": true }));
+        let parts = self.scan_rows_raw_par_where(SYMBOLS, filter.as_ref(), &|| (Vec::new(), 0u64), &|(out, sent): &mut (Vec<Value>, u64), _, p| {
+            *sent += 1;
             let start = p.pos();
             let Some(n) = p.map_len().map_err(bad)? else { return Ok(()) };
             let (mut name, mut path, mut doc, mut kind) = (None, None, None, None);
@@ -3156,11 +3168,14 @@ impl Store {
         })?;
         let mut out: Vec<Value> = Vec::new();
         let in_place = parts.is_some();
-        for part in parts.into_iter().flatten() {
+        let mut sent = 0;
+        for (part, n) in parts.into_iter().flatten() {
             out.extend(part);
+            sent += n;
         }
         if !in_place {
             self.scan_rows(SYMBOLS, |_, v| {
+                sent += 1;
                 let g = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
                 if keep(&g("name"), &g("path"), &g("doc"), &g("kind")) {
                     if let Some(v) = self.dec_row(v.clone()) {
@@ -3169,6 +3184,7 @@ impl Store {
                 }
             })?;
         }
+        *self.last_stream.lock().unwrap_or_else(|e| e.into_inner()) = (filter.is_some(), sent);
         Ok(out)
     }
 
@@ -4586,6 +4602,12 @@ impl Store {
             }
             "contentCandidates" => Ok(self.content_candidates_ordered(a(0).as_str().unwrap_or(""))?.map_or(Value::Null, |s| json!(s))),
             "hasProfiles" => Ok(json!(self.has_profiles())),
+            // the last streamed symbol scan (find on a store whose symbol table is not in memory): did okdb filter it by text,
+            // how many rows did okdb send, can this okdb filter at all
+            "symbolStream" => {
+                let (filtered, rows) = *self.last_stream.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(json!({ "rangeMatch": self.range_match, "filtered": filtered, "rows": rows }))
+            }
             "addProfile" => self.add_profile(a(0).clone()),
             "profiles" => Ok(Value::Array(self.profiles()?)),
             "settle" => self.settle(a(0).get("profile").and_then(Value::as_str).filter(|p| !p.is_empty())),

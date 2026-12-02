@@ -19,7 +19,7 @@ Agentless workspace tools for code: **find, read and edit code by name** in loca
 - `@kedem/okdb` ^3.4.1 (a normal dependency; npm dedupes it with your own; a later 3.4.x such as the upcoming 3.4.2 is
   faster, nothing requires it). `find` on a large repository is several times faster with an okdb that filters range
   reads by text (the range `match` option, listed as `rangeMatch` in the C bridge's `features`; the okdb release after
-  3.4.1 that ships it): okdb then sends only the symbols that contain the query. With an older okdb, `find` reads every
+  3.4.1 that ships it): okdb then sends only the symbols that contain the query (for a query in ASCII; any other query is matched by okcode on every symbol). With an older okdb, `find` reads every
   symbol as before; the answers are the same either way. A host that passes its own `db` must pass an
   okdb **v3** instance; a v2 `db` is refused (`OKCODE_OKDB_V3_REQUIRED`) — v2 hosts stay on okcode 0.2.
 - linux-x64 with glibc 2.28+ (Debian 11+, Ubuntu 20.04+, RHEL 8+), the one platform 2.0.0 bundles a native addon for.

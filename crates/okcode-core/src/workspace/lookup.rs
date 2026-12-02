@@ -1984,4 +1984,64 @@ mod tests {
         }
         assert!(super::contains_ci("TextModel", "textmodel") && super::contains_ci("aTEXTb", "text") && !super::contains_ci("tex", "text"));
     }
+
+    /// okdb's range `match {fields: [name, path, doc], contains: q, ignoreCase: true}` as its docs define it (TextMatch: the needle
+    /// and each field lowercased with `str::to_lowercase`, a substring test; a missing / non-string field never matches — okcode
+    /// reads those as "", which contains no non-empty needle).
+    fn okdb_text_match(q: &str, name: &str, path: &str, doc: &str) -> bool {
+        let n = q.to_lowercase();
+        [name, path, doc].iter().any(|f| f.to_lowercase().contains(&n))
+    }
+
+    /// The text part of `stream_filter` is okdb's `match`: a row okcode keeps is a row okdb sends (and the reverse), over random
+    /// Unicode text, so passing the filter to okdb can only drop rows okcode would drop.
+    #[test]
+    fn stream_filter_is_okdbs_text_match() {
+        let pool: Vec<char> = "aAzZkK iI._-0ßẞσςΣ\u{212a}\u{130}\u{131}\u{307}éÉöÖΟΔαΑ\u{1e9e}ǅǄﬀ\u{10400}\u{10428}😀\u{0}".chars().collect();
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        let mut word = |next: &mut dyn FnMut(usize) -> usize, len: usize| -> String {
+            (0..next(len)).map(|_| if next(8) == 0 { char::from_u32(next(0x3_0000) as u32).unwrap_or('x') } else { pool[next(pool.len())] }).collect()
+        };
+        let (mut kept, mut ascii_q) = (0, 0);
+        for i in 0..300_000 {
+            let name = word(&mut next, 8);
+            let path = if i % 4 == 0 { String::new() } else { format!("{}.{name}", word(&mut next, 5)) };
+            let doc = if i % 3 == 0 { String::new() } else { word(&mut next, 14) };
+            // the query: a piece of a field (so hits are common) or random, lowercased as find does
+            let src = [&name, &path, &doc][next(3)];
+            let ch: Vec<char> = src.chars().collect();
+            let q = if !ch.is_empty() && next(3) != 0 {
+                let a = next(ch.len());
+                let b = a + 1 + next(ch.len() - a);
+                ch[a..b].iter().collect::<String>()
+            } else {
+                word(&mut next, 3)
+            }
+            .to_lowercase();
+            if q.is_empty() {
+                continue;
+            }
+            let ours = super::stream_filter(q.clone(), None)(&name, &path, &doc, "function");
+            assert_eq!(ours, okdb_text_match(&q, &name, &path, &doc), "q {q:?} name {name:?} path {path:?} doc {doc:?}");
+            kept += ours as usize;
+            ascii_q += q.is_ascii() as usize;
+        }
+        assert!(kept > 50_000 && ascii_q > 10_000, "{kept} {ascii_q}");
+        // the kind is okcode's own test, after okdb's
+        assert!(!super::stream_filter("model".into(), Some("class".into()))("TextModel", "", "", "function"));
+    }
+
+    /// okdb filters only on an ASCII query; anything else is matched by okcode on every row.
+    #[test]
+    fn only_ascii_queries_go_to_okdb() {
+        use crate::store::okdb_filters;
+        assert!(okdb_filters("textmodel") && okdb_filters("returns the") && okdb_filters("k"));
+        assert!(!okdb_filters("") && !okdb_filters("straße") && !okdb_filters("οδος") && !okdb_filters("i\u{307}"));
+    }
 }

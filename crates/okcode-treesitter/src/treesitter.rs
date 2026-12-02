@@ -1150,13 +1150,30 @@ fn build_imports(src: &Src, matches: Vec<ImportCaps>) -> Vec<(usize, Value)> {
 }
 
 /// Everything read from one parse: (symbols, imports, references).
-fn read_tree(id: &str, cfg: &Cfg, src: &Src, root: Node, g: &Grammar) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>), String> {
+fn read_tree(id: &str, path: &str, cfg: &Cfg, src: &Src, root: Node, g: &Grammar) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>), String> {
     // Python, PHP, TypeScript/TSX: both queries (and the scope pass) from one walk over one arena (pytags.rs,
-    // phptags.rs, tstags.rs); the other languages run the queries.
-    let arena = (matches!(id, "python" | "php" | "typescript") && !by_queries()).then(|| Arena::new(root));
+    // phptags.rs, tstags.rs); the other languages run the queries. TypeScript can be sent back to the cursor or
+    // checked against it: `ts_walk`.
+    let walk = if id == "typescript" { ts_walk() } else { TsWalk::Direct };
+    let arena = (matches!(id, "python" | "php" | "typescript") && walk != TsWalk::Cursor && !by_queries()).then(|| Arena::new(root));
     let (tags, import_matches) = match (&arena, id) {
         (Some(a), "python") => (crate::pytags::tags(a), crate::pytags::imports(a)),
-        (Some(a), "typescript") => crate::tstags::tags_and_imports(a, src.b, g.tsx),
+        (Some(a), "typescript") => {
+            let mut direct = crate::tstags::tags_and_imports(a, src.b, g.tsx);
+            if walk == TsWalk::Verify {
+                if TS_WALK_SABOTAGE.with(|s| s.get()) {
+                    direct.0.pop();
+                }
+                let (query, split) = g.queries()?;
+                let cursor = query_both(query, *split, root, src.b);
+                if show_matches(&direct.0, &direct.1) != show_matches(&cursor.0, &cursor.1) {
+                    TS_WALK_MISMATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!("okcode: OKCODE_TS_WALK=verify: the TypeScript walk (tstags.rs) differs from the query cursor in {path}; the cursor's result is used");
+                    direct = cursor;
+                }
+            }
+            direct
+        }
         (Some(a), _) => (crate::phptags::tags(a, src.b), crate::phptags::imports(a)),
         (None, _) => {
             let (query, split) = g.queries()?;
@@ -1220,6 +1237,64 @@ fn by_queries() -> bool {
     BY_QUERIES.with(|q| q.get())
 }
 
+/// How TypeScript/TSX files are read. `OKCODE_TS_WALK` (read once per process) is a diagnostic switch, not a user
+/// setting: unset (or anything else) = tstags.rs's direct walk; `cursor` = the query cursor, as before tstags.rs (a
+/// way out should the walk ever be found to differ: the analyzer version is the same either way, so rows already
+/// stored are not re-analysed by it); `verify` = both on every file: a difference is reported on stderr with the file's path,
+/// and the cursor's result is used. Unset costs one `OnceLock` read per file.
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TsWalk {
+    Direct,
+    Cursor,
+    Verify,
+}
+
+static TS_WALK_MISMATCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    /// tests: a mode in place of the environment's
+    static TS_WALK_OVERRIDE: std::cell::Cell<Option<TsWalk>> = const { std::cell::Cell::new(None) };
+    /// tests: `verify` drops the walk's last tags match, to see a difference reported
+    static TS_WALK_SABOTAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[doc(hidden)]
+pub fn ts_walk() -> TsWalk {
+    static ENV: OnceLock<TsWalk> = OnceLock::new();
+    TS_WALK_OVERRIDE.with(|o| o.get()).unwrap_or_else(|| {
+        *ENV.get_or_init(|| match std::env::var("OKCODE_TS_WALK").as_deref() {
+            Ok("cursor") => TsWalk::Cursor,
+            Ok("verify") => TsWalk::Verify,
+            _ => TsWalk::Direct,
+        })
+    })
+}
+
+/// Tests: this thread's TypeScript mode (None: the environment's), and whether `verify` sabotages the walk.
+#[doc(hidden)]
+pub fn set_ts_walk(mode: Option<TsWalk>, sabotage: bool) {
+    TS_WALK_OVERRIDE.with(|o| o.set(mode));
+    TS_WALK_SABOTAGE.with(|s| s.set(sabotage));
+}
+
+/// How many files `verify` found different, in this process.
+#[doc(hidden)]
+pub fn ts_walk_mismatches() -> usize {
+    TS_WALK_MISMATCHES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// tags and imports matches as text (node ranges, kinds, roles): what `verify` and tests/tstags.rs compare.
+fn show_matches(tags: &[TagCaps], imports: &[ImportCaps]) -> (Vec<String>, Vec<String>) {
+    let r = |n: &Node| format!("{}-{}", n.start_byte(), n.end_byte());
+    let o = |n: &Option<Node>| n.as_ref().map_or("-".into(), r);
+    let k = |x: &Option<(&str, Node)>| x.as_ref().map_or("-".into(), |(k, n)| format!("{k}@{}", r(n)));
+    let t = tags.iter().map(|m| {
+        format!("def={} rf={} name={} recv={} of={} parent={} docs={:?}", k(&m.def), k(&m.rf), o(&m.name), o(&m.recv), o(&m.of), o(&m.parent), m.docs.iter().map(r).collect::<Vec<_>>())
+    });
+    let i = imports.iter().map(|m| format!("{}@{} source={} local={} imported={}", m.stmt.1, r(&m.stmt.0), o(&m.source), o(&m.local), o(&m.imported)));
+    (t.collect(), i.collect())
+}
+
 /// `extract_for` with every language read by the query cursors, Python, PHP and TypeScript too instead of
 /// pytags.rs, phptags.rs and tstags.rs: what tests/{pytags,phptags,tstags}.rs hold the two to.
 #[doc(hidden)]
@@ -1237,24 +1312,14 @@ pub fn ts_matches(path: &str, text: &str, direct: bool) -> Result<(Vec<String>, 
     let g = grammar_for("typescript", path)?;
     let tree = g.parser.borrow_mut().parse(text, None).ok_or("tree-sitter parse failed")?;
     let root = tree.root_node();
-    let r = |n: &Node| format!("{}-{}", n.start_byte(), n.end_byte());
-    let o = |n: &Option<Node>| n.as_ref().map_or("-".into(), r);
-    let show = |tags: Vec<TagCaps>, imports: Vec<ImportCaps>| {
-        let t = tags.iter().map(|m| {
-            let k = |x: &Option<(&str, Node)>| x.as_ref().map_or("-".into(), |(k, n)| format!("{k}@{}", r(n)));
-            format!("def={} rf={} name={} recv={} of={} parent={} docs={:?}", k(&m.def), k(&m.rf), o(&m.name), o(&m.recv), o(&m.of), o(&m.parent), m.docs.iter().map(r).collect::<Vec<_>>())
-        });
-        let i = imports.iter().map(|m| format!("{}@{} source={} local={} imported={}", m.stmt.1, r(&m.stmt.0), o(&m.source), o(&m.local), o(&m.imported)));
-        (t.collect(), i.collect())
-    };
     if direct {
         let a = Arena::new(root);
         let (t, i) = crate::tstags::tags_and_imports(&a, text.as_bytes(), g.tsx);
-        Ok(show(t, i))
+        Ok(show_matches(&t, &i))
     } else {
         let (query, split) = g.queries()?;
         let (t, i) = query_both(query, *split, root, text.as_bytes());
-        Ok(show(t, i))
+        Ok(show_matches(&t, &i))
     }
 }
 
@@ -1265,7 +1330,7 @@ pub fn extract_for(id: &str, path: &str, text: &str) -> Result<Value, String> {
     let tree = g.parser.borrow_mut().parse(text, None).ok_or("tree-sitter parse failed")?;
     let src = Src::new(text);
     let root = tree.root_node();
-    let (symbols, imports, references) = read_tree(id, cfg, &src, root, &g)?;
+    let (symbols, imports, references) = read_tree(id, path, cfg, &src, root, &g)?;
     let exports: Vec<Value> = symbols.iter().filter(|s| s.get("exported").is_some() && s.get("parent").is_none()).map(|s| s["name"].clone()).collect();
     // (built by hand: `json!` would serialize a copy of each list)
     let mut out = Map::with_capacity(6);
@@ -1347,7 +1412,7 @@ pub fn extract_jsx_fallback(text: &str) -> Result<Value, String> {
     let src = Src::new(text);
     let root = tree.root_node();
     let has_errors = !collect_syntax_errors(root).is_empty();
-    let (symbols, imports, references) = read_tree("typescript", cfg, &src, root, &g)?;
+    let (symbols, imports, references) = read_tree("typescript", "(JSX fallback)", cfg, &src, root, &g)?;
     let exports: Vec<Value> = symbols.iter().filter(|s| s.get("exported").is_some() && s.get("parent").is_none()).map(|s| s["name"].clone()).collect();
     Ok(json!({
         "symbols": symbols, "imports": imports, "exports": exports, "references": references,

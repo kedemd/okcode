@@ -530,6 +530,13 @@ impl<'a> Pull<'a> {
     }
     /// A string (consumed), or None (nothing consumed) if the next value is not a string.
     pub fn str(&mut self) -> Result<Option<std::borrow::Cow<'a, str>>, String> {
+        Ok(self.str_bytes()?.map(|b| match std::str::from_utf8(b) {
+            Ok(s) => std::borrow::Cow::Borrowed(s),
+            Err(_) => String::from_utf8_lossy(b),
+        }))
+    }
+    /// A string's bytes, not decoded (consumed), or None (nothing consumed) if the next value is not a string.
+    fn str_bytes(&mut self) -> Result<Option<&'a [u8]>, String> {
         let t = self.peek()?;
         let n = match t {
             0xa0..=0xbf => {
@@ -556,7 +563,7 @@ impl<'a> Pull<'a> {
             return Err("msgpack: truncated".into());
         }
         self.rd.i += n;
-        Ok(Some(String::from_utf8_lossy(&b[start..start + n])))
+        Ok(Some(&b[start..start + n]))
     }
     /// The next value, decoded (None = undefined).
     pub fn value(&mut self) -> Result<Option<Value>, String> {
@@ -576,7 +583,8 @@ impl<'a> Pull<'a> {
             }
             return Ok(());
         }
-        if self.str()?.is_some() {
+        // (a string stepped over is not decoded)
+        if self.str_bytes()?.is_some() {
             return Ok(());
         }
         let t = self.rd.u8()?;

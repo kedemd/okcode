@@ -1714,14 +1714,47 @@ impl Store {
         if self.ids.read().map_or(true, |g| g.loaded) {
             return;
         }
-        let mut pairs: Vec<(String, u64)> = Vec::new();
-        let _ = self.scan_rows(FILEIDS, |rel, v| {
-            if let Some(id) = v.get("id").and_then(Value::as_u64) {
-                pairs.push((rel, id));
+        // read in place (in key-ordered ranges on threads of their own); the ordinary way when this okdb cannot
+        let raw = self.scan_rows_raw_par(FILEIDS, &Vec::new, &|out: &mut Vec<(String, u64)>, rel, p| {
+            let bad = |e: String| Error::msg(format!("okdb reply: {e}"));
+            let Some(n) = p.map_len().map_err(bad)? else { return Ok(()) };
+            let mut id = None;
+            for _ in 0..n {
+                match p.str().map_err(bad)? {
+                    // (a repeated key: the last one, as a decoded map keeps it; undefined is no entry at all)
+                    Some(k) if k == "id" => {
+                        if let Some(v) = p.value().map_err(bad)? {
+                            id = v.as_u64();
+                        }
+                    }
+                    Some(_) => p.skip().map_err(bad)?,
+                    None => {
+                        p.skip().map_err(bad)?;
+                        p.skip().map_err(bad)?;
+                    }
+                }
             }
+            if let Some(id) = id {
+                out.push((rel.to_string(), id));
+            }
+            Ok(())
         });
+        let pairs: Vec<(String, u64)> = match raw {
+            Ok(Some(parts)) => parts.into_iter().flatten().collect(),
+            _ => {
+                let mut pairs = Vec::new();
+                let _ = self.scan_rows(FILEIDS, |rel, v| {
+                    if let Some(id) = v.get("id").and_then(Value::as_u64) {
+                        pairs.push((rel, id));
+                    }
+                });
+                pairs
+            }
+        };
         if let Ok(mut g) = self.ids.write() {
             if !g.loaded {
+                g.by_id.reserve(pairs.len());
+                g.by_rel.reserve(pairs.len());
                 for (rel, id) in pairs {
                     g.by_id.insert(id, Arc::from(rel.as_str()));
                     g.by_rel.insert(rel, id);
@@ -2365,12 +2398,28 @@ impl Store {
     pub fn load(&self) -> Result<Loaded> {
         let bad = |e: String| Error::msg(format!("okdb reply: {e}"));
         let mut files: IndexMap<String, FileRecord> = IndexMap::new();
-        let parts = self.scan_rows_raw_par(FILES, &Vec::new, &|out: &mut Vec<(String, FileRecord)>, rel, p| {
-            if let Some(rec) = Self::file_from_pull(rel, p).map_err(bad)? {
-                out.push((rel.to_string(), rec));
-            }
-            Ok(())
-        })?;
+        let scan_files = || {
+            self.scan_rows_raw_par(FILES, &Vec::new, &|out: &mut Vec<(String, FileRecord)>, rel, p| {
+                if let Some(rec) = Self::file_from_pull(rel, p).map_err(bad)? {
+                    out.push((rel.to_string(), rec));
+                }
+                Ok(())
+            })
+        };
+        // The id map (read only: load runs while the JS thread waits, so it never writes), read alongside the file
+        // rows — except on the host's JS thread, whose reads may need that very thread: there, after them.
+        let parts = if self.db.on_js_thread() {
+            scan_files()
+        } else {
+            std::thread::scope(|s| {
+                let ids = std::thread::Builder::new().name("okcode-ids".into()).spawn_scoped(s, || self.ids_ensure());
+                let parts = scan_files();
+                if let Ok(h) = ids {
+                    let _ = h.join();
+                }
+                parts
+            })
+        }?;
         let in_place = parts.is_some();
         for part in parts.into_iter().flatten() {
             files.extend(part);
@@ -2387,8 +2436,9 @@ impl Store {
             r.syms_pending = true;
             r.deps_pending = true;
         }
-        // The id map (read only: load runs while the JS thread waits, so it never writes).
+        crate::trace_mark("load: files");
         self.ids_ensure();
+        crate::trace_mark("load: ids");
         Ok(Loaded { files, packages: self.load_packages()?.into_iter().map(|(_, p)| p).collect() })
     }
 

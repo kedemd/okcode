@@ -296,13 +296,37 @@ fn reason(msg: &str) -> String {
 pub struct JsRe {
     slow: Regex,
     fast: Option<regex::Regex>,
+    /// `fast` over a whole text, `^`/`$` at line ends (`(?mR)`): finds the lines that may match without a call per
+    /// line. None = not usable for this pattern (see `whole_text`). Compiled on first use.
+    whole: std::sync::OnceLock<Option<regex::Regex>>,
+    /// the source of `fast` (for `whole`), and whether the pattern names inline flags
+    fast_src: String,
     /// ignore-case with \b/\B: under (?i) the old `[0-9A-Za-z_]` lookaround class also matches
     /// U+017F ſ and U+212A K (simple case folding), which `(?-u:\b)` does not — lines containing
     /// either go to `slow`.
     fold_hazard: bool,
 }
 
+/// The source `whole` is compiled from, or "" when the pattern names inline flags (a `(?-m)` of its own could
+/// undo the line mode).
+fn whole_src(src: &str, fast_src: &str) -> String {
+    if src.contains("(?") {
+        String::new()
+    } else {
+        format!("(?mR){fast_src}")
+    }
+}
+
 impl JsRe {
+    /// The whole-text form of `fast` for `text`, where it finds every line `fast` matches on its own: not when `fast`
+    /// is missing, not for a text holding a line that goes to `slow` (the fold hazard).
+    fn whole_text(&self, text: &str) -> Option<&regex::Regex> {
+        if self.fast.is_none() || self.fast_src.is_empty() || (self.fold_hazard && self.pick_fast(text).is_none()) {
+            return None;
+        }
+        self.whole.get_or_init(|| regex::Regex::new(&self.fast_src).ok()).as_ref()
+    }
+
     #[inline]
     fn pick_fast(&self, s: &str) -> Option<&regex::Regex> {
         let f = self.fast.as_ref()?;
@@ -346,11 +370,12 @@ fn compile_js(src: &str, ignore_case: bool) -> Result<JsRe, String> {
         return Err(m.into());
     }
     let slow = Regex::new(&translate(src, ignore_case)).map_err(|e| reason(&e.to_string()))?;
-    let fast = regex::Regex::new(&translate_with(src, ignore_case, true)).ok();
     // supersets: "has \b/\B outside a class", and "folds" = the flag or any inline `(?` group
     // naming flags with i (`(?i)`, `(?i:`, `(?-i)`…); a false positive only costs a scan
     let folds = regex_folds(src, ignore_case);
-    Ok(JsRe { slow, fast, fold_hazard: folds && (src.contains("\\b") || src.contains("\\B")) })
+    let fast_src = translate_with(src, ignore_case, true);
+    let fast = regex::Regex::new(&fast_src).ok();
+    Ok(JsRe { slow, fast, fold_hazard: folds && (src.contains("\\b") || src.contains("\\B")), whole: Default::default(), fast_src: whole_src(src, &fast_src) })
 }
 
 /// The JS regex `src` matches case-insensitively somewhere (Unicode simple case folding: `s` ~ U+017F,
@@ -645,7 +670,7 @@ fn build(literal: Option<String>, ignore_case: bool, p: &str) -> Result<Matcher,
         Some(l) => {
             let src = format!("{}{}", if ignore_case { "(?i)" } else { "" }, escape_literal(l));
             let slow = Regex::new(&src).map_err(|e| e.to_string())?;
-            JsRe { slow, fast: regex::Regex::new(&src).ok(), fold_hazard: false }
+            JsRe { slow, fast: regex::Regex::new(&src).ok(), fold_hazard: false, whole: Default::default(), fast_src: whole_src(l, &src) }
         }
         None => compile_js(p, ignore_case).map_err(|e| {
             format!("invalid regular expression: Invalid regular expression: /{p}/{}: {e}", if ignore_case { "i" } else { "" })
@@ -808,8 +833,53 @@ fn match_text_buffer(text: &str, matcher: &Matcher, o: &MatchOpts) -> Option<(Ve
     Some((out, count))
 }
 
-/// The line-by-line matcher (any pattern).
+/// The line-by-line matcher (any pattern). Where the pattern allows (`JsRe::whole_text`) only the lines a search of
+/// the whole text points at are tested, each by the same line matcher; same output.
 pub fn match_text_lines(text: &str, matcher: &Matcher, o: &MatchOpts) -> (Vec<Match>, usize) {
+    let mut out = vec![];
+    let mut count = 0usize;
+    let mut lines: Option<Vec<&str>> = None;
+    each_candidate_line(text, matcher, |i, line| {
+        let col = matcher.test(line);
+        if col < 0 {
+            return;
+        }
+        let n = count;
+        count += 1;
+        if n < o.skip || out.len() >= o.max_per_file {
+            return;
+        }
+        let (b, a) = if o.before == 0 && o.after == 0 {
+            (vec![], vec![])
+        } else {
+            let lines = lines.get_or_insert_with(|| split_lines(text));
+            let b = (i.saturating_sub(o.before)..i).map(|j| clip(strip(lines[j]), 0)).collect();
+            let hi = (lines.len() - 1).min(i.saturating_add(o.after));
+            let a = (i + 1..=hi).map(|j| clip(strip(lines[j]), 0)).collect();
+            (b, a)
+        };
+        out.push(Match { line: i + 1, col: col as usize + 1, text: clip(line, col as usize), before: b, after: a, n });
+    });
+    (out, count)
+}
+
+/// Every line of `text` that may match, in order, as (0-based line number, the line without its '\r'): all of them,
+/// or where the pattern allows (`JsRe::whole_text`) only those a search of the whole text points at.
+fn each_candidate_line<'a>(text: &'a str, matcher: &Matcher, f: impl FnMut(usize, &'a str)) {
+    match matcher.re.whole_text(text) {
+        Some(whole) => whole_text_lines(text, whole, f),
+        None => {
+            let mut f = f;
+            for (i, l) in split_lines(text).into_iter().enumerate() {
+                f(i, strip(l));
+            }
+        }
+    }
+}
+
+/// The reference for `match_text_lines`: every line tested (tests).
+#[cfg(test)]
+fn match_each_line(text: &str, matcher: &Matcher, o: &MatchOpts) -> (Vec<Match>, usize) {
     let lines = split_lines(text);
     let mut out = vec![];
     let mut count = 0;
@@ -832,6 +902,31 @@ pub fn match_text_lines(text: &str, matcher: &Matcher, o: &MatchOpts) -> (Vec<Ma
     (out, count)
 }
 
+/// The lines a search of the whole text points at. The search (`^`/`$` at `\n`, `\r`) finds a match starting in
+/// every line the line matcher matches (a line is the same text between the same kind of edges: `\n` or a `\r\n`
+/// cut off, never part of the line), and maybe in lines it does not (a match across lines, a `^` after a lone
+/// `\r`): the caller tests each line it is given, which decides. Lines before the next match start hold no match,
+/// so nothing is skipped; after a line the search goes on at the next one.
+fn whole_text_lines<'a>(text: &'a str, whole: &regex::Regex, mut f: impl FnMut(usize, &'a str)) {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize; // always a line start
+    let mut line_no = 0usize; // of the line starting at `counted_to`
+    let mut counted_to = 0usize;
+    while pos <= bytes.len() {
+        let Some(m) = whole.find_at(text, pos) else { break };
+        let s = m.start();
+        if s == bytes.len() && bytes.last() == Some(&b'\n') {
+            break; // split_lines drops the empty piece after a final '\n'
+        }
+        let ls = memchr::memrchr(b'\n', &bytes[pos..s]).map_or(pos, |i| pos + i + 1);
+        let le = memchr::memchr(b'\n', &bytes[s..]).map_or(bytes.len(), |i| s + i);
+        line_no += memchr::memchr_iter(b'\n', &bytes[counted_to..ls]).count();
+        counted_to = ls;
+        pos = le + 1;
+        f(line_no, strip(&text[ls..le]));
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Tally {
     pub count: usize,
@@ -843,6 +938,41 @@ pub struct Tally {
 
 /// rg -o | sort | uniq -c over one text; returns the number of matching lines.
 pub fn tally_text(text: &str, matcher: &Matcher, tally: &mut Vec<(String, Tally)>, file: Option<&str>) -> usize {
+    let mut index: HashMap<String, usize> = tally.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)).collect();
+    let mut count = 0;
+    each_candidate_line(text, matcher, |_, raw| {
+        if matcher.test(raw) < 0 {
+            return;
+        }
+        let found = matcher.all(raw);
+        if found.is_empty() {
+            return;
+        }
+        count += 1;
+        let mut seen: Vec<&str> = vec![];
+        for m in &found {
+            let idx = *index.entry(m.clone()).or_insert_with(|| {
+                tally.push((m.clone(), Tally { first: file.map(str::to_string), ..Default::default() }));
+                tally.len() - 1
+            });
+            let t = &mut tally[idx].1;
+            t.count += 1;
+            if !seen.contains(&m.as_str()) {
+                seen.push(m);
+                t.lines += 1;
+            }
+            if t.last_file.as_deref() != file {
+                t.last_file = file.map(str::to_string);
+                t.files += 1;
+            }
+        }
+    });
+    count
+}
+
+/// The reference for `tally_text`: every line tested (tests).
+#[cfg(test)]
+fn tally_each_line(text: &str, matcher: &Matcher, tally: &mut Vec<(String, Tally)>, file: Option<&str>) -> usize {
     let mut index: HashMap<String, usize> = tally.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)).collect();
     let mut count = 0;
     for raw in split_lines(text) {
@@ -1199,6 +1329,57 @@ mod fast_path_tests {
         assert_eq!(compile_js("(?i)\\b", false).unwrap().find(">ſ\u{feff}ß_").map(|m| m.0), Some(1));
         assert_eq!(compile_js("(?i:a\\b)", false).unwrap().find("a\u{212A}"), None);
         assert_eq!(regex::Regex::new(&translate_with("a\\b", true, true)).unwrap().find("a\u{212A}").map(|m| m.start()), Some(0));
+    }
+
+    type Flat = (Vec<(usize, usize, String, Vec<String>, Vec<String>, usize)>, usize);
+    fn flat(r: (Vec<Match>, usize)) -> Flat {
+        (r.0.into_iter().map(|m| (m.line, m.col, m.text, m.before, m.after, m.n)).collect(), r.1)
+    }
+
+    /// The whole-text search finds exactly the lines the line-by-line matcher does (texts with `\n` / `\r\n` / lone
+    /// `\r`, empty lines, with and without a final newline; context, skip and caps).
+    #[test]
+    fn fuzz_whole_text_equals_each_line() {
+        let mut r = Rng(0x2545_F491_4F6C_DD1D);
+        let (mut used, mut total) = (0, 0);
+        let extra = ["^", "$", "^$", "\\s*$", "^\\s", "[^a]", "\\n", "\\r", "[\\s\\S]", "a|^", "$|b", ".*", "x*", "\\b$", "^\\B"];
+        for round in 0..6000 {
+            let k = 1 + r.next() % 5;
+            let mut pat: String = (0..k).map(|_| *r.pick(TOKENS)).collect();
+            if round % 3 == 0 {
+                pat.push_str(r.pick(&extra));
+            }
+            let n = (r.next() % 7) as usize;
+            let mut text = String::new();
+            for (i, l) in lines(&mut r, n).into_iter().enumerate() {
+                if i > 0 {
+                    text.push_str(*r.pick(&["\n", "\n", "\r\n", "\n\n"]));
+                }
+                text.push_str(&l);
+            }
+            if r.next() % 2 == 0 {
+                text.push_str(*r.pick(&["\n", "\r\n", "\n\n"]));
+            }
+            let o = MatchOpts { before: (r.next() % 3) as usize, after: (r.next() % 3) as usize, skip: (r.next() % 3) as usize, max_per_file: [0, 1, 2, usize::MAX][(r.next() % 4) as usize] };
+            for ic in [false, true] {
+                let Ok(m) = compile_matcher(&pat, true, &CaseMode::Sensitive(!ic)) else { continue };
+                total += 1;
+                if m.re.whole_text(&text).is_none() {
+                    continue;
+                }
+                used += 1;
+                assert_eq!(flat(match_text_lines(&text, &m, &o)), flat(match_each_line(&text, &m, &o)), "pattern {pat:?} ic={ic} text {text:?}");
+                let (mut a, mut b) = (vec![], vec![]);
+                let (na, nb) = (tally_text(&text, &m, &mut a, Some("f")), tally_each_line(&text, &m, &mut b, Some("f")));
+                assert_eq!((na, format!("{a:?}")), (nb, format!("{b:?}")), "tally {pat:?} ic={ic} text {text:?}");
+            }
+        }
+        for (pat, text) in [("^$", "a\n\nb\n"), ("^$", "\n"), ("^$", ""), ("$", "a\r\nb"), ("^b", "a\rb\n"), ("a$", "a\r\n"), ("\\s*$", "x \n\n"), ("\\n", "a\nb")] {
+            let m = compile_matcher(pat, true, &CaseMode::Sensitive(true)).unwrap();
+            let o = MatchOpts::default();
+            assert_eq!(flat(match_text_lines(text, &m, &o)), flat(match_each_line(text, &m, &o)), "{pat:?} {text:?}");
+        }
+        assert!(total > 3000 && used > total / 3, "used {used} of {total}");
     }
 
     #[test]

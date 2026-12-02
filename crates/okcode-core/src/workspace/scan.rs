@@ -141,6 +141,36 @@ impl Gitignore {
     }
 }
 
+/// What analyzer versions are cached by: the part of the basename from its first dot, lowercased (None: no dot).
+fn version_shape(path: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    let shape = &base[base.find('.')?..];
+    Some(if shape.bytes().any(|b| b.is_ascii_uppercase()) { shape.to_ascii_lowercase().into() } else { shape.into() })
+}
+
+/// The analyser versions a walk's rows need (`Workspace::versions_of`): by shape, and by path for names without one.
+#[derive(Default)]
+struct Versions {
+    shapes: HashMap<String, Option<String>>,
+    names: HashMap<String, Option<String>>,
+}
+
+impl Versions {
+    fn of(&self, path: &str) -> Option<&str> {
+        match version_shape(path) {
+            Some(k) => self.shapes.get(&*k),
+            None => self.names.get(path),
+        }
+        .and_then(|v| v.as_deref())
+    }
+
+    /// A row whose (size, mtime) did not move still goes again when the rules moved under it: textual now and not
+    /// indexed before (or the other way round), or its analyser's version is not the one its record was made with.
+    fn restale(&self, path: &str, wants_text: bool, indexed: bool, version: Option<&str>) -> bool {
+        wants_text != indexed || (wants_text && self.of(path).is_some_and(|v| !v.is_empty() && version != Some(v)))
+    }
+}
+
 // ── scan state ──────────────────────────────────────────────────────────
 
 struct Batch {
@@ -312,10 +342,7 @@ impl Workspace {
 
     /// `f(analyzer_version(path))` without a copy of the version (`f` runs under the cache's lock when it is cached).
     fn with_analyzer_version<R>(&self, path: &str, f: impl FnOnce(Option<&str>) -> R) -> R {
-        let base = path.rsplit('/').next().unwrap_or(path);
-        let Some(i) = base.find('.') else { return f(crate::host_analysis::analyzer_version_for(path).as_deref()) };
-        let shape = &base[i..];
-        let lower: std::borrow::Cow<str> = if shape.bytes().any(|b| b.is_ascii_uppercase()) { shape.to_ascii_lowercase().into() } else { shape.into() };
+        let Some(lower) = version_shape(path) else { return f(crate::host_analysis::analyzer_version_for(path).as_deref()) };
         let generation = crate::host_analysis::generation();
         {
             let c = self.scan.versions.lock().unwrap_or_else(|e| e.into_inner());
@@ -333,10 +360,27 @@ impl Workspace {
         r
     }
 
-    /// A row whose (size, mtime) did not move still goes again when the rules moved under it: textual now and not
-    /// indexed before (or the other way round), or its analyser's version is not the one its record was made with.
-    fn restale(&self, path: &str, wants_text: bool, indexed: bool, version: Option<&str>) -> bool {
-        wants_text != indexed || (wants_text && self.with_analyzer_version(path, |v| v.is_some_and(|v| !v.is_empty() && version != Some(v))))
+    /// The analyser versions of every path shape (and of every name without one) in `rows`, read here: on this
+    /// thread and holding no lock, as a host's `analyzerVersionFor` may be a round trip to the JS thread. Shapes are
+    /// cached across walks (`with_analyzer_version`); names without a dot once per walk.
+    fn versions_of(&self, rows: &[Row]) -> Versions {
+        let mut v = Versions::default();
+        for row in rows {
+            match version_shape(&row.path) {
+                Some(k) => {
+                    if !v.shapes.contains_key(&*k) {
+                        let got = self.analyzer_version(&row.path);
+                        v.shapes.insert(k.into_owned(), got);
+                    }
+                }
+                None => {
+                    if !v.names.contains_key(&row.path) {
+                        v.names.insert(row.path.clone(), crate::host_analysis::analyzer_version_for(&row.path));
+                    }
+                }
+            }
+        }
+        v
     }
 
     fn warn_into_index(&self, rel: &str, reason: &str) {
@@ -874,6 +918,8 @@ impl Workspace {
         let mut to_read: Vec<Row> = Vec::new();
         // Rows whose (size, mtime) did not move but must go again (`restale`): row, prior.hash, wants_text.
         let mut restaled: Vec<(Row, Option<String>, bool)> = Vec::new();
+        // (read before the index guard and the leaf pool: a host's analyzerVersionFor may wait on the JS thread)
+        let versions = self.versions_of(rows);
         {
             /// What a row comes to against its prior record.
             enum Class {
@@ -887,7 +933,7 @@ impl Workspace {
             let class = |row: &Row| match files.get(&row.path) {
                 Some(p) if !rewrite && !rehash && p.size == row.size && p.mtime == row.mtime => {
                     let wants_text = okcode_analysis::is_textual(&row.path, Some(row.size));
-                    Class::Untouched(self.restale(&row.path, wants_text, p.indexed, p.analyzer_version.as_deref()).then_some(wants_text))
+                    Class::Untouched(versions.restale(&row.path, wants_text, p.indexed, p.analyzer_version.as_deref()).then_some(wants_text))
                 }
                 Some(_) if !rewrite => Class::NeedHash,
                 _ if okcode_analysis::is_textual(&row.path, Some(row.size)) => Class::ToRead,

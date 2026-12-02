@@ -72,13 +72,43 @@ fn clip(msg: &str) -> String {
 }
 
 /// compileGitignore(text): the pragmatic gitignore subset (no `!`, no `**`, no classes).
+/// A compiled `.gitignore`: a path is ignored when any line's pattern matches it.
 pub struct Gitignore {
+    /// Every line's pattern as one alternation (`(?:a)|(?:b)|…`): one search per path instead of one per line.
+    any: Option<Regex>,
+    /// Or, when that alternation does not compile, each line that does, on its own.
     matchers: Vec<Regex>,
 }
 
 impl Gitignore {
     pub fn compile(text: &str) -> Gitignore {
-        let mut matchers = Vec::new();
+        let srcs = Self::sources(text);
+        // Each source starts with an anchor (`^` or `(?:^|/)`), so as a group it parses as it does alone: the alternation
+        // compiles only if every line does (a group nests one level deeper and the whole is at least as big as any line),
+        // and it matches exactly where some line matches. If it does not compile, the lines go one by one, as before.
+        if srcs.is_empty() {
+            return Gitignore { any: None, matchers: Vec::new() };
+        }
+        let mut all = String::with_capacity(srcs.iter().map(|s| s.len() + 5).sum());
+        for s in &srcs {
+            if !all.is_empty() {
+                all.push('|');
+            }
+            all.push_str("(?:");
+            all.push_str(s);
+            all.push(')');
+        }
+        if let Ok(re) = Regex::new(&all) {
+            return Gitignore { any: Some(re), matchers: Vec::new() };
+        }
+        // DELIBERATE divergence: JS `new RegExp` would throw and fail the whole scan; a pattern the
+        // engine cannot express is simply not excluded here.
+        Gitignore { any: None, matchers: srcs.iter().filter_map(|s| Regex::new(s).ok()).collect() }
+    }
+
+    /// Each pattern line as a regex source, in order.
+    fn sources(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
         for line in text.split('\n') {
             let l = line.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
             if l.is_empty() || l.starts_with('#') || l.starts_with('!') {
@@ -98,17 +128,16 @@ impl Gitignore {
                     _ => part.push(c),
                 }
             }
-            let src = if anchored { format!("^{part}(?:/|$)") } else { format!("(?:^|/){part}(?:/|$)") };
-            // DELIBERATE divergence: JS `new RegExp` would throw and fail the whole scan; a pattern the
-            // engine cannot express is simply not excluded here.
-            if let Ok(re) = Regex::new(&src) {
-                matchers.push(re);
-            }
+            out.push(if anchored { format!("^{part}(?:/|$)") } else { format!("(?:^|/){part}(?:/|$)") });
         }
-        Gitignore { matchers }
+        out
     }
+
     pub fn matches(&self, rel: &str) -> bool {
-        self.matchers.iter().any(|re| re.is_match(rel))
+        match &self.any {
+            Some(re) => re.is_match(rel),
+            None => self.matchers.iter().any(|re| re.is_match(rel)),
+        }
     }
 }
 
@@ -1503,6 +1532,46 @@ mod tests {
         assert!(!g.matches("lib/src/gen/a.ts"));
         assert!(!g.matches("keep"));
         assert!(!Gitignore::compile("").matches("a"));
+    }
+
+    /// The one alternation answers exactly what the lines one by one answer (lines that do not compile skipped).
+    #[test]
+    fn gitignore_alternation_is_the_lines() {
+        let lines = [
+            "node_modules/", "*.log", "/build", "src/gen", "!keep", "?", "/?", "??x", "a?b", "*?", "/*?/x", "**", "a/**/b", "x{2}",
+            "(", "a)b", "[ab]", "\\", "a+b", ".DS_Store", "*.min.*", "out-*/", "/.vscode-test", "foo bar", "\u{FEFF}bom", "dir/",
+            "x*y*z", "/a/b/c.d", "*.[ch]", "^a$", "a|b", "#comment", "", "   ", "\t*.tmp", "é*", "a\\b", "?*", "/?/", "*/?",
+            "a???", "*???", "/x/???", "a**?",
+        ];
+        let paths = [
+            "a", "x.log", "a/x.log", "build/o", "a/build/o", "src/gen/a.ts", "keep", "x", "ab", "aXb", "a/b", "a/x/b", "xx", "[ab]",
+            "a+b", "q/.DS_Store", "j.min.js", "out-x/y", ".vscode-test/z", "foo bar", "dir/f", "xay/z", "a/b/c.d", "m.c", "^a$", "a|b",
+            "é1/x", "a\\b", "?", "",
+        ];
+        let mut rng = 0x2545F4914F6CDD1Du64;
+        let mut next = |n: usize| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng % n as u64) as usize
+        };
+        // A line too big for the engine on its own (the escaping leaves no syntax error to make): a text with it
+        // falls back to the lines, and the others still apply.
+        let huge = "*".repeat(60_000);
+        assert!(Regex::new(&Gitignore::sources(&huge)[0]).is_err());
+        let g = Gitignore::compile(&format!("*.log\n{huge}\n/build"));
+        assert!(g.any.is_none() && g.matchers.len() == 2);
+        assert!(g.matches("a/x.log") && g.matches("build/o") && !g.matches("a/build/o"));
+        for round in 0..3000 {
+            let k = if round < lines.len() { 1 } else { 1 + next(8) };
+            let text: Vec<&str> = if round < lines.len() { vec![lines[round]] } else { (0..k).map(|_| lines[next(lines.len())]).collect() };
+            let text = text.join("\n");
+            let g = Gitignore::compile(&text);
+            let one_by_one: Vec<Regex> = Gitignore::sources(&text).iter().filter_map(|s| Regex::new(s).ok()).collect();
+            for p in paths {
+                assert_eq!(g.matches(p), one_by_one.iter().any(|r| r.is_match(p)), "{text:?} on {p:?}");
+            }
+        }
     }
 
     #[test]

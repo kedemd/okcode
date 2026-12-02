@@ -12,7 +12,7 @@ okjs analysis (okjs's own tooling in an embedded JavaScript engine), grep, and t
 only adapts it to JavaScript: it holds the host's functions (a facade's `run`, an embedder's `embed`, a logger) and
 turns results back into Maps, Buffers and Float32Arrays.
 
-- **Platform.** 1.x ships `linux-x64-gnu`: x86-64 Linux with glibc 2.28 or newer (Debian 11+, Ubuntu 20.04+, RHEL 8+).
+- **Platform.** okcode ships `linux-x64-gnu`: x86-64 Linux with glibc 2.28 or newer (Debian 11+, Ubuntu 20.04+, RHEL 8+).
   On any other platform (macOS, Windows, arm64, musl/Alpine) the `require` throws `OKCODE_UNSUPPORTED_PLATFORM`; on a
   supported platform whose binary is missing from the install it throws `OKCODE_NO_NATIVE` (reinstall). In a source
   checkout the message says how to build it: `npm run build:native`.

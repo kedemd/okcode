@@ -8,17 +8,17 @@ Agentless workspace tools for code: **find, read and edit code by name** in loca
 - **Anywhere** — okcode never opens a connection. You hand it an **access facade** (list / stat / read / commit). okcode ships a local filesystem facade and a `shell` facade that speaks bash/PowerShell over any `run(script, stdin)` — so `ssh`, `docker exec`, `kubectl exec` reach a remote workspace with **nothing installed on it** — plus two read-only ones over the host's own functions or an in-memory map.
 - **No copies** — the index (symbols, full-text postings, vectors) lives in okdb; file content is never stored. okdb reads it through the facade when indexing and when showing a result ([resolved fields](https://github.com/kedemd/okdb/blob/main/docs/resolved-fields.md)).
 
-> Status: **1.0.0**. okcode 1.0 is a native (Rust) implementation behind the same JavaScript API as 0.2; it requires
-> [`@kedem/okdb`](https://www.npmjs.com/package/@kedem/okdb) `^3` and talks to okdb through okdb's stable C bridge, sharing
-> the host's okdb instance instead of opening its own. Upgrading from 0.2: [docs/UPGRADING.md](docs/UPGRADING.md). What changed
+> Status: **2.0.0**. okcode is a native (Rust) implementation behind the JavaScript API of 0.2; it requires
+> [`@kedem/okdb`](https://www.npmjs.com/package/@kedem/okdb) `^3.4.1` and talks to okdb through okdb's stable C bridge, sharing
+> the host's okdb instance instead of opening its own. Upgrading from 1.1: [docs/UPGRADING.md](docs/UPGRADING.md). What changed
 > and by how much: [CHANGELOG.md](CHANGELOG.md).
 
 ## Requirements
 
 - Node.js ≥ 20 (for the library and npm's `okcode` command), or no Node at all for the standalone native `okcode` binary.
-- `@kedem/okdb` ^3 (a normal dependency; npm dedupes it with your own). A host that passes its own `db` must pass an
+- `@kedem/okdb` ^3.4.1 (a normal dependency; npm dedupes it with your own). A host that passes its own `db` must pass an
   okdb **v3** instance; a v2 `db` is refused (`OKCODE_OKDB_V3_REQUIRED`) — v2 hosts stay on okcode 0.2.
-- linux-x64 with glibc 2.28+ (Debian 11+, Ubuntu 20.04+, RHEL 8+), the one platform 1.0.0 bundles a native addon for.
+- linux-x64 with glibc 2.28+ (Debian 11+, Ubuntu 20.04+, RHEL 8+), the one platform 2.0.0 bundles a native addon for.
   Elsewhere `require('@kedem/okcode')` throws `OKCODE_UNSUPPORTED_PLATFORM`. See [docs/NATIVE.md](docs/NATIVE.md).
 
 ## Quick look
@@ -192,7 +192,7 @@ There is one CLI: the native binary in the package. npm's `okcode` starts it, an
 - [docs/DESIGN.md](docs/DESIGN.md) — what okcode is, its layers, storage, embedders, management surface, and the decisions behind them.
 - [docs/ACCESS.md](docs/ACCESS.md) — the access facade contract (implement it to reach a new kind of workspace).
 - [docs/NATIVE.md](docs/NATIVE.md) — the native addon, the standalone binary, and how okcode reaches okdb.
-- [docs/UPGRADING.md](docs/UPGRADING.md) — 0.2 → 1.0 for hosts.
+- [docs/UPGRADING.md](docs/UPGRADING.md) — 1.1 → 2.0 (and 0.2 → 1.0) for hosts.
 - [CHANGELOG.md](CHANGELOG.md) — what changed in each release.
 
 ## License

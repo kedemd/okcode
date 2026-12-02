@@ -1,6 +1,7 @@
-# Upgrading to the next release (unreleased)
+# Upgrading from okcode 1.1 to 2.0
 
-Method and CLI command names stay, and an existing store opens as is. Breaking: `close()` is final, `includeAmbiguous`
+Method and CLI command names stay, and an existing store opens without manual steps (the first open re-parses every
+file and relinks). Breaking: `close()` is final, `includeAmbiguous`
 changes the shape of `callers`, the CLI is the native binary (some error texts differ), and **the text answers are
 compact by default** (JSON and the library's return values are unchanged).
 
@@ -47,6 +48,9 @@ compact by default** (JSON and the library's return values are unchanged).
   `ambiguous.shown` / `nameOnly.shown` list (default 8 / 100, as before) and from where. A bridged workspace (a host's own
   object) may ignore them; the compact text then says how many sites it could not list.
 
+- **The standalone `okcode` binary uses jemalloc** (the Node addon does not). An allocator preloaded with
+  `LD_PRELOAD` is therefore ignored by the binary, and valgrind needs `--soname-synonyms=somalloc=NONE` to follow its
+  allocations. Like the addon it runs on linux-x64 with glibc 2.28+ only (docs/NATIVE.md): musl (Alpine) cannot run it.
 - **`close()` is final.** `ws.close()` and `oc.close()` let calls in flight finish, then refuse every later call with
   `OKCODE_CLOSED` (it used to be a flush, after which the object went on working). A workspace object you kept after
   `oc.reset(id, { scope: 'all' })`, `oc.removeWorkspace(id)` or re-adding the same id is closed: take the new one from
@@ -91,8 +95,9 @@ compact by default** (JSON and the library's return values are unchanged).
   indexed grep after its freshness check) but no longer re-indexes changed files or creates a missing store on the
   way; the next indexed command (find, callers, sync, …) does. Larger workspaces (10,000+ text files or 100 MB+), a
   shared `--store`, and `OKCODE_GREP_FAST=0` keep the indexed path.
-- **grep's trigram index** needs an okdb whose builds park (`capabilities().buildParks`; 3.3.1 does not: grep works as
-  before). With one it is built in the background for remote stores and for local stores of 10,000+ indexed files or
+- **grep's trigram index** needs an okdb whose builds park (`capabilities().buildParks`). okcode 2.0 requires
+  `@kedem/okdb` `^3.4.1`; a host that passes its own older okdb gets grep's previous path. With one it is built in
+  the background for remote stores and for local stores of 10,000+ indexed files or
   100 MB+ of indexed text (`trigram: 'auto'`); a smaller local store that has one from an earlier version drops it at
   its next scan (`status()`: `trigram.status: 'off'` with the reason). `trigram: true` keeps it at any size.
 - **A new workspace's full-text indexes come after its first scan.** On a fresh store over `localFs` (okdb with

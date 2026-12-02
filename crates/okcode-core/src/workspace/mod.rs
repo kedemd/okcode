@@ -271,6 +271,10 @@ impl Workspace {
         if walk_now && store.is_some() && caps.tree && opts.track_new_files {
             let skip = opts.skip.clone().unwrap_or_else(|| okcode_analysis::access::ListOpts::default().skip);
             Workspace::start_early_walk(&fresh, &access, skip);
+            // test hook: the record load starts this much later (a change can land between the listing and the load)
+            if let Some(ms) = std::env::var("OKCODE_TEST_LOAD_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
         }
         let mut ix = state::Index { cache_max_bytes: opts.text_cache_max_bytes, has_store: store.is_some(), ..Default::default() };
         if let Some(st) = &store {

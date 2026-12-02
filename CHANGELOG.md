@@ -57,13 +57,34 @@ created outside okcode are seen without a sync, and the first call-graph query a
   identical (checked for every record of 13 corpora, and by a permanent test).
 - **grep reads, decodes and counts its candidates in parallel** and hashes only files that match: a regex without a
   literal takes about half the wall time (django 152 → 65 ms) for roughly 45% more CPU (222 → 329 ms).
-- The CLI's **`find` starts its symbol scan as soon as the store is open** (django warm find 133 → 116 ms).
+- The CLI's **`find` starts its symbol scan as soon as the store is open** (django warm find 133 → 116 ms at the time
+  of that change).
 - The strict directory scan reads each directory once instead of twice.
-- At release (standalone binary, quiet 8-core laptop): django fresh index incl. the call graph 8.4–8.6 s CPU,
-  5.1–5.3 s wall, store 155 MB; the first `callers` after it 0.08–0.09 s.
+- **TypeScript and TSX tags and imports come from one direct walk of the parse tree** instead of query cursors, with
+  identical results: fresh-index instructions −15% on vscode, −29% on zod, −50% on swr. Safety nets: the walk is
+  compared with the query cursor match by match over 23,700 real files and by seeded mutation tests, and
+  `OKCODE_TS_WALK=cursor` reads TypeScript with the cursor again (`verify` runs both and reports a file where they
+  differ, using the cursor's result). TypeScript files written by okcode 1.1 are re-read once on upgrade (their
+  analyser version changed).
+- **The warm command path on big repositories**: an open's freshness walk, its record load and the call-graph check
+  run in parallel and read the stored rows in place, and `.gitignore` is compiled once per walk. vscode (quiet 8-core
+  laptop, standalone binary, warm): callers 262 → 139 ms, read 222 → 119, outline 285 → 149, importers 298 → 158;
+  django callers 85 → 62 ms. `find` gains less (vscode 523 → 463 ms): it still has to stream every symbol row.
+- The open's walk starts from a directory listing taken as early as possible; a file another process creates while an
+  open is under way is no longer dropped by that walk (it is checked on disk before anything is removed).
+- At release (standalone binary, quiet 8-core laptop, three alternating rounds): django fresh index incl. the call
+  graph 8.3–8.7 s CPU, 5.0–5.6 s wall, store 155 MB, the first `callers` after it 0.06 s; warm callers 0.060 s, read
+  0.056 s, find 0.090 s. WordPress 7.0–7.1 s CPU, 4.0–4.3 s wall. vscode (21,320 files; full mode: content full-text,
+  trigram index and 311k symbols) 59–60 s wall, 102–106 s CPU (light mode, `--fts symbols`: 87–89 s CPU, 53–54 s
+  wall); peak memory 2.64 GB. vscode warm on a light store: callers 135 ms, read 117, outline 153, importers 151.
+  Slower spots: `find` on a big repository (vscode 397 ms: it streams every symbol row), grep against ripgrep
+  (django literal 29 vs 23 ms, vscode regex 0.69 vs 0.066 s; the budget, totals and paging are what okcode adds),
+  and library mode, which runs without jemalloc and uses more CPU than these numbers. Accuracy on the internal
+  question set: precision / recall 0.89 / 0.97 on django, 0.69 / 0.81 on WordPress, 0.86 / 0.95 on vscode (12 scored
+  questions).
 - Requires `@kedem/okdb` ^3.4.1 (was ^3.3.1): its builds park (`buildParks`), so the trigram index, the deferred
   full-text builds and `containsQuery` are on by default; its faster full-text builds and cross-process wake (no
-  multicast needed) brought a fresh django index to ~8.5 s wall at the time of that change (5.1–5.3 s at release, with
+  multicast needed) brought a fresh django index to ~8.5 s wall at the time of that change (5.0–5.6 s at release, with
 the later CPU work). The licence tests skip on the published bundle (it trusts only
   the vendor key); two 3-profile tests skip on its free-tier pipeline limit.
 - After each batch of writes okcode waits with `fts.catchUp` (okdb 3.4.1: the waiting half of `flush`, no compaction)
@@ -123,21 +144,21 @@ the later CPU work). The licence tests skip on the published bundle (it trusts o
   callers 0.21 -> 0.17 s, refs 0.26 -> 0.21 s, outline 0.22 -> 0.18 s. The open's walk counts as a freshness check
   (a lookup within `freshnessWindowMs` of it does not stat the tree again; grep and glob still check every call), and
   a reopen with an unchanged registry record writes nothing. `OKCODE_TRACE_OPEN=1` prints where an open's time goes.
-- grep (CLI, django, at the time of that change; load ~11, so wall is inflated): 0.28-0.35 -> 0.17-0.27 s (0.03–0.06 s
+- grep (CLI, django, at the time of that change; load ~11, so wall is inflated): 0.28-0.35 -> 0.17-0.27 s (0.03–0.07 s
   at release on a quiet machine, with the store-less grep and the parallel scan). A CLI command's own open walk is its
   freshness check (it began after the command did), and the trigram tree is asked alone first: the word index joins
   only for an answer of more than `trigramAndMin` (64) files, as on the path without containsQuery (a word leaf made
   okdb load the word index, ~25 ms per process, on every grep). ripgrep: 0.04-0.09 s; the rest is the per-process
   open (okdb load/open/close, the row load, the walk).
 - The call graph at index time. `okcode sync` brings the call graph up to date too (while the content indexes are
-  built), so the first `callers` after it resolves nothing: django 0.2 s instead of 7.9 s at the time (0.08–0.09 s at
+  built), so the first `callers` after it resolves nothing: django 0.2 s instead of 7.9 s at the time (0.06 s at
   release). A long-lived process
   builds a never-built call graph in the background after its first scan (`callGraphAtScan`, default true; the CLI
   turns it off); a call-graph question arriving meanwhile waits for it and does the rest, `close()` stops it at its
   next chunk. Once built, later changes are relinked in the background (as after a question). `sync({ callGraph:
   true })` (and `oc.sync(id, { callGraph: true })`) does the same in the foreground. django `okcode sync` incl. the
   call graph, at the time of that change: 24.5–27.4 s CPU, 25–37 s wall depending on load (was 30.0 + 6.9 s CPU over
-  two commands; 8.4–8.6 s CPU and 5.1–5.3 s wall at release).
+  two commands; 8.3–8.7 s CPU and 5.0–5.6 s wall at release).
 - `status()`: `workspaces[].fts.trigram` = `{ kind, status, reason? }` (`ready` | `building` (also an interrupted
   build, with a `reason`: the next open rebuilds it) | `error` | `absent` | `unsupported`). grep's `via: 'trigram'` now means the trigram index took part in the answer.
 - Downgrade: an okcode without trigram support opens the store as before. Its okdb does not know `tri` as a trigram

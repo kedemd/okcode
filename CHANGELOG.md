@@ -99,8 +99,11 @@ the later CPU work). The licence tests skip on the published bundle (it trusts o
 - callers: the three tiers read each target's rows once, and a wave of targets at once.
 - **CLI `grep` on a local workspace skips the store, at any size**: with the default store (`<root>/.okcode`) it lists
   the tree and scans the text files with the same grep, without opening okdb, loading the file records or re-indexing
-  (it used to do so only below 10,000 text files / 100 MB). Each file is read, decoded and counted once, in parallel,
-  and `at` is hashed only for the files the answer carries. vscode (20k files, 8-core laptop, load 3.5-5.5,
+  (it used to do so only below 10,000 text files / 100 MB), up to 500,000 text files or 2 GB of text: above that
+  every grep would read gigabytes (about 1 s warm, far more from a cold disk), where the trigram index answers a rare
+  term from a few files, so the store path runs. Each file is read, decoded and counted once, in parallel; `at` is
+  hashed only for the files the answer lists (`--json` and the library: every matching file, since `counts` carries
+  each one's `at`; the text answers, which show no `at`: only the files on the page). vscode (20k files, 8-core laptop, load 3.5-5.5,
   medians of 11 alternating rounds; before = the indexed path with the trigram index): rare term 186 -> 100 ms,
   common term (1,772 files) 467 -> 104 ms, `import` (15,950 files) 909 -> 148 ms, a regex without a literal
   953 -> 211 ms, peak memory 243-575 MB -> 42-97 MB; rg 60 / 61 / 84 / 140 ms. django and WordPress (already
@@ -109,8 +112,8 @@ the later CPU work). The licence tests skip on the published bundle (it trusts o
   says `indexed: false`, `via: 'direct'` and `candidates` = the files read. With `--license`, `--fts`, `--trigram`
   or `--embedder-config`, or a shared `--store`, the store path runs. `OKCODE_GREP_FAST=0` turns it off. The tree
   walk is parallel at every directory level (same row order as before).
-- **grep matching**: a regex searches the whole text and tests only the lines it points at (vscode `[a-z]{25,}`
-  1.4 -> 0.9 s CPU); `--output matches` tallies files in parallel; the indexed path hashes and decodes the texts it
+- **grep matching**: a regex searches the whole text (never across a newline) and tests only the lines it points at
+  (vscode `[a-z]{25,}` 1.4 -> 0.9 s CPU); `--output matches` tallies files in parallel; the indexed path hashes and decodes the texts it
   loads in parallel and keeps its text cache order in O(log n) instead of O(n) per file (vscode `import` with
   `OKCODE_GREP_FAST=0`: 840 -> 560 ms wall, about the same CPU).
 - **grep's trigram index is built only where it pays** (`trigram: 'auto'`, the default): for remote stores, and for

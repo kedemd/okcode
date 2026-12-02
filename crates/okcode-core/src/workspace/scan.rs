@@ -190,8 +190,8 @@ pub struct ScanState {
     flusher_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// set by close() after its last flush
     flush_closed: std::sync::atomic::AtomicBool,
-    /// cache of analyzerVersionFor per path shape
-    versions: Mutex<HashMap<String, Option<String>>>,
+    /// cache of analyzerVersionFor per path shape, for the host analysers' generation it holds
+    versions: Mutex<(u64, HashMap<String, Option<String>>)>,
     /// Weak handle to the owning workspace, set once by `Workspace::open` (mod.rs).
     /// Without it warm_up and coalesced scheduleFlush degrade (no background walk; immediate gather).
     pub weak: Arc<OnceLock<Weak<Workspace>>>,
@@ -307,18 +307,36 @@ impl Workspace {
 
     /// analyzerVersionFor(path), cached by path shape (the part after the first dot of the basename).
     fn analyzer_version(&self, path: &str) -> Option<String> {
+        self.with_analyzer_version(path, |v| v.map(String::from))
+    }
+
+    /// `f(analyzer_version(path))` without a copy of the version (`f` runs under the cache's lock when it is cached).
+    fn with_analyzer_version<R>(&self, path: &str, f: impl FnOnce(Option<&str>) -> R) -> R {
         let base = path.rsplit('/').next().unwrap_or(path);
-        let key = base.find('.').map(|i| format!("{}:{}", crate::host_analysis::generation(), base[i..].to_ascii_lowercase()));
-        if let Some(k) = &key {
-            if let Some(v) = self.scan.versions.lock().unwrap_or_else(|e| e.into_inner()).get(k) {
-                return v.clone();
+        let Some(i) = base.find('.') else { return f(crate::host_analysis::analyzer_version_for(path).as_deref()) };
+        let shape = &base[i..];
+        let lower: std::borrow::Cow<str> = if shape.bytes().any(|b| b.is_ascii_uppercase()) { shape.to_ascii_lowercase().into() } else { shape.into() };
+        let generation = crate::host_analysis::generation();
+        {
+            let c = self.scan.versions.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(v) = (c.0 == generation).then(|| c.1.get(&*lower)).flatten() {
+                return f(v.as_deref());
             }
         }
         let v = crate::host_analysis::analyzer_version_for(path);
-        if let Some(k) = key {
-            self.scan.versions.lock().unwrap_or_else(|e| e.into_inner()).insert(k, v.clone());
+        let r = f(v.as_deref());
+        let mut c = self.scan.versions.lock().unwrap_or_else(|e| e.into_inner());
+        if c.0 != generation {
+            *c = (generation, HashMap::new());
         }
-        v
+        c.1.insert(lower.into_owned(), v);
+        r
+    }
+
+    /// A row whose (size, mtime) did not move still goes again when the rules moved under it: textual now and not
+    /// indexed before (or the other way round), or its analyser's version is not the one its record was made with.
+    fn restale(&self, path: &str, wants_text: bool, indexed: bool, version: Option<&str>) -> bool {
+        wants_text != indexed || (wants_text && self.with_analyzer_version(path, |v| v.is_some_and(|v| !v.is_empty() && version != Some(v))))
     }
 
     fn warn_into_index(&self, rel: &str, reason: &str) {
@@ -824,7 +842,7 @@ impl Workspace {
         let rows = self.list_tree_with(&warn);
         super::fresh::recording(false);
         let rows = rows?;
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen = rustc_hash::FxHashSet::default();
         let reparsed = self.take_rows(&rows, rewrite, rehash, &mut seen)?;
         crate::trace_mark("walk: rows taken");
         let mut ix = self.write_ix();
@@ -845,31 +863,43 @@ impl Workspace {
 
     /// The rows of a listing taken into the index: what moved or is new is read and ingested. `seen` gets
     /// the paths that are there. Answers how many were (re)ingested.
-    pub(super) fn take_rows(&self, rows: &[Row], rewrite: bool, rehash: bool, seen: &mut HashSet<String>) -> Result<usize> {
+    pub(super) fn take_rows(&self, rows: &[Row], rewrite: bool, rehash: bool, seen: &mut rustc_hash::FxHashSet<String>) -> Result<usize> {
         let warn = |rel: &str, why: &str| self.warn_into_index(rel, why);
         let mut need_hash: Vec<Row> = Vec::new();
         let mut to_read: Vec<Row> = Vec::new();
-        let mut untouched: Vec<(Row, Option<String>, bool, Option<String>)> = Vec::new(); // row, prior.hash, prior.indexed, prior.analyzerVersion
+        // Rows whose (size, mtime) did not move but must go again (`restale`): row, prior.hash, wants_text.
+        let mut restaled: Vec<(Row, Option<String>, bool)> = Vec::new();
         {
+            /// What a row comes to against its prior record.
+            enum Class {
+                /// (size, mtime) did not move; Some(wants_text) when it must go again all the same
+                Untouched(Option<bool>),
+                NeedHash,
+                ToRead,
+            }
             let ix = self.read_ix();
-            for row in rows {
+            let files = &ix.files;
+            let class = |row: &Row| match files.get(&row.path) {
+                Some(p) if !rewrite && !rehash && p.size == row.size && p.mtime == row.mtime => {
+                    let wants_text = okcode_analysis::is_textual(&row.path, Some(row.size));
+                    Class::Untouched(self.restale(&row.path, wants_text, p.indexed, p.analyzer_version.as_deref()).then_some(wants_text))
+                }
+                Some(_) if !rewrite => Class::NeedHash,
+                _ if okcode_analysis::is_textual(&row.path, Some(row.size)) => Class::ToRead,
+                _ => Class::NeedHash,
+            };
+            // (in parallel on the leaf pool, a chunk per job; taken in list order)
+            let chunks: Vec<&[Row]> = rows.chunks(1024).collect();
+            let classes = okcode_analysis::access::common::par_map(&chunks, |c| c.iter().map(class).collect::<Vec<Class>>());
+            seen.reserve(rows.len());
+            for (row, c) in rows.iter().zip(classes.into_iter().flatten()) {
                 seen.insert(row.path.clone());
-                let prior = ix.files.get(&row.path);
-                if let Some(p) = prior {
-                    if !rewrite && !rehash && p.size == row.size && p.mtime == row.mtime {
-                        untouched.push((row.clone(), p.hash.clone(), p.indexed, p.analyzer_version.clone()));
-                        continue;
-                    }
+                match c {
+                    Class::Untouched(None) => {}
+                    Class::Untouched(Some(wants_text)) => restaled.push((row.clone(), files.get(&row.path).and_then(|p| p.hash.clone()), wants_text)),
+                    Class::NeedHash => need_hash.push(row.clone()),
+                    Class::ToRead => to_read.push(row.clone()),
                 }
-                if prior.is_none() || rewrite {
-                    if okcode_analysis::is_textual(&row.path, Some(row.size)) {
-                        to_read.push(row.clone());
-                    } else {
-                        need_hash.push(row.clone());
-                    }
-                    continue;
-                }
-                need_hash.push(row.clone());
             }
         }
         let mut hashed: HashMap<String, StatRow> = HashMap::new();
@@ -912,14 +942,8 @@ impl Workspace {
                 opaque.push(Row { path: row.path.clone(), size, mtime: Some(mtime), hash });
             }
         }
-        // Rows whose (size, mtime) did not move still need the analyzerVersion re-stale check.
-        for (row, p_hash, p_indexed, p_version) in untouched {
-            let wants_text = okcode_analysis::is_textual(&row.path, Some(row.size));
-            let version = if wants_text { self.analyzer_version(&row.path) } else { None };
-            let restale = wants_text != p_indexed || version.as_ref().is_some_and(|v| !v.is_empty() && p_version.as_ref() != Some(v));
-            if !restale {
-                continue;
-            }
+        // Rows whose (size, mtime) did not move but whose rules did (`restale`, decided above).
+        for (row, p_hash, wants_text) in restaled {
             if wants_text {
                 to_read.push(row);
             } else {

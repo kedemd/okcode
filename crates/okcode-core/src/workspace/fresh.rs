@@ -436,7 +436,7 @@ impl Workspace {
         for f in &walked.files {
             add(&f.path, f.size, f.mtime);
         }
-        let mut seen = HashSet::new();
+        let mut seen = rustc_hash::FxHashSet::default();
         self.take_rows(&take, false, false, &mut seen)?;
         there.retain(|p| seen.contains(p)); // vanished or unreadable since the listing
         self.write_ix().drop_where(|rel| {

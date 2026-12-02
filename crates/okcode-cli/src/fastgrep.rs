@@ -45,12 +45,14 @@ pub fn try_run(b: &Boot, a: &Args) -> Option<Result<(), Exit>> {
     let rows = ws.list_tree(&|_: &str| {}).ok()?;
     // The ceiling: past it every grep would read gigabytes (seconds per grep, more from a cold disk), where the trigram
     // index answers a rare term from a few files: the store path, as before.
-    let (files, bytes) = rows.iter().filter(|r| is_textual(&r.path, Some(r.size))).fold((0u64, 0u64), |(f, b), r| (f + 1, b + r.size));
-    okcode_core::trace_mark(&format!("fast grep: listed {files} text files, {bytes} bytes"));
+    // (every listed file first: is_textual per row costs as much as the grep's own filter, so only past the ceiling)
     let max_bytes = std::env::var("OKCODE_GREP_SCAN_MAX_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(SCAN_MAX_BYTES);
-    if files > SCAN_MAX_FILES || bytes > max_bytes {
+    let sum = |text: bool| rows.iter().filter(|r| !text || is_textual(&r.path, Some(r.size))).fold((0u64, 0u64), |(f, b), r| (f + 1, b + r.size));
+    let over = |(files, bytes): (u64, u64)| files > SCAN_MAX_FILES || bytes > max_bytes;
+    if over(sum(false)) && over(sum(true)) {
         return None;
     }
+    okcode_core::trace_mark("fast grep: listed");
     ws.prelisted(rows);
     let root = b.root.to_string_lossy().into_owned();
     let w = look::Ws { tw: Arc::new(NativeWs { ws, root: Some(root.clone()) }), root, a };

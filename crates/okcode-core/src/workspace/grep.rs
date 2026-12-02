@@ -17,7 +17,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 /// Files per chunk of a direct scan (only the matching ones' texts are kept until the chunk's lines are cut).
-const SCAN_CHUNK: usize = 1024;
+const SCAN_CHUNK: usize = 256;
 
 #[derive(Default)]
 pub struct GrepState {
@@ -576,6 +576,7 @@ impl Workspace {
 
         let narrow_ns = t_narrow.elapsed().as_nanos() as u64;
         let (mut read_ns, mut match_ns, mut bytes_matched) = (0u64, 0u64, 0usize);
+        let mut scanned_bytes = 0usize;
         // Every candidate is read to the end: the counts are exact whatever is shown. Only the
         // lines of the requested page are materialized (the pager: see `grep_all`).
         struct Count {
@@ -619,19 +620,27 @@ impl Workspace {
             let mut counted: Vec<Option<(usize, Option<Local>)>>;
             if scan_here {
                 // Read, decoded and counted in one pass per file on the leaf pool; only a file that matches is kept.
+                // A file gone since the listing is passed over; a chunk no file of which could be read is an error
+                // (as `read_many` treats a batch).
                 let t = std::time::Instant::now();
-                let got = par_map(chunk, |rel| {
-                    let (_, buf) = self.access.read(std::slice::from_ref(rel)).ok()?.into_iter().next()?;
+                let got = par_map(chunk, |rel| -> std::result::Result<Option<(usize, usize, Option<Local>, Got)>, String> {
+                    let Some((_, buf)) = self.access.read(std::slice::from_ref(rel))?.into_iter().next() else { return Ok(None) };
                     let got = Got::read(buf);
                     let (c, local) = count_one(rel, &got);
-                    (c > 0).then_some((c, local, got))
+                    Ok(Some((got.text().len(), c, local, got)))
                 });
+                if let Some(Err(e)) = got.iter().find(|g| g.is_err()).filter(|_| got.iter().all(|g| g.is_err())) {
+                    return Err(Error::msg(e.clone()));
+                }
                 texts = HashMap::new();
                 counted = Vec::with_capacity(chunk.len());
                 for (rel, g) in chunk.iter().zip(got) {
-                    counted.push(g.map(|(c, local, got)| {
-                        texts.insert(rel.clone(), got);
-                        (c, local)
+                    counted.push(g.ok().flatten().and_then(|(len, c, local, got)| {
+                        scanned_bytes += len; // (`bytesMatched`: every file read, as on the other paths)
+                        (c > 0).then(|| {
+                            texts.insert(rel.clone(), got);
+                            (c, local)
+                        })
                     }));
                 }
                 read_ns += t.elapsed().as_nanos() as u64;
@@ -659,7 +668,9 @@ impl Workspace {
             for (i, rel) in chunk.iter().enumerate() {
                 let Some(got) = texts.get(rel) else { continue };
                 let t_match = std::time::Instant::now();
-                bytes_matched += got.text().len();
+                if !scan_here {
+                    bytes_matched += got.text().len();
+                }
                 let (c, local) = counted.get_mut(i).and_then(Option::take).unwrap_or((0, None));
                 if let (Some(t), Some(local)) = (tally.as_mut(), local) {
                     for (k, lt) in local {
@@ -812,7 +823,7 @@ impl Workspace {
                 let tri = self.grep.last_tri.lock().unwrap_or_else(|e| e.into_inner()).take();
                 out.insert("timing".into(), json!({
                     "universeMs": universe_ns as f64 / 1e6, "narrowMs": narrow_ns as f64 / 1e6, "readMs": read_ns as f64 / 1e6, "countMatchMs": match_ns as f64 / 1e6,
-                    "bytesMatched": bytes_matched, "totalMs": t0.elapsed().as_secs_f64() * 1e3, "trigram": tri,
+                    "bytesMatched": bytes_matched + scanned_bytes, "totalMs": t0.elapsed().as_secs_f64() * 1e3, "trigram": tri,
                 }));
             }
         };
@@ -997,6 +1008,11 @@ mod tests {
         }
         std::fs::write(dir.join("src/latin1.ts"), b"// caf\xe9 needle\n").unwrap();
         std::fs::write(dir.join("src/nul.ts"), b"\x00needle\x00\n").unwrap();
+        std::fs::write(dir.join("src/crlf.ts"), "// needle crlf\r\nconst NEEDLE = 1;\r\n\r\nneedle()\r\n").unwrap();
+        std::fs::write(dir.join("src/bom.ts"), "\u{feff}needle first\r\nsecond needle\n").unwrap();
+        // under and over the text size limit (512 kB): the second is not searched by either path
+        std::fs::write(dir.join("src/big.ts"), "x".repeat(1000).repeat(500) + "\nneedle big\n").unwrap();
+        std::fs::write(dir.join("src/huge.ts"), "x".repeat(1000).repeat(600) + "\nneedle huge\n").unwrap();
         let open = || {
             let fs = okcode_analysis::access::LocalFs::new(&dir).unwrap();
             Workspace::open("t", Arc::new(fs), Caps::LOCAL_FS, None, json!({ "warmUp": false, "textCacheMaxBytes": 4096 })).unwrap()
@@ -1009,6 +1025,10 @@ mod tests {
             ("needle", json!({ "caseSensitive": true, "context": 1 })),
             ("x1\\d+", json!({ "regex": true, "maxPerFile": 1 })),
             ("nothing_here", json!({})),
+            ("needle\\s*\\w*", json!({ "regex": true, "output": "matches" })),
+            ("needle", json!({ "output": "matches", "caseSensitive": true })),
+            ("needle", json!({ "glob": ["crlf.ts", "bom.ts", "big.ts", "huge.ts"], "context": 1 })),
+            ("^$", json!({ "regex": true, "output": "files" })),
         ];
         let direct = open();
         assert!(!direct.index_ready());
@@ -1021,6 +1041,22 @@ mod tests {
         for ((p, o), b) in cases.iter().zip(&before) {
             assert_eq!(&answer(&indexed, p, o.clone()), b, "{p} {o}");
         }
+        // every page, across the scan's chunk boundaries (files 0..1500, several chunks), with `countsAt: false`
+        for (per, files) in [(7, Value::Null), (40, json!(3))] {
+            let mut page = 1;
+            loop {
+                let o = json!({ "maxMatches": per, "maxFiles": files, "page": page, "countsAt": false });
+                let d = answer(&direct, "needle", o.clone());
+                assert_eq!(answer(&indexed, "needle", o), d, "page {page}");
+                if d["next"].is_null() {
+                    assert!(page > 30, "{page} pages");
+                    break;
+                }
+                page += 1;
+            }
+        }
+        assert_eq!(at_of(&answer(&direct, "needle", json!({})), "counts", "src/huge.ts"), Value::Null);
+        assert!(at_of(&answer(&direct, "needle", json!({})), "counts", "src/big.ts").is_string());
         let sha = |rel: &str| json!(super::super::state::sha1_upper(&std::fs::read(dir.join(rel)).unwrap()));
         let all = json!({ "output": "files" });
         let r = answer(&direct, "needle", all.clone());
@@ -1029,8 +1065,9 @@ mod tests {
         }
         // countsAt: false: the page's files keep their `at`, the counts do not carry one
         let r = answer(&direct, "needle", json!({ "maxMatches": 2, "countsAt": false }));
-        assert_eq!(at_of(&r, "files", "src/f0000.ts"), sha("src/f0000.ts"));
-        assert_eq!(at_of(&r, "counts", "src/f0000.ts"), sha("src/f0000.ts"));
+        let first = r["files"][0]["file"].as_str().unwrap().to_string();
+        assert_eq!(at_of(&r, "files", &first), sha(&first));
+        assert_eq!(at_of(&r, "counts", &first), sha(&first));
         assert_eq!(at_of(&r, "counts", "src/f1497.ts"), Value::Null);
         let full = answer(&direct, "needle", json!({ "maxMatches": 2 }));
         assert_eq!(r["files"], full["files"]);
@@ -1047,6 +1084,13 @@ mod tests {
         // (a long-lived workspace sees a new file by its walk: brought up to date here)
         indexed.refresh(RefreshOpts { force: true, ..Default::default() }).unwrap();
         assert_eq!(answer(&indexed, "needle", all), d);
+        // a file gone between the listing and the read: passed over, no error
+        let rows = direct.list_tree(&|_: &str| {}).unwrap();
+        std::fs::remove_file(dir.join("src/f0006.ts")).unwrap();
+        direct.prelisted(rows);
+        let d = answer(&direct, "needle", json!({ "output": "files" }));
+        assert_eq!(at_of(&d, "counts", "src/f0006.ts"), Value::Null);
+        assert!(at_of(&d, "counts", "src/f0009.ts").is_string());
         let _ = direct.close();
         let _ = indexed.close();
         let _ = std::fs::remove_dir_all(&dir);

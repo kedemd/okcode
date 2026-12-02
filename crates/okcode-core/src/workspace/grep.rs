@@ -796,8 +796,6 @@ impl Workspace {
         out.insert("ignoreCase".into(), json!(matcher.ignore_case));
         out.insert("output".into(), json!(output));
 
-        let count_rows: Vec<Value> =
-            counts.iter().map(|c| json!({"file": c.file, "count": c.count, "shown": 0, "at": c.at})).collect();
         let tail = |out: &mut Map<String, Value>, counts: &[Count], start_of: &[usize]| {
             let rows: Vec<Value> = counts
                 .iter()
@@ -843,16 +841,18 @@ impl Workspace {
                 None => counts.len().max(1),
             };
             let from = offset.saturating_add((page - 1).saturating_mul(per));
-            let rows: Vec<Value> = count_rows.iter().skip(from).take(per).cloned().collect();
-            let end = from + rows.len();
+            // (only the page's rows: `counts` below lists every file)
+            let rows: Vec<Value> = counts.iter().skip(from).take(per).map(|c| json!({"file": c.file, "count": c.count, "shown": 0, "at": c.at})).collect();
+            let shown = rows.len();
+            let end = from + shown;
             out.insert("matches".into(), json!([]));
-            out.insert("files".into(), Value::Array(rows.clone()));
+            out.insert("files".into(), Value::Array(rows));
             out.insert("total".into(), json!({"lines": total_lines, "files": counts.len()}));
             out.insert("page".into(), json!(page));
             out.insert("pages".into(), json!(counts.len().saturating_sub(offset).div_ceil(per)));
             out.insert("offset".into(), json!(from));
             out.insert("next".into(), if end < counts.len() { json!({"page": page.saturating_add(1), "offset": end}) } else { Value::Null });
-            out.insert("truncated".into(), json!(rows.len() < counts.len()));
+            out.insert("truncated".into(), json!(shown < counts.len()));
             tail(&mut out, &counts, &starts);
             return Ok(Value::Object(out));
         }

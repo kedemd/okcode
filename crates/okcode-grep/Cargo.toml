@@ -9,4 +9,6 @@ serde_json = "1"
 fancy-regex = "0.13"
 memchr = "2"
 regex = "1"
+regex-automata = "0.4"
+regex-syntax = "0.8"
 

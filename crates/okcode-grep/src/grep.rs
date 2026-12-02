@@ -296,9 +296,10 @@ fn reason(msg: &str) -> String {
 pub struct JsRe {
     slow: Regex,
     fast: Option<regex::Regex>,
-    /// `fast` over a whole text, `^`/`$` at line ends (`(?mR)`): finds the lines that may match without a call per
-    /// line. None = not usable for this pattern (see `whole_text`). Compiled on first use.
-    whole: std::sync::OnceLock<Option<regex::Regex>>,
+    /// `fast` over a whole text, `^`/`$` at line ends (`(?mR)`), never matching a '\n' (`no_newline`): finds the
+    /// lines that may match without a call per line. None = not usable for this pattern (see `whole_text`). Compiled
+    /// on first use.
+    whole: std::sync::OnceLock<Option<regex_automata::meta::Regex>>,
     /// the source of `fast` (for `whole`), and whether the pattern names inline flags
     fast_src: String,
     /// ignore-case with \b/\B: under (?i) the old `[0-9A-Za-z_]` lookaround class also matches
@@ -317,14 +318,51 @@ fn whole_src(src: &str, fast_src: &str) -> String {
     }
 }
 
+/// `hir` with every '\n' it could consume taken out (classes lose it, a literal holding one never matches). A line
+/// never holds a '\n', so what matches within one line is unchanged; and a match can no longer run across lines,
+/// which keeps a whole-text search linear (a pattern such as `[^;]+$` would otherwise match from the search start
+/// to far down the text, and the next search, a line later, again: quadratic).
+fn no_newline(hir: regex_syntax::hir::Hir) -> regex_syntax::hir::Hir {
+    use regex_syntax::hir::{Class, ClassBytes, ClassBytesRange, ClassUnicode, ClassUnicodeRange, Hir, HirKind};
+    match hir.into_kind() {
+        HirKind::Literal(l) if l.0.contains(&b'\n') => Hir::fail(),
+        HirKind::Literal(l) => Hir::literal(l.0),
+        HirKind::Class(Class::Unicode(mut c)) => {
+            c.difference(&ClassUnicode::new([ClassUnicodeRange::new('\n', '\n')]));
+            Hir::class(Class::Unicode(c))
+        }
+        HirKind::Class(Class::Bytes(mut c)) => {
+            c.difference(&ClassBytes::new([ClassBytesRange::new(b'\n', b'\n')]));
+            Hir::class(Class::Bytes(c))
+        }
+        HirKind::Repetition(mut r) => {
+            r.sub = Box::new(no_newline(*r.sub));
+            Hir::repetition(r)
+        }
+        HirKind::Capture(mut c) => {
+            c.sub = Box::new(no_newline(*c.sub));
+            Hir::capture(c)
+        }
+        HirKind::Concat(v) => Hir::concat(v.into_iter().map(no_newline).collect()),
+        HirKind::Alternation(v) => Hir::alternation(v.into_iter().map(no_newline).collect()),
+        HirKind::Empty => Hir::empty(),
+        HirKind::Look(l) => Hir::look(l),
+    }
+}
+
+fn compile_whole(src: &str) -> Option<regex_automata::meta::Regex> {
+    let hir = regex_syntax::ParserBuilder::new().build().parse(src).ok()?;
+    regex_automata::meta::Regex::builder().build_from_hir(&no_newline(hir)).ok()
+}
+
 impl JsRe {
     /// The whole-text form of `fast` for `text`, where it finds every line `fast` matches on its own: not when `fast`
     /// is missing, not for a text holding a line that goes to `slow` (the fold hazard).
-    fn whole_text(&self, text: &str) -> Option<&regex::Regex> {
+    fn whole_text(&self, text: &str) -> Option<&regex_automata::meta::Regex> {
         if self.fast.is_none() || self.fast_src.is_empty() || (self.fold_hazard && self.pick_fast(text).is_none()) {
             return None;
         }
-        self.whole.get_or_init(|| regex::Regex::new(&self.fast_src).ok()).as_ref()
+        self.whole.get_or_init(|| compile_whole(&self.fast_src)).as_ref()
     }
 
     #[inline]
@@ -904,16 +942,17 @@ fn match_each_line(text: &str, matcher: &Matcher, o: &MatchOpts) -> (Vec<Match>,
 
 /// The lines a search of the whole text points at. The search (`^`/`$` at `\n`, `\r`) finds a match starting in
 /// every line the line matcher matches (a line is the same text between the same kind of edges: `\n` or a `\r\n`
-/// cut off, never part of the line), and maybe in lines it does not (a match across lines, a `^` after a lone
-/// `\r`): the caller tests each line it is given, which decides. Lines before the next match start hold no match,
-/// so nothing is skipped; after a line the search goes on at the next one.
-fn whole_text_lines<'a>(text: &'a str, whole: &regex::Regex, mut f: impl FnMut(usize, &'a str)) {
+/// cut off, never part of the line), and maybe in lines it does not (a `^` or `$` at a lone `\r`): the caller tests
+/// each line it is given, which decides. Lines before the next match start hold no match, so nothing is skipped;
+/// after a line the search goes on at the next one. The search never matches a '\n' (`no_newline`), so each match
+/// lies within one line and the text is scanned about once.
+fn whole_text_lines<'a>(text: &'a str, whole: &regex_automata::meta::Regex, mut f: impl FnMut(usize, &'a str)) {
     let bytes = text.as_bytes();
     let mut pos = 0usize; // always a line start
     let mut line_no = 0usize; // of the line starting at `counted_to`
     let mut counted_to = 0usize;
     while pos <= bytes.len() {
-        let Some(m) = whole.find_at(text, pos) else { break };
+        let Some(m) = whole.find(regex_automata::Input::new(text).range(pos..)) else { break };
         let s = m.start();
         if s == bytes.len() && bytes.last() == Some(&b'\n') {
             break; // split_lines drops the empty piece after a final '\n'
@@ -1343,13 +1382,20 @@ mod fast_path_tests {
         let mut r = Rng(0x2545_F491_4F6C_DD1D);
         let (mut used, mut total) = (0, 0);
         let extra = ["^", "$", "^$", "\\s*$", "^\\s", "[^a]", "\\n", "\\r", "[\\s\\S]", "a|^", "$|b", ".*", "x*", "\\b$", "^\\B"];
-        for round in 0..6000 {
+        // whole patterns that could run across lines
+        let crossing = ["[^;]+$", "[\\s\\S]*?a", "[^\"]*\"", "[^x]+$", "\\s+K", "[^a]*\\n?b", "(?:.|\\n)+?$", "\\W+\\w"];
+        for round in 0..7000 {
             let k = 1 + r.next() % 5;
             let mut pat: String = (0..k).map(|_| *r.pick(TOKENS)).collect();
             if round % 3 == 0 {
                 pat.push_str(r.pick(&extra));
             }
-            let n = (r.next() % 7) as usize;
+            // one round in seven: a long text (hundreds of lines), half of them with a pattern that could cross lines
+            let long = round % 7 == 6;
+            if long && round % 2 == 0 {
+                pat = r.pick(&crossing).to_string();
+            }
+            let n = if long { 100 + (r.next() % 400) as usize } else { (r.next() % 7) as usize };
             let mut text = String::new();
             for (i, l) in lines(&mut r, n).into_iter().enumerate() {
                 if i > 0 {
@@ -1380,6 +1426,31 @@ mod fast_path_tests {
             assert_eq!(flat(match_text_lines(text, &m, &o)), flat(match_each_line(text, &m, &o)), "{pat:?} {text:?}");
         }
         assert!(total > 3000 && used > total / 3, "used {used} of {total}");
+    }
+
+    /// Patterns that could match across a newline cost no more over a long text than the every-line matcher (the
+    /// whole-text form matches within one line only): bounded time per file, same counts.
+    #[test]
+    fn newline_crossing_patterns_stay_linear() {
+        let mut texts = vec![];
+        // 10k lines without ';' / '"' / 'x' (262 kB), the same with CRLF, and 560 kB of longer lines
+        texts.push((0..10_000).map(|i| format!("line {i} of text with words and more {}", i * 7)).collect::<Vec<_>>().join("\n") + "\n");
+        texts.push((0..10_000).map(|i| format!("line {i} with words")).collect::<Vec<_>>().join("\r\n") + "\r\n");
+        texts.push((0..12_000).map(|i| format!("  const value{i} = compute(alpha, beta) + {i};")).collect::<Vec<_>>().join("\n"));
+        for pat in ["[^;]+$", "[\\s\\S]*?x", "[^\"]*\"", "[^x]+$", "[\\s\\S]*?TODO", "\\s+$", "[^a]*b", "(?:.|\\n)*z"] {
+            let m = compile_matcher(pat, true, &CaseMode::Sensitive(true)).unwrap();
+            for text in &texts {
+                let o = MatchOpts { max_per_file: 0, ..Default::default() };
+                let t = std::time::Instant::now();
+                let (_, n) = match_text_lines(text, &m, &o);
+                let took = t.elapsed();
+                let t = std::time::Instant::now();
+                let (_, want) = match_each_line(text, &m, &o);
+                let base = t.elapsed();
+                assert_eq!(n, want, "{pat:?}");
+                assert!(took < base * 4 + std::time::Duration::from_millis(50), "{pat:?}: {took:?} vs every line {base:?}");
+            }
+        }
     }
 
     #[test]

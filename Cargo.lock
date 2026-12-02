@@ -712,6 +712,8 @@ dependencies = [
  "fancy-regex",
  "memchr",
  "regex",
+ "regex-automata",
+ "regex-syntax",
  "serde_json",
 ]
 

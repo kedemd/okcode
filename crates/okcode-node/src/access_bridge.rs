@@ -172,6 +172,10 @@ impl Access for JsAccess {
         }
         acc::check_path(p, self.dialect)
     }
+    fn check_path_is_leaf(&self) -> bool {
+        // (a facade's own checkPath is a round trip to the JS thread)
+        !self.js_check
+    }
     fn list(&self, o: &ListOpts) -> Result<ListOut, String> {
         let (v, _) = self.call("list", json!({"skip": o.skip, "under": o.under, "limit": o.limit}), vec![])?;
         let rows = v["rows"]

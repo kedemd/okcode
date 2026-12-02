@@ -174,6 +174,9 @@ impl Access for LocalFs {
     fn check_path(&self, p: &str) -> Result<String, String> {
         check_path(p, Dialect::Posix)
     }
+    fn check_path_is_leaf(&self) -> bool {
+        true
+    }
 
     fn list(&self, o: &ListOpts) -> Result<ListOut, String> {
         let skip: HashSet<&str> = o.skip.iter().map(|s| s.as_str()).collect();

@@ -76,6 +76,9 @@ impl Access for FnAccess {
     fn check_path(&self, p: &str) -> Result<String, String> {
         check_path(p, Dialect::Posix)
     }
+    fn check_path_is_leaf(&self) -> bool {
+        true
+    }
 
     fn list(&self, o: &ListOpts) -> Result<ListOut, String> {
         let base = match o.under.as_deref().filter(|s| !s.is_empty()) {

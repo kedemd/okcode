@@ -383,6 +383,9 @@ impl Access for Shell {
     fn check_path(&self, p: &str) -> Result<String, String> {
         check_path(p, self.path_dialect())
     }
+    fn check_path_is_leaf(&self) -> bool {
+        true
+    }
 
     fn list(&self, o: &ListOpts) -> Result<ListOut, String> {
         let sub = match o.under.as_deref().filter(|s| !s.is_empty()) {

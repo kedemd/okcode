@@ -167,6 +167,11 @@ pub trait Access: Send + Sync {
     fn root(&self) -> Option<&str>;
     /// Lexical path check in this facade's dialect; returns the cleaned path.
     fn check_path(&self, p: &str) -> Result<String, String>;
+    /// `check_path` answers without waiting on anything (no host round trip): it may run on the leaf pool
+    /// (`common::par_map`). False unless a facade says so.
+    fn check_path_is_leaf(&self) -> bool {
+        false
+    }
     fn list(&self, opts: &ListOpts) -> Result<ListOut, String>;
     /// Rows in request order.
     fn stat(&self, paths: &[String], hash: bool) -> Result<Vec<(String, StatRow)>, String>;

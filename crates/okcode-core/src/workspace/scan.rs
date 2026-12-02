@@ -850,20 +850,26 @@ impl Workspace {
         let gitignored = Gitignore::compile(gi_text.as_deref().unwrap_or(""));
         self.fresh_listed(gi_text.as_deref(), &gitignored);
         crate::trace_mark("walk: dirs recorded");
-        // (in parallel on the leaf pool, a chunk per job, in order; the warnings after, in order)
+        // (in parallel on the leaf pool, a chunk per job, in order; the warnings after, in order. A facade whose
+        // checkPath waits on its host is asked on this thread, after the filters.)
         let access = &self.access;
+        let leaf_check = access.check_path_is_leaf();
         let keep = |r: &okcode_analysis::access::FileRow| -> Option<std::result::Result<(), String>> {
             if dot_prune().is_match(&r.path) || own_transient().is_match(&r.path) || gitignored.matches(&r.path) {
                 return None;
             }
             // A name the facade cannot address is skipped with a warning before it can reach a
             // batched stat or read and fail every other file with it.
-            Some(access.check_path(&r.path).map(|_| ()))
+            Some(if leaf_check { access.check_path(&r.path).map(|_| ()) } else { Ok(()) })
         };
         let chunks: Vec<&[okcode_analysis::access::FileRow]> = listed.chunks(1024).collect();
         let kept = okcode_analysis::access::common::par_map(&chunks, |c| c.iter().map(keep).collect::<Vec<_>>());
         let mut out = Vec::with_capacity(listed.len());
         for (r, k) in listed.into_iter().zip(kept.into_iter().flatten()) {
+            let k = match k {
+                Some(Ok(())) if !leaf_check => Some(access.check_path(&r.path).map(|_| ())),
+                k => k,
+            };
             match k {
                 None => {}
                 Some(Ok(())) => out.push(Row { path: r.path, size: r.size, mtime: Some(r.mtime), hash: None }),

@@ -582,12 +582,17 @@ impl Workspace {
         let mut t = lock(&self.fresh.tree);
         t.valid = false;
         let Some((got, ignore, began, ended)) = pending else { return };
-        // (which directories are recorded: decided in parallel on the leaf pool, a chunk per job; recorded in order)
+        // (which directories are recorded: decided in parallel on the leaf pool, a chunk per job, when the facade's
+        // checkPath waits on nothing; on this thread otherwise, as it always was; recorded in order)
         let usable = |d: &DirRow| d.path.is_empty() || (!d.path.contains('\u{FFFD}') && !dot_prune().is_match(&format!("{}/", d.path)) && !gi.matches(&d.path) && self.access.check_path(&d.path).is_ok());
-        let chunks: Vec<&[DirRow]> = got.dirs.chunks(256).collect();
-        let keep = okcode_analysis::access::common::par_map(&chunks, |c| c.iter().map(usable).collect::<Vec<bool>>());
+        let keep: Vec<bool> = if self.access.check_path_is_leaf() {
+            let chunks: Vec<&[DirRow]> = got.dirs.chunks(256).collect();
+            okcode_analysis::access::common::par_map(&chunks, |c| c.iter().map(usable).collect::<Vec<bool>>()).into_iter().flatten().collect()
+        } else {
+            got.dirs.iter().map(usable).collect()
+        };
         let mut old = std::mem::take(&mut t.dirs);
-        for (d, keep) in got.dirs.iter().zip(keep.into_iter().flatten()) {
+        for (d, keep) in got.dirs.iter().zip(keep) {
             if keep {
                 if let Some(o) = old.remove(&d.path) {
                     t.dirs.insert(d.path.clone(), o);
@@ -705,6 +710,9 @@ impl Access for Watched {
     }
     fn check_path(&self, p: &str) -> std::result::Result<String, String> {
         self.inner.check_path(p)
+    }
+    fn check_path_is_leaf(&self) -> bool {
+        self.inner.check_path_is_leaf()
     }
     fn list(&self, o: &ListOpts) -> std::result::Result<ListOut, String> {
         self.inner.list(o)

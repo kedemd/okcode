@@ -78,6 +78,19 @@ impl FreshState {
             let _ = e.handle.join();
         }
     }
+
+    /// (tests) wait until the early listing's thread is done, leaving it in place
+    #[cfg(test)]
+    pub(super) fn join_early_wait_for_test(&self) {
+        while lock(&self.early).as_ref().is_some_and(|e| !e.handle.is_finished()) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn no_early_for_test(&self) -> bool {
+        lock(&self.early).is_none()
+    }
 }
 
 /// The listing of the open walk (`fresh_list`'s), already running on a thread of its own.
@@ -112,6 +125,13 @@ thread_local! {
     static RECORDING: Cell<bool> = const { Cell::new(false) };
     /// a walk on this thread is recording directories
     static PENDING: Cell<Option<(DirList, Option<StatRow>, Instant, Instant)>> = const { Cell::new(None) };
+    /// the walk on this thread is the open's own (the first refresh): only it may take the early listing over
+    static OPEN_WALK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The walk on this thread is the open's own (`refresh_claimed` of the first refresh).
+pub(super) fn open_walk(on: bool) {
+    OPEN_WALK.with(|r| r.set(on));
 }
 
 pub struct Checked(Option<(usize, u64)>);
@@ -471,7 +491,9 @@ impl Workspace {
         if !self.fresh_on() || !RECORDING.with(|r| r.get()) {
             return None;
         }
-        let (mut got, ignore, began, ended) = match self.take_early(skip) {
+        // (the early listing is the open walk's alone: any later walk lists for itself)
+        let early = if OPEN_WALK.with(|r| r.get()) { self.take_early(skip) } else { None };
+        let (mut got, ignore, began, ended) = match early {
             Some(listing) => listing?,
             None => Self::listing(&*self.access, skip)?,
         };

@@ -1371,6 +1371,7 @@ impl Workspace {
             return Ok(json!({"scanned": 0, "reparsed": 0, "removed": 0, "unindexed": true}));
         }
         let explicit = o.force || o.sync || o.rewrite || o.rehash;
+        let open_walk;
         {
             let mut f = self.scan.flags.lock().unwrap_or_else(|e| e.into_inner());
             if f.scanning {
@@ -1386,21 +1387,31 @@ impl Workspace {
                 drop(f);
                 return Ok(json!({"scanned": self.read_ix().files.len(), "reparsed": 0, "cached": true}));
             }
+            open_walk = !f.opened;
             f.opened = true;
             f.scanning = true;
         }
-        let r = self.refresh_claimed(o)?;
+        let r = self.refresh_claimed_as(o, open_walk)?;
         if r["reparsed"].as_u64().unwrap_or(0) > 0 || r["removed"].as_u64().unwrap_or(0) > 0 {
             self.relink_soon();
         }
         Ok(r)
     }
 
-    /// The walk of a caller that already holds the `scanning` claim.
+    /// The walk of a caller that already holds the `scanning` claim (the first walk: see `refresh_claimed_as`).
     fn refresh_claimed(&self, o: RefreshOpts) -> Result<Value> {
+        self.refresh_claimed_as(o, true)
+    }
+
+    /// `open_walk`: the workspace's first walk, the only one that may take over a listing started at open.
+    fn refresh_claimed_as(&self, o: RefreshOpts, open_walk: bool) -> Result<Value> {
         let mut guard = ScanGuard { ws: self, ok: false };
         let (began, epoch) = (std::time::Instant::now(), self.fresh.epoch.load(Ordering::SeqCst));
+        super::fresh::open_walk(open_walk);
         let result = self.full_scan(o.rewrite, o.rehash);
+        super::fresh::open_walk(false);
+        // an early listing this walk did not take over is stale from here on: never taken by a later walk
+        self.join_early();
         // (a walk that took over the listing started at open began when that listing did)
         let (began, epoch) = match self.take_early_began() {
             Some((b, e)) => (began.min(b), epoch.min(e)),
@@ -1555,6 +1566,63 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A listing started at open that the open's own walk did not take over is never taken by a later walk as if
+    /// it were current (here: started after the first walk, then a file is added; the next walk must see the file).
+    #[test]
+    fn a_stale_early_listing_is_not_taken() {
+        let dir = std::env::temp_dir().join(format!("okcode-early-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.ts"), "export const a = 1;\n").unwrap();
+        let fs = okcode_analysis::access::LocalFs::new(&dir).unwrap();
+        let ws = Workspace::open("t", Arc::new(fs), super::super::Caps::LOCAL_FS, None, Value::Null).unwrap();
+        ws.refresh(RefreshOpts::default()).unwrap();
+        Workspace::start_early_walk(&ws.fresh, &ws.access, okcode_analysis::access::ListOpts::default().skip);
+        ws.fresh.join_early_wait_for_test();
+        std::fs::write(dir.join("b.ts"), "export const b = 1;\n").unwrap();
+        ws.refresh(RefreshOpts { force: true, ..Default::default() }).unwrap();
+        assert!(ws.read_ix().files.contains_key("b.ts"), "the later walk listed for itself");
+        assert!(ws.fresh.no_early_for_test(), "the stale listing is gone");
+        let _ = ws.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// C6: one alternation vs line by line on a big .gitignore (`cargo test --release -p okcode-core --lib
+    /// gitignore_timing -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn gitignore_timing() {
+        let mut lines = Vec::new();
+        for i in 0..2000 {
+            lines.push(match i % 8 {
+                0 => format!("*.ext{i}"),
+                1 => format!("build{i}/"),
+                2 => format!("/out/gen{i}"),
+                3 => format!("src/*/tmp{i}"),
+                4 => format!("cache-{i}-*"),
+                5 => format!("**/logs{i}"),
+                6 => format!("docs/{i}/*.md"),
+                _ => format!("node{i}.lock"),
+            });
+        }
+        let text = lines.join("\n");
+        let paths: Vec<String> = (0..100_000).map(|i| format!("src/mod{}/sub{}/file{}.{}", i % 97, i % 13, i, ["ts", "js", "md", "ext16", "lock"][i % 5])).collect();
+        let t = std::time::Instant::now();
+        let g = Gitignore::compile(&text);
+        let compile_any = t.elapsed();
+        assert!(g.any.is_some());
+        let t = std::time::Instant::now();
+        let hits_any = paths.iter().filter(|p| g.matches(p)).count();
+        let match_any = t.elapsed();
+        let t = std::time::Instant::now();
+        let lines_re: Vec<Regex> = Gitignore::sources(&text).iter().filter_map(|s| Regex::new(s).ok()).collect();
+        let compile_lines = t.elapsed();
+        let t = std::time::Instant::now();
+        let hits_lines = paths.iter().filter(|p| lines_re.iter().any(|r| r.is_match(p))).count();
+        let match_lines = t.elapsed();
+        assert_eq!(hits_any, hits_lines);
+        eprintln!("2000 lines, 100k paths ({hits_any} ignored): alternation compile {compile_any:?} match {match_any:?} | lines compile {compile_lines:?} match {match_lines:?}");
+    }
 
     #[test]
     fn gitignore_subset() {

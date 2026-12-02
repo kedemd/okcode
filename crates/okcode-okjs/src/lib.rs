@@ -12,8 +12,31 @@ use rquickjs::loader::{Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::{Context, Ctx, Module, Result as QResult, Runtime};
 use serde_json::{json, Map, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long the analyser may run on one file (wall clock). A real component takes well under a second (the slowest of
+/// okdb's 112 `.ok.*` files, 70 KB: 0.3 s); some broken sources (an import cut off inside its string) send it into a
+/// loop. Such a file is stopped here and recorded as not parsed, and the next file gets a fresh runtime.
+pub const ANALYSIS_TIME_LIMIT: Duration = Duration::from_secs(10);
+
+/// Tests: the limit in place of ANALYSIS_TIME_LIMIT, in milliseconds (0: ANALYSIS_TIME_LIMIT).
+#[doc(hidden)]
+pub static TIME_LIMIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn time_limit() -> Duration {
+    match TIME_LIMIT_MS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => ANALYSIS_TIME_LIMIT,
+        ms => Duration::from_millis(ms),
+    }
+}
+
+/// The `reason` of a file the analyser was stopped on.
+pub fn time_limit_reason() -> String {
+    format!("okjs analysis stopped at the time limit ({} s)", ANALYSIS_TIME_LIMIT.as_secs())
+}
 
 pub const EXTENSION_CONTRACT_VERSION: u32 = 2;
 
@@ -85,12 +108,19 @@ pub struct Analyzer {
     // `_rt` must outlive `ctx`.
     ctx: Context,
     _rt: Runtime,
+    /// when the current call must stop (QuickJS asks the interrupt handler every ~10,000 operations)
+    deadline: Arc<Mutex<Option<Instant>>>,
+    /// a call was stopped: the runtime's state is not to be trusted any more (callers drop the analyser)
+    spent: Cell<bool>,
 }
 
 impl Analyzer {
     pub fn new() -> Result<Self, String> {
         let rt = Runtime::new().map_err(|e| e.to_string())?;
         rt.set_max_stack_size(4 * 1024 * 1024);
+        let deadline: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let d = deadline.clone();
+        rt.set_interrupt_handler(Some(Box::new(move || d.lock().map_or(false, |d| d.is_some_and(|t| Instant::now() >= t)))));
         rt.set_loader(MemResolver, MemLoader(MODULES.iter().copied().collect()));
         let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
         ctx.with(|c| -> Result<(), String> {
@@ -100,18 +130,50 @@ impl Analyzer {
             p.finish::<()>().map_err(|e| fail(&c, e))?;
             Ok(())
         })?;
-        Ok(Analyzer { ctx, _rt: rt })
+        Ok(Analyzer { ctx, _rt: rt, deadline, spent: Cell::new(false) })
+    }
+
+    /// A call on this analyser was stopped by the time limit: drop it, make a new one for the next file.
+    pub fn is_spent(&self) -> bool {
+        self.spent.get()
+    }
+
+    /// `f`, stopped (Err: the time-limit reason) when it runs past `limit`.
+    fn within<T>(&self, limit: Duration, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        if self.spent.get() {
+            return Err(time_limit_reason());
+        }
+        let set = |v: Option<Instant>| {
+            if let Ok(mut d) = self.deadline.lock() {
+                *d = v;
+            }
+        };
+        let start = Instant::now();
+        set(Some(start + limit));
+        let r = f();
+        set(None);
+        if r.is_err() && start.elapsed() >= limit {
+            self.spent.set(true);
+            return Err(time_limit_reason());
+        }
+        r
     }
 
     /// The analyser's own result (`analyzeOKSource`), or Err(message) if it threw.
     pub fn analyze_raw(&self, path: &str, source: &str) -> Result<Value, String> {
+        self.analyze_raw_within(path, source, time_limit())
+    }
+
+    /// `analyze_raw` with another time limit (tests).
+    #[doc(hidden)]
+    pub fn analyze_raw_within(&self, path: &str, source: &str, limit: Duration) -> Result<Value, String> {
         let base = base_url_for(path);
-        let json: String = self
-            .ctx
-            .with(|c| -> Result<String, String> {
+        let json: String = self.within(limit, || {
+            self.ctx.with(|c| -> Result<String, String> {
                 let f: rquickjs::Function = c.globals().get("__okjs_analyze").map_err(|e| e.to_string())?;
                 f.call((path, source, base)).map_err(|e| format!("{e}: {:?}", c.catch()))
-            })?;
+            })
+        })?;
         let v: Value = serde_json::from_str(&json).map_err(|e| e.to_string())?;
         if let Some(m) = v.get("$error").and_then(Value::as_str) {
             return Err(m.to_string());
@@ -163,7 +225,7 @@ thread_local! {
 pub fn analyze(path: &str, source: &str) -> Result<Value, String> {
     ANALYZER.with(|a| {
         let mut a = a.borrow_mut();
-        if a.is_none() {
+        if a.as_ref().is_none_or(Analyzer::is_spent) {
             *a = Some(Analyzer::new()?);
         }
         Ok(a.as_ref().unwrap().analyze(path, source))

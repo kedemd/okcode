@@ -223,7 +223,8 @@ pub fn okcode_okjs_with_generic(path: &str, src: &str) -> Value {
     }
     A.with(|a| {
         let mut a = a.borrow_mut();
-        if a.is_none() {
+        // a fresh analyser after one the time limit stopped
+        if a.as_ref().is_none_or(okcode_okjs::Analyzer::is_spent) {
             *a = okcode_okjs::Analyzer::new().ok();
         }
         match a.as_ref() {

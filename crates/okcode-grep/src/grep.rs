@@ -761,7 +761,10 @@ fn match_text_buffer(text: &str, matcher: &Matcher, o: &MatchOpts) -> Option<(Ve
     let lowered;
     let needle_owned;
     let (hay, needle): (&[u8], &[u8]) = if fold {
-        lowered = text.as_bytes().to_ascii_lowercase();
+        // (in place on a copy: `to_ascii_lowercase` maps byte by byte through an iterator, several times slower)
+        let mut l = text.as_bytes().to_vec();
+        l.make_ascii_lowercase();
+        lowered = l;
         needle_owned = lit.as_bytes().to_ascii_lowercase();
         (&lowered, &needle_owned)
     } else {

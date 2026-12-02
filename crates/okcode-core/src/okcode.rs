@@ -554,7 +554,8 @@ impl Okcode {
             use crate::workspace::lookup::{stream_filter, stream_key};
             store.prefetch_matching(stream_key(&q, kind.as_deref()), Box::new(stream_filter(q, kind)));
         }
-        let ws = match Workspace::open(id, access.clone(), caps, Some(store.clone()), merged) {
+        // (both callers walk right after: the walk's listing starts beside the record load)
+        let ws = match Workspace::open_with(id, access.clone(), caps, Some(store.clone()), merged, true) {
             Ok(ws) => ws,
             Err(e) => {
                 store.join_prefetch(); // ends before the db can close under it

@@ -56,6 +56,29 @@ pub struct FreshState {
     pub(super) epoch: Arc<AtomicU64>,
     /// the recorded paths (and .gitignore, last), rebuilt when the index generation moves
     paths: Mutex<Option<(u64, Arc<Vec<String>>)>>,
+    /// the open walk's listing, started at open beside the record load (`start_early_walk`); taken by that walk
+    early: Mutex<Option<EarlyWalk>>,
+    /// when the listing the last full walk took over began, and the write epoch then (`take_early_began`)
+    early_used: Mutex<Option<(Instant, u64)>>,
+}
+
+type Listing = (DirList, Option<StatRow>, Instant, Instant);
+
+impl FreshState {
+    pub(super) fn join_early(&self) {
+        if let Some(e) = lock(&self.early).take() {
+            let _ = e.handle.join();
+        }
+    }
+}
+
+/// The listing of the open walk (`fresh_list`'s), already running on a thread of its own.
+pub(super) struct EarlyWalk {
+    skip: Vec<String>,
+    /// when it was started (before its .gitignore stat), and the write epoch then
+    began: Instant,
+    epoch: u64,
+    handle: std::thread::JoinHandle<Option<Listing>>,
 }
 
 /// When the calls of this process arrived, if its host says so (the CLI: its one command arrived when the process
@@ -440,16 +463,55 @@ impl Workspace {
         if !self.fresh_on() || !RECORDING.with(|r| r.get()) {
             return None;
         }
-        // .gitignore first: one changed after this is seen by the next check.
-        let ignore = self.access.stat_tree(&[GITIGNORE.to_string()], &[]).ok()??.0.pop();
-        let began = Instant::now();
-        let mut got = self.access.list_dirs(&[String::new()], true, skip).ok()??;
+        let (mut got, ignore, began, ended) = match self.take_early(skip) {
+            Some(listing) => listing?,
+            None => Self::listing(&*self.access, skip)?,
+        };
         let files = std::mem::take(&mut got.files);
         if !got.dirs.iter().any(|d| d.path.is_empty()) {
             return None;
         }
-        PENDING.with(|p| p.set(Some((got, ignore, began, Instant::now()))));
+        PENDING.with(|p| p.set(Some((got, ignore, began, ended))));
         Some(files)
+    }
+
+    /// The whole tree through listDirs, and .gitignore's stat, for a full walk to record.
+    fn listing(access: &dyn Access, skip: &[String]) -> Option<Listing> {
+        // .gitignore first: one changed after this is seen by the next check.
+        let ignore = access.stat_tree(&[GITIGNORE.to_string()], &[]).ok()??.0.pop();
+        let began = Instant::now();
+        let got = access.list_dirs(&[String::new()], true, skip).ok()??;
+        Some((got, ignore, began, Instant::now()))
+    }
+
+    /// An open that walks right away (`Okcode::add_workspace`): the walk's listing starts now, on a thread of its own,
+    /// while the store's records load. The walk takes it over (`take_early`); its start then counts as the walk's.
+    pub(super) fn start_early_walk(fresh: &FreshState, access: &Arc<dyn Access>, skip: Vec<String>) {
+        let (began, epoch) = (Instant::now(), fresh.epoch.load(Ordering::SeqCst));
+        let (a, sk) = (access.clone(), skip.clone());
+        let Ok(handle) = std::thread::Builder::new().name("okcode-walk".into()).spawn(move || Self::listing(&*a, &sk)) else { return };
+        *lock(&fresh.early) = Some(EarlyWalk { skip, began, epoch, handle });
+    }
+
+    /// The early listing, when there is one for `skip`: Some(its result). Joined either way.
+    fn take_early(&self, skip: &[String]) -> Option<Option<Listing>> {
+        let e = lock(&self.fresh.early).take()?;
+        let got = e.handle.join().ok().flatten();
+        if e.skip != skip {
+            return None;
+        }
+        *lock(&self.fresh.early_used) = Some((e.began, e.epoch));
+        Some(got)
+    }
+
+    /// A full walk that took over the early listing began when that listing did: Some((then, the write epoch then)).
+    pub(super) fn take_early_began(&self) -> Option<(Instant, u64)> {
+        lock(&self.fresh.early_used).take()
+    }
+
+    /// An early listing no walk took over ends before the workspace does.
+    pub(super) fn join_early(&self) {
+        self.fresh.join_early();
     }
 
     pub(super) fn fresh_listed(&self, ignore_text: Option<&str>) {

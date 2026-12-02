@@ -1372,6 +1372,11 @@ impl Workspace {
         let mut guard = ScanGuard { ws: self, ok: false };
         let (began, epoch) = (std::time::Instant::now(), self.fresh.epoch.load(Ordering::SeqCst));
         let result = self.full_scan(o.rewrite, o.rehash);
+        // (a walk that took over the listing started at open began when that listing did)
+        let (began, epoch) = match self.take_early_began() {
+            Some((b, e)) => (began.min(b), epoch.min(e)),
+            None => (began, epoch),
+        };
         self.fresh_scanned(result.is_ok());
         if result.is_ok() {
             self.fresh_walked(began, epoch);
@@ -1502,6 +1507,7 @@ impl Workspace {
             st.builder().stop();
             st.join_prefetch();
         }
+        self.join_early();
         let flushed = self.flush();
         self.scan.flush_closed.store(true, Ordering::SeqCst);
         // the flusher ends: no sender, its queue drained, the thread joined (never schedules again: flusher()

@@ -248,6 +248,12 @@ impl Workspace {
     /// openWorkspace({ id, access, store, options }): validate, merge
     /// options, load the store into the index and hand it the text source. No walk here.
     pub fn open(id: &str, access: Arc<dyn Access>, caps: Caps, store: Option<Arc<Store>>, options: Value) -> Result<Arc<Workspace>> {
+        Self::open_with(id, access, caps, store, options, false)
+    }
+
+    /// `open`; `walk_now`: the caller walks right after (`refresh`), so the walk's listing starts here, beside the
+    /// record load (see `fresh::start_early_walk`).
+    pub fn open_with(id: &str, access: Arc<dyn Access>, caps: Caps, store: Option<Arc<Store>>, options: Value, walk_now: bool) -> Result<Arc<Workspace>> {
         if id.is_empty() {
             return Err(Error::msg("openWorkspace needs an id"));
         }
@@ -259,10 +265,23 @@ impl Workspace {
         let store = if unindexed { None } else { store };
         let read_only = unindexed || !caps.commit;
         let text_max = opts.text_max.unwrap_or(if unindexed { NONE_TEXT_MAX } else { okcode_analysis::TEXT_MAX });
+        let fresh = fresh::FreshState::default();
+        let access: Arc<dyn Access> = Arc::new(fresh::Watched { inner: access, epoch: fresh.epoch.clone() });
+        // (the conditions of `fresh_on`, under which the walk lists through listDirs)
+        if walk_now && store.is_some() && caps.tree && opts.track_new_files {
+            let skip = opts.skip.clone().unwrap_or_else(|| okcode_analysis::access::ListOpts::default().skip);
+            Workspace::start_early_walk(&fresh, &access, skip);
+        }
         let mut ix = state::Index { cache_max_bytes: opts.text_cache_max_bytes, has_store: store.is_some(), ..Default::default() };
         if let Some(st) = &store {
             let __t = std::time::Instant::now();
-            let loaded = st.load()?;
+            let loaded = match st.load() {
+                Ok(l) => l,
+                Err(e) => {
+                    fresh.join_early();
+                    return Err(e);
+                }
+            };
             if std::env::var("OKCODE_TRACE_OPEN").is_ok() { eprintln!("TRACE {} {:.3}s", "load", __t.elapsed().as_secs_f64()); }
             ix.files = loaded.files;
             ix.symbols_pending = !ix.files.is_empty();
@@ -277,8 +296,6 @@ impl Workspace {
         }
         crate::trace_mark("workspace: load");
         let warm_at_start = !ix.files.is_empty();
-        let fresh = fresh::FreshState::default();
-        let access: Arc<dyn Access> = Arc::new(fresh::Watched { inner: access, epoch: fresh.epoch.clone() });
         let ws = Arc::new(Workspace {
             id: id.to_string(),
             access,

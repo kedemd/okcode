@@ -801,11 +801,14 @@ fn key_of_path(p: &str) -> String {
     for last in ["index", "__init__", "mod"] {
         if s == last {
             s = "";
-        } else if let Some(x) = s.strip_suffix(&format!("/{last}")) {
+        } else if let Some(x) = s.strip_suffix(last).and_then(|x| x.strip_suffix('/')) {
             s = x;
         }
     }
-    format!("p:{s}")
+    let mut k = String::with_capacity(2 + s.len());
+    k.push_str("p:");
+    k.push_str(s);
+    k
 }
 
 fn want_rows(rel: &str, probes: &[String]) -> Vec<Value> {

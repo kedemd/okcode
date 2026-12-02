@@ -9,10 +9,11 @@
 //! fallback reads it) the walk's matches with the cursor's (not on the synthetic inputs: on trees that deep a query
 //! cursor takes minutes).
 //!
-//! `robustness_samples` runs on the sources under tests/robust/ (a few seconds). At scale:
+//! `robustness_samples` runs on the sources under tests/robust/ (seconds). At scale:
 //! `OKCODE_FUZZ_DIRS=<dir>[:<dir>…] OKCODE_FUZZ_N=200000 cargo test --release -p okcode-analysis --test robustness
-//! -- --ignored --nocapture` (`OKCODE_FUZZ_SEED`, `OKCODE_FUZZ_TRACE=1` names each variant before it runs, `OKCODE_FUZZ_OUT=<dir>` keeps the failing variants,
-//! `OKCODE_FUZZ_EXTS=php,py` limits the languages).
+//! -- --ignored --nocapture`. `OKCODE_FUZZ_SEED`; `OKCODE_FUZZ_EXTS=php,py` limits the languages; `OKCODE_FUZZ_THREADS`;
+//! `OKCODE_FUZZ_OUT=<dir>` keeps the failing variants; `OKCODE_FUZZ_TRACE=1` times each variant (with OUT, each
+//! thread's current variant is kept in `<dir>/inflight-*`: what a variant that never finishes was).
 use okcode_analysis::treesitter::{extract_for, extract_for_by_queries, ts_matches};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -99,8 +100,18 @@ impl Found {
 
 /// Run every check on one variant (`name` names it in reports; `path` picks the language).
 fn check(found: &Found, path: &str, lang: Lang, name: &str, text: &str, out: Option<&Path>) {
-    found.variants.fetch_add(1, Ordering::Relaxed);
+    let n = found.variants.fetch_add(1, Ordering::Relaxed) + 1;
+    if n % 10_000 == 0 {
+        eprintln!("  {n} variants, {} panics, {} differ", found.panics.lock().unwrap().values().map(|v| v.0).sum::<usize>(), found.differs.lock().unwrap().values().map(|v| v.0).sum::<usize>());
+    }
     let trace = std::env::var_os("OKCODE_FUZZ_TRACE").is_some();
+    if trace {
+        eprintln!("start {name}");
+        // what each thread is on, kept when a variant never finishes
+        if let Some(dir) = out {
+            let _ = std::fs::write(dir.join(format!("inflight-{:?}", std::thread::current().id()).replace(['(', ')'], "")), text);
+        }
+    }
     let t0 = std::time::Instant::now();
     check_timed(found, path, lang, name, text, out);
     if trace {
@@ -232,6 +243,12 @@ fn synthetic(lang: Lang, limit: usize) -> Vec<(String, String)> {
         let n = (limit - head.len()) / (open.len() + close.len());
         rep(head, open, close, n)
     };
+    // nested classes: every symbol's path holds its ancestors' names, so the output grows with the square of the
+    // depth (64 KiB of them: ~30 MB of paths; at the size limit, gigabytes)
+    let classes = |open: &str, close: &str| {
+        let n = (limit.min(64 << 10) - head.len()) / (open.len() + close.len());
+        rep(head, open, close, n)
+    };
     let mut v = vec![
         ("empty".into(), String::new()),
         ("nul".into(), "\0".repeat(1000)),
@@ -254,13 +271,13 @@ fn synthetic(lang: Lang, limit: usize) -> Vec<(String, String)> {
             v.push(("calls".into(), deep("f(", ")")));
             v.push(("closures".into(), deep("function(){", "}")));
             v.push(("concat".into(), format!("<?php $x = {}'a';", "'a' . ".repeat(limit / 7 - 4))));
-            v.push(("classes".into(), deep("class A extends B { function f() { ", "} }")));
+            v.push(("classes".into(), classes("class A extends B { function f() { ", "} }")));
         }
         Lang::Ts | Lang::Js => {
             v.push(("calls".into(), deep("f(", ")")));
             v.push(("arrows".into(), deep("() => (", ")")));
             v.push(("objects".into(), deep("{a:", "}")));
-            v.push(("classes".into(), deep("class A extends B { m() { ", "} }")));
+            v.push(("classes".into(), classes("class A extends B { m() { ", "} }")));
             v.push(("concat".into(), format!("x = {}1;", "1 + ".repeat(limit / 4 - 4))));
             v.push(("jsx".into(), deep("<A>", "</A>")));
         }

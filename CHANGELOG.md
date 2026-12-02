@@ -99,9 +99,13 @@ the later CPU work). The licence tests skip on the published bundle (it trusts o
 - callers: the three tiers read each target's rows once, and a wave of targets at once.
 - **CLI `grep` on a local workspace skips the store, at any size**: with the default store (`<root>/.okcode`) it lists
   the tree and scans the text files with the same grep, without opening okdb, loading the file records or re-indexing
-  (it used to do so only below 10,000 text files / 100 MB), up to 500,000 text files or 2 GB of text: above that
-  every grep would read gigabytes (about 1 s warm, far more from a cold disk), where the trigram index answers a rare
-  term from a few files, so the store path runs. Each file is read, decoded and counted once, in parallel; `at` is
+  (it used to do so only below 10,000 text files / 100 MB). There is no limit on the number of files (500,000 files
+  scanned faster than the indexed path answered, at a fraction of its memory). Past min(8 GB, half the RAM) of text
+  (2 GB when the RAM is unknown) a grep reads at disk speed once the tree no longer fits in memory, where the trigram
+  index answers a rare term from a few files: there the indexed path answers, but only if the workspace's store
+  already exists and has been indexed; otherwise the tree is scanned all the same (a grep never builds the store in
+  front of its answer). `OKCODE_GREP_SCAN_MAX_BYTES` sets that size, higher or lower. A 2.3 GB tree scans in
+  0.4-0.9 s warm and 1.2-1.5 s cold, as rg. Each file is read, decoded and counted once, in parallel; `at` is
   hashed only for the files the answer lists (`--json` and the library: every matching file, since `counts` carries
   each one's `at`; the text answers, which show no `at`: only the files on the page). vscode (20k files, 8-core laptop, load 3.5-5.5,
   medians of 11 alternating rounds; before = the indexed path with the trigram index): rare term 186 -> 100 ms,

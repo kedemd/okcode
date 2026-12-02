@@ -94,7 +94,8 @@ compact by default** (JSON and the library's return values are unchanged).
 - **CLI `grep` does not update the index.** It reads the files as they are (as fresh as the indexed grep after its
   freshness check) but no longer re-indexes changed files or creates a missing store on the way; the next indexed
   command (find, callers, sync, …) does, at any workspace size. A shared `--store`, the store flags (`--license`, `--fts`,
-  `--trigram`, `--embedder-config`) and `OKCODE_GREP_FAST=0` keep the indexed path.
+  `--trigram`, `--embedder-config`) and `OKCODE_GREP_FAST=0` keep the indexed path; so does a tree of more text than
+  min(8 GB, half the RAM) whose store already exists and has been indexed (`OKCODE_GREP_SCAN_MAX_BYTES` sets that size).
 - **grep's trigram index** needs an okdb whose builds park (`capabilities().buildParks`). okcode 2.0 requires
   `@kedem/okdb` `^3.4.1`; a host that passes its own older okdb gets grep's previous path. With one it is built in
   the background for remote stores and for local stores of 10,000+ indexed files or

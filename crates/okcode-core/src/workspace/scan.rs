@@ -908,6 +908,10 @@ impl Workspace {
                 Some(Err(e)) => warn(&r.path, &e),
             }
         }
+        // In path order, the order the store gives the records back in: the index a fresh walk installs is then in the
+        // same order as the one a later process loads, whatever order the filesystem lists a directory in (answers
+        // that keep the index's order, such as refs and importers, are the same on every filesystem and in every process).
+        out.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         crate::trace_mark("walk: filtered");
         Ok(out)
     }

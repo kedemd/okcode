@@ -715,6 +715,11 @@ pub fn drive_build_until(db: &DbHost, ty: &str, name: &str, env: &str, first: Op
     let (mut stepping, mut scanned) = (first.is_none(), Value::Null);
     let mut clear = first.unwrap_or(Value::Bool(true));
     loop {
+        // (before every step, the first included: a build okdb finishes in one step still takes this long)
+        if let (Some(p), true) = (step_pause, stepping) {
+            parked_sleep(p);
+            worked = Instant::now();
+        }
         let req = if stepping { request("fts", None, "buildStep", at()) } else { request("fts", None, "reset", vec![json!(ty), json!(name), clear.clone(), json!(env)]) };
         let mut nap = 0;
         match db.send(&req) {
@@ -755,10 +760,6 @@ pub fn drive_build_until(db: &DbHost, ty: &str, name: &str, env: &str, first: Op
         }
         if nap > 0 {
             parked_sleep(Duration::from_millis(nap));
-        }
-        if let Some(p) = step_pause {
-            parked_sleep(p);
-            worked = Instant::now();
         }
     }
 }

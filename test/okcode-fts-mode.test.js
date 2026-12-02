@@ -34,6 +34,11 @@ describe('fts: symbols', () => {
         try {
             const ws = await oc.addWorkspace('symws', { access: localFs(root), fts: 'symbols' });
 
+            // a fresh local store builds its symbol index in the background after the initial scan: building until
+            // it lands (how long depends on the disk), READY after an explicit sync
+            const s0 = await oc.status('symws');
+            assert.ok(['building', 'ready'].includes(s0.workspaces[0].fts.symbols.status), JSON.stringify(s0.workspaces[0].fts));
+            await ws.sync();
             const s = await oc.status('symws');
             assert.equal(s.workspaces[0].fts.mode, 'symbols');
             assert.equal(s.workspaces[0].fts.files.status, 'absent');

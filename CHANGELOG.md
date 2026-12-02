@@ -224,6 +224,11 @@ the later CPU work). The licence tests skip on the published bundle (it trusts o
 
 **Fixes**
 
+- refs and importers listed the files of a freshly indexed workspace in the order the filesystem lists a directory
+  (ext4: hash order), and in path order once the index came back from the store: the same question answered two ways.
+  A fresh walk now installs the files in path order too.
+- An empty `code_ask` / `okcode ask` answer while the vectors (or the file-text index) are still being built said only
+  "nothing matched": it now says what is still being indexed, as a non-empty answer does.
 - A content index built over an existing store of more than about a thousand files (`tri` after an upgrade, the
   full-text index on `fts: 'symbols'` → `'full'`) never finished: okdb discards a build when a text is still being
   read, and okcode dropped the texts it had already read with it, so it read everything again, over and over (1,501

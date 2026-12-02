@@ -81,4 +81,33 @@ describe('ask() while the vectors are still building', () => {
             await oc.close();
         }
     });
+
+    it('an EMPTY answer while the vectors are building says so too (not just "nothing matched")', async () => {
+        let open;
+        const gate = new Promise((r) => (open = r));
+        const oc = await okcode.open({
+            path: path.join(base, 'okdb-empty'),
+            embedders: { q: { id: 'gated-bow', dims: DIMS, embed: async (t) => { await gate; return Array.isArray(t) ? t.map(bow) : bow(t); } } },
+            active: 'q',
+        });
+        try {
+            const ws = await oc.addWorkspace('app2', { access: localFs(root) });
+            const { identity } = oc.embedders().find((e) => e.active);
+            // no name, doc or text has these words: only the vector eye could answer, and it has nothing yet
+            const question = 'zqxv wvkj qzfx';
+            const vector = bow(question);
+            const early = await ws.ask({ text: question, vector, identity }, { limit: 5 });
+            assert.equal(early.length, 0, JSON.stringify(early));
+            assert.ok(early.vectorsBuilding, 'an ask before the vectors exist is marked');
+            const tools = createTools({ workspace: async () => ws, workspaces: () => [{ id: 'app2', root }] });
+            const text = await tools.render('code_ask', { question, vector, identity });
+            assert.match(text, /nothing in app2 matched/);
+            assert.match(text, /meaning is still being indexed \(\d+ of \d+ files embedded\)/);
+            open();
+            await ws.store.settle();
+        } finally {
+            open();
+            await oc.close();
+        }
+    });
 });

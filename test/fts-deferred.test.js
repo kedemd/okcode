@@ -214,7 +214,7 @@ describe('content indexes of a fresh local store: built after the initial scan',
             const r = cli('status', '--json');
             try { return JSON.parse(r.stdout).workspaces[0].fts; } catch { return null; }
         };
-        const k = spawn(bin, ['sync', '--root', c.root, '--store', c.store, '--trigram', 'on'], { env: { ...process.env, OKCODE_FTS_STEP_MS: '400' }, stdio: 'ignore' });
+        const k = spawn(bin, ['sync', '--root', c.root, '--store', c.store, '--trigram', 'on'], { env: { ...process.env, OKCODE_FTS_STEP_MS: '3000' }, stdio: 'ignore' });
         kids.add(k);
         const exit = new Promise((r) => k.on('exit', () => { kids.delete(k); r(); }));
         // the word index's build is running (built after the symbol index)

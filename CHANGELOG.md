@@ -78,7 +78,7 @@ created outside okcode are seen without a sync, and the first call-graph query a
   trigram index and 311k symbols) 59–60 s wall, 102–106 s CPU (light mode, `--fts symbols`: 87–89 s CPU, 53–54 s
   wall); peak memory 2.64 GB. vscode warm on a light store: callers 135 ms, read 117, outline 153, importers 151.
   Slower spots: `find` on a big repository (vscode 397 ms: it streams every symbol row), grep against ripgrep
-  (django literal 29 vs 23 ms, vscode regex 0.69 vs 0.066 s; the budget, totals and paging are what okcode adds),
+  (vscode common term 0.10 vs 0.06 s, regex 0.21 vs 0.14 s; the budget, totals and paging are what okcode adds),
   and library mode, which runs without jemalloc and uses more CPU than these numbers. Accuracy on the internal
   question set: precision / recall 0.89 / 0.97 on django, 0.69 / 0.81 on WordPress, 0.86 / 0.95 on vscode (12 scored
   questions).
@@ -97,13 +97,22 @@ the later CPU work). The licence tests skip on the published bundle (it trusts o
   (a postings read, then only the chunks holding the rows). A format-3 store (okcode 1.1.0) relinks, nothing else is rebuilt; okcode 1.x on a format-4
   store removes and rebuilds it, embeddings included (UPGRADING).
 - callers: the three tiers read each target's rows once, and a wave of targets at once.
-- **CLI `grep` on a small local workspace skips the store**: below the trigram thresholds (10,000 text files, 100 MB)
-  and with the default store (`<root>/.okcode`), it lists the tree and scans the text files with the same grep, without
-  opening okdb, loading the file records or re-indexing. django: 0.030-0.055 s (was 0.13-0.19 s; rg 0.025 s). Same
-  answers, caps, paging and totals as the indexed grep (differential test, and per-file counts equal to rg's); the JSON
-  says `indexed: false` (and `via: 'target'`: every listed text file is a candidate). With `--license`, `--fts`,
-  `--trigram` or `--embedder-config` the store path runs. `OKCODE_GREP_FAST=0` turns it off. The tree walk is parallel at every directory
-  level (same row order as before).
+- **CLI `grep` on a local workspace skips the store, at any size**: with the default store (`<root>/.okcode`) it lists
+  the tree and scans the text files with the same grep, without opening okdb, loading the file records or re-indexing
+  (it used to do so only below 10,000 text files / 100 MB). Each file is read, decoded and counted once, in parallel,
+  and `at` is hashed only for the files the answer carries. vscode (20k files, 8-core laptop, load 3.5-5.5,
+  medians of 11 alternating rounds; before = the indexed path with the trigram index): rare term 186 -> 100 ms,
+  common term (1,772 files) 467 -> 104 ms, `import` (15,950 files) 909 -> 148 ms, a regex without a literal
+  953 -> 211 ms, peak memory 243-575 MB -> 42-97 MB; rg 60 / 61 / 84 / 140 ms. django and WordPress (already
+  store-less): 34-80 ms -> 28-44 ms (rg 23-37 ms). Same answers, caps, paging, totals and `at` as the indexed grep
+  (differential tests; a file changed, created or deleted just before the grep is seen as it is on disk); the JSON
+  says `indexed: false`, `via: 'direct'` and `candidates` = the files read. With `--license`, `--fts`, `--trigram`
+  or `--embedder-config`, or a shared `--store`, the store path runs. `OKCODE_GREP_FAST=0` turns it off. The tree
+  walk is parallel at every directory level (same row order as before).
+- **grep matching**: a regex searches the whole text and tests only the lines it points at (vscode `[a-z]{25,}`
+  1.4 -> 0.9 s CPU); `--output matches` tallies files in parallel; the indexed path hashes and decodes the texts it
+  loads in parallel and keeps its text cache order in O(log n) instead of O(n) per file (vscode `import` with
+  `OKCODE_GREP_FAST=0`: 840 -> 560 ms wall, about the same CPU).
 - **grep's trigram index is built only where it pays** (`trigram: 'auto'`, the default): for remote stores, and for
   local ones from 10,000 indexed files (`trigramMinFiles`) or 100 MB of indexed text (`trigramMinBytes`); it is dropped
   when a store shrinks below 80% of both. Below that grep narrows literals with the word index (as fast as the trigram

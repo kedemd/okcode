@@ -91,10 +91,10 @@ compact by default** (JSON and the library's return values are unchanged).
   plus re-embedding everything). Keep one okcode version per store; a downgrade costs a full re-index.
 - **`OKCODE_BUSY`**: a call-graph question (callers, callees, impact, importers, refs, …) while another process relinks
   the same store waits up to 10 s, then rejects with `OKCODE_BUSY` (naming that process). Retry it.
-- **CLI `grep` on a small workspace does not update the index.** It reads the files as they are (as fresh as the
-  indexed grep after its freshness check) but no longer re-indexes changed files or creates a missing store on the
-  way; the next indexed command (find, callers, sync, …) does. Larger workspaces (10,000+ text files or 100 MB+), a
-  shared `--store`, and `OKCODE_GREP_FAST=0` keep the indexed path.
+- **CLI `grep` does not update the index.** It reads the files as they are (as fresh as the indexed grep after its
+  freshness check) but no longer re-indexes changed files or creates a missing store on the way; the next indexed
+  command (find, callers, sync, …) does, at any workspace size. A shared `--store`, the store flags (`--license`, `--fts`,
+  `--trigram`, `--embedder-config`) and `OKCODE_GREP_FAST=0` keep the indexed path.
 - **grep's trigram index** needs an okdb whose builds park (`capabilities().buildParks`). okcode 2.0 requires
   `@kedem/okdb` `^3.4.1`; a host that passes its own older okdb gets grep's previous path. With one it is built in
   the background for remote stores and for local stores of 10,000+ indexed files or

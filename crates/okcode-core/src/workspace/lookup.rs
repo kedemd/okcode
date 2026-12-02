@@ -541,7 +541,15 @@ pub(crate) fn stream_key(q: &str, kind: Option<&str>) -> String {
 fn contains_ci(hay: &str, q: &str) -> bool {
     if hay.is_ascii() && q.is_ascii() {
         let (h, n) = (hay.as_bytes(), q.as_bytes());
-        return n.is_empty() || (n.len() <= h.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n)));
+        if n.is_empty() {
+            return true;
+        }
+        if n.len() > h.len() {
+            return false;
+        }
+        // (a window that can match starts with the needle's first byte in either case: memchr finds those)
+        let (lo, up) = (n[0].to_ascii_lowercase(), n[0].to_ascii_uppercase());
+        return memchr::memchr2_iter(lo, up, &h[..=h.len() - n.len()]).any(|i| h[i..i + n.len()].eq_ignore_ascii_case(n));
     }
     hay.to_lowercase().contains(q)
 }
@@ -1949,4 +1957,31 @@ fn lk_symbol_row<O: JsObj + ?Sized>(s: &O, _rel: &str, outline: bool) -> Value {
         row = Value::Object(m);
     }
     row
+}
+
+#[cfg(test)]
+mod tests {
+    /// The windowed test it replaced, ASCII case-insensitively.
+    fn contains_ci_windows(hay: &str, q: &str) -> bool {
+        let (h, n) = (hay.as_bytes(), q.as_bytes());
+        n.is_empty() || (n.len() <= h.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n)))
+    }
+
+    #[test]
+    fn contains_ci_is_the_windowed_test() {
+        let alphabet = b"aAbBzZ_.-0 ";
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        for _ in 0..200_000 {
+            let hay: String = (0..next(12)).map(|_| alphabet[next(alphabet.len())] as char).collect();
+            let q: String = (0..next(4)).map(|_| alphabet[next(alphabet.len())] as char).collect();
+            assert_eq!(super::contains_ci(&hay, &q), contains_ci_windows(&hay, &q), "{hay:?} {q:?}");
+        }
+        assert!(super::contains_ci("TextModel", "textmodel") && super::contains_ci("aTEXTb", "text") && !super::contains_ci("tex", "text"));
+    }
 }

@@ -676,6 +676,7 @@ name = "okcode-core"
 version = "0.0.1"
 dependencies = [
  "indexmap",
+ "memchr",
  "okcode-analysis",
  "okcode-okdb",
  "rayon",

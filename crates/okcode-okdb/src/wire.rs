@@ -536,7 +536,7 @@ impl<'a> Pull<'a> {
         }))
     }
     /// A string's bytes, not decoded (consumed), or None (nothing consumed) if the next value is not a string.
-    fn str_bytes(&mut self) -> Result<Option<&'a [u8]>, String> {
+    pub fn str_bytes(&mut self) -> Result<Option<&'a [u8]>, String> {
         let t = self.peek()?;
         let n = match t {
             0xa0..=0xbf => {

@@ -2294,7 +2294,6 @@ impl Store {
                 p.skip()?;
                 continue;
             };
-            let k = k.into_owned();
             let num = |p: &mut Pull| -> std::result::Result<Option<f64>, String> { Ok(p.value()?.and_then(|v| v.as_f64())) };
             let flag = |p: &mut Pull| -> std::result::Result<Option<bool>, String> { Ok(p.value()?.and_then(|v| v.as_bool())) };
             let text = |p: &mut Pull| -> std::result::Result<Option<String>, String> {
@@ -2306,7 +2305,7 @@ impl Store {
                     }
                 })
             };
-            match k.as_str() {
+            match &*k {
                 "size" => r.size = num(p)?.unwrap_or(0.0) as u64,
                 "mtime" => r.mtime = num(p)?,
                 "lines" => r.lines = num(p)?.unwrap_or(0.0) as u64,
@@ -3093,12 +3092,13 @@ impl Store {
             let Some(n) = p.map_len().map_err(bad)? else { return Ok(()) };
             let (mut name, mut path, mut doc, mut kind) = (None, None, None, None);
             for _ in 0..n {
-                let k = p.str().map_err(bad)?;
-                let slot = match k.as_deref() {
-                    Some("name") => Some(&mut name),
-                    Some("path") => Some(&mut path),
-                    Some("doc") => Some(&mut doc),
-                    Some("kind") => Some(&mut kind),
+                // (keys compared as bytes: a key that is not valid UTF-8 decodes to none of these)
+                let k = p.str_bytes().map_err(bad)?;
+                let slot = match k {
+                    Some(b"name") => Some(&mut name),
+                    Some(b"path") => Some(&mut path),
+                    Some(b"doc") => Some(&mut doc),
+                    Some(b"kind") => Some(&mut kind),
                     _ => None,
                 };
                 match slot {

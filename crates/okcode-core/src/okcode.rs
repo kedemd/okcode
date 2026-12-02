@@ -629,6 +629,7 @@ impl Okcode {
         };
         crate::trace_mark("refresh");
         self.reg_patch(id, json!({ "lastSync": now_ms(), "lastScan": sync_result(id, &r, now_ms() - t0) }))?;
+        crate::trace_mark("registry patched");
         if let Some(s) = &opened.store {
             self.learn_dims(s)?;
         }

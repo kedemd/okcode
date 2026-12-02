@@ -751,12 +751,14 @@ impl Workspace {
             Some(rows) => rows,
             None => self.access.list(&lo).map_err(Error::msg)?.rows,
         };
+        crate::trace_mark("walk: listed");
         let gi_text = match self.access.read(&[".gitignore".to_string()]) {
             Ok(got) => got.into_iter().find(|(p, _)| p == ".gitignore").map(|(_, b)| String::from_utf8_lossy(&b).into_owned()),
             Err(_) => None,
         };
         let gitignored = Gitignore::compile(gi_text.as_deref().unwrap_or(""));
         self.fresh_listed(gi_text.as_deref());
+        crate::trace_mark("walk: dirs recorded");
         // (in parallel, in order; the warnings after, in order)
         use rayon::prelude::*;
         let access = &self.access;
@@ -781,6 +783,7 @@ impl Workspace {
                 Err((path, e)) => warn(&path, &e),
             }
         }
+        crate::trace_mark("walk: filtered");
         Ok(out)
     }
 
@@ -794,8 +797,10 @@ impl Workspace {
         let rows = rows?;
         let mut seen: HashSet<String> = HashSet::new();
         let reparsed = self.take_rows(&rows, rewrite, rehash, &mut seen)?;
+        crate::trace_mark("walk: rows taken");
         let mut ix = self.write_ix();
         let removed = ix.drop_where(|rel| !seen.contains(rel));
+        crate::trace_mark("walk: removed");
         ix.last_scan_at = now_ms();
         let mut out = json!({
             "scanned": rows.len(),
@@ -1354,6 +1359,7 @@ impl Workspace {
                 let ix = self.read_ix();
                 ix.files.values().filter(|f| f.indexed).fold((0u64, 0u64), |(n, b), f| (n + 1, b + f.size))
             };
+            crate::trace_mark("walk: flushed");
             st.scan_done(files, bytes);
             // and a call graph never built, too
             self.build_calls_soon();

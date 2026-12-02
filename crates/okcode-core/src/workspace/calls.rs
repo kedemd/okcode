@@ -1035,6 +1035,17 @@ fn version_of(f: &FileRecord) -> String {
     format!("{}|{}|{RESOLVER_VERSION}", f.hash.as_deref().unwrap_or(""), f.analyzer_version.as_deref().unwrap_or(""))
 }
 
+/// `version_of(f) == v`, without building the string.
+fn is_version_of(v: &str, f: &FileRecord) -> bool {
+    let (h, a) = (f.hash.as_deref().unwrap_or(""), f.analyzer_version.as_deref().unwrap_or(""));
+    v.len() == h.len() + a.len() + RESOLVER_VERSION.len() + 2
+        && v.as_bytes().starts_with(h.as_bytes())
+        && v.as_bytes()[h.len()] == b'|'
+        && v.as_bytes()[h.len() + 1..].starts_with(a.as_bytes())
+        && v.as_bytes()[h.len() + 1 + a.len()] == b'|'
+        && v.as_bytes().ends_with(RESOLVER_VERSION.as_bytes())
+}
+
 /// One caller found by the walk.
 pub(crate) struct Node {
     pub depth: usize,
@@ -1298,7 +1309,7 @@ impl Workspace {
     /// The files to resolve and those gone, by what the link table says it holds (`later` ones apart).
     fn sync_needed(&self, done: &HashMap<String, (String, String)>, st: &State) -> (bool, Vec<String>, Vec<String>) {
         let ix = self.read_ix();
-        let stale = |f: &FileRecord| st.all || st.now.contains(&f.rel) || done.get(&f.rel).map_or(true, |d| d.0 != version_of(f));
+        let stale = |f: &FileRecord| st.all || st.now.contains(&f.rel) || done.get(&f.rel).map_or(true, |d| !is_version_of(&d.0, f));
         let dirty: Vec<String> = ix.files.values().filter(|f| f.indexed && stale(f)).map(|f| f.rel.clone()).collect();
         let removed: Vec<String> = done.keys().filter(|r| *r != SYNC_ROW && *r != MODS_ROW && !ix.files.get(*r).is_some_and(|f| f.indexed)).cloned().collect();
         drop(ix);
@@ -1435,6 +1446,7 @@ impl Workspace {
         let _one = crate::db::parked(|| self.calls.sync.lock().unwrap_or_else(|e| e.into_inner()));
         {
             let done = store.callfiles()?;
+            crate::trace_mark("calls: callfiles read");
             let st = State::of(&done);
             // (a step also takes pending work over; nothing else is pending-only work)
             if !self.sync_needed(&done, &st).0 && st.later.is_empty() {
@@ -2104,12 +2116,15 @@ impl Workspace {
         self.ensure_open_files()?;
         let store = self.store.clone().ok_or_else(|| Error::msg("callers needs a store"))?;
         self.calls_sync()?;
+        crate::trace_mark("callers: call graph checked");
         let targets = self.call_targets(&store, query)?;
+        crate::trace_mark("callers: targets");
         if targets.is_empty() {
             return Ok(json!({ "ok": false, "reason": format!("no symbol named \"{query}\" in this workspace") }));
         }
         let seeds: Vec<(String, String)> = targets.iter().map(|(rel, path, name)| (format!("{rel}#{path}"), name.clone())).collect();
         let w = walk_callers(&store, &seeds, o.depth, o.include_ambiguous, o.limit)?;
+        crate::trace_mark("callers: walked");
         let (nodes, capped, sites_total) = (&w.sure.nodes, w.sure.capped, w.sure.sites);
         // Name-only call sites of the target's name that could not be bound: reported, never counted as callers.
         let mut ambiguous: Vec<Value> = Vec::new();
@@ -2520,6 +2535,28 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_version_of_is_the_string() {
+        let vals = [None, Some(""), Some("a"), Some("|"), Some("ab|c"), Some("r14"), Some("A1B2")];
+        let mut stored: Vec<String> = vec!["".into(), "|".into(), "||".into(), "||r14".into(), "r14".into(), "a||r14".into(), "a|r14|r14".into()];
+        for h in vals {
+            for a in vals {
+                let f = FileRecord { hash: h.map(String::from), analyzer_version: a.map(String::from), ..Default::default() };
+                stored.push(version_of(&f));
+                stored.push(format!("{}x", version_of(&f)));
+                stored.push(version_of(&f).replacen('|', "/", 1));
+            }
+        }
+        for h in vals {
+            for a in vals {
+                let f = FileRecord { hash: h.map(String::from), analyzer_version: a.map(String::from), ..Default::default() };
+                for v in &stored {
+                    assert_eq!(is_version_of(v, &f), *v == version_of(&f), "{v:?} {h:?} {a:?}");
+                }
+            }
+        }
+    }
 
     fn refs_in(f: &FileRecord) -> Vec<Value> {
         match f.extra_get("references") {

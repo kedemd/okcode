@@ -2526,13 +2526,54 @@ impl Store {
     }
 
     pub fn callfiles(&self) -> Result<HashMap<String, (String, String)>> {
-        let mut out = HashMap::new();
         self.ids_ensure();
-        self.scan_rows(CALLFILES, |rel, v| {
-            let h = v.get("hash").and_then(Value::as_str).unwrap_or("").to_string();
-            let g = v.get("sig").and_then(Value::as_str).unwrap_or("").to_string();
-            out.insert(rel, (h, g));
+        // read in place (key-ordered ranges on threads of their own); the ordinary way when this okdb cannot
+        let parts = self.scan_rows_raw_par(CALLFILES, &Vec::new, &|out: &mut Vec<(String, (String, String))>, rel, p| {
+            let bad = |e: String| Error::msg(format!("okdb reply: {e}"));
+            // (what `v.get(k).and_then(Value::as_str).unwrap_or("")` of the decoded row gives: the last entry of a
+            // repeated key, an undefined one being no entry, a value that is not a string "")
+            let (mut h, mut g) = (String::new(), String::new());
+            if let Some(n) = p.map_len().map_err(bad)? {
+                for _ in 0..n {
+                    let slot = match p.str().map_err(bad)? {
+                        Some(k) if k == "hash" => Some(&mut h),
+                        Some(k) if k == "sig" => Some(&mut g),
+                        Some(_) => None,
+                        None => {
+                            p.skip().map_err(bad)?;
+                            None
+                        }
+                    };
+                    let Some(slot) = slot else {
+                        p.skip().map_err(bad)?;
+                        continue;
+                    };
+                    match p.str().map_err(bad)? {
+                        Some(t) => *slot = t.into_owned(),
+                        None => {
+                            if p.value().map_err(bad)?.is_some() {
+                                slot.clear();
+                            }
+                        }
+                    }
+                }
+            }
+            out.push((rel.to_string(), (h, g)));
+            Ok(())
         })?;
+        let mut out = HashMap::new();
+        match parts {
+            Some(parts) => {
+                out.reserve(parts.iter().map(Vec::len).sum());
+                // (in key order, as the scan hands them over: a key seen twice keeps its last row)
+                out.extend(parts.into_iter().flatten());
+            }
+            None => self.scan_rows(CALLFILES, |rel, v| {
+                let h = v.get("hash").and_then(Value::as_str).unwrap_or("").to_string();
+                let g = v.get("sig").and_then(Value::as_str).unwrap_or("").to_string();
+                out.insert(rel, (h, g));
+            })?,
+        }
         Ok(out)
     }
 

@@ -41,8 +41,8 @@ pub struct Index {
     pub store_errors: IndexMap<String, String>,
     /// rel -> reason: files the last walk found but could not take in
     pub scan_warnings: IndexMap<String, String>,
-    /// rels whose record holds `content`, least recently touched first -> byte length
-    pub content_lru: IndexMap<String, usize>,
+    /// rels whose record holds `content` -> byte length, least recently touched first
+    pub content_lru: Lru,
     pub cached_bytes: usize,
     /// opts.textCacheMaxBytes (copied here so eviction needs no Options)
     pub cache_max_bytes: usize,
@@ -50,6 +50,51 @@ pub struct Index {
     pub has_store: bool,
     /// some records still have `syms_pending` (their symbols are in the store, not here yet)
     pub symbols_pending: bool,
+}
+
+/// The text cache's recency order: rel -> byte length, oldest first. Every operation is O(log n) (an
+/// `IndexMap::shift_remove` per touch was O(n): a grep over thousands of cached files paid it per file).
+#[derive(Default)]
+pub struct Lru {
+    /// rel -> (byte length, stamp)
+    by_rel: HashMap<String, (usize, u64)>,
+    /// stamp -> rel, oldest first
+    order: std::collections::BTreeMap<u64, String>,
+    next: u64,
+}
+
+impl Lru {
+    pub fn len(&self) -> usize {
+        self.by_rel.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_rel.is_empty()
+    }
+
+    /// Forget `rel`; its byte length if it was there.
+    pub fn remove(&mut self, rel: &str) -> Option<usize> {
+        let (bytes, stamp) = self.by_rel.remove(rel)?;
+        self.order.remove(&stamp);
+        Some(bytes)
+    }
+
+    /// `rel` as the most recent (moved there if it was already in).
+    pub fn insert(&mut self, rel: String, bytes: usize) {
+        self.remove(&rel);
+        let stamp = self.next;
+        self.next += 1;
+        self.order.insert(stamp, rel.clone());
+        self.by_rel.insert(rel, (bytes, stamp));
+    }
+
+    /// The oldest entry other than `keep`, removed.
+    pub fn pop_oldest_except(&mut self, keep: &str) -> Option<(String, usize)> {
+        let stamp = self.order.iter().find(|(_, r)| r.as_str() != keep).map(|(s, _)| *s)?;
+        let rel = self.order.remove(&stamp)?;
+        let (bytes, _) = self.by_rel.remove(&rel)?;
+        Some((rel, bytes))
+    }
 }
 
 pub fn sha1_upper(buf: &[u8]) -> String {
@@ -65,7 +110,7 @@ impl Index {
 
     /// cacheContent(record, text)
     pub fn cache_content(&mut self, rel: &str, text: Arc<str>) {
-        if let Some(had) = self.content_lru.shift_remove(rel) {
+        if let Some(had) = self.content_lru.remove(rel) {
             self.cached_bytes -= had;
         }
         let bytes = text.len();
@@ -78,31 +123,23 @@ impl Index {
 
     /// Mark a cached text as just used (most recent in the LRU); no-op if it is not cached.
     pub fn touch_content(&mut self, rel: &str) {
-        if let Some(bytes) = self.content_lru.shift_remove(rel) {
+        if let Some(bytes) = self.content_lru.remove(rel) {
             self.content_lru.insert(rel.to_string(), bytes);
         }
     }
 
     /// forgetContent(rel) — accounting only (the caller drops/clears the record)
     pub fn forget_content(&mut self, rel: &str) {
-        if let Some(had) = self.content_lru.shift_remove(rel) {
+        if let Some(had) = self.content_lru.remove(rel) {
             self.cached_bytes -= had;
         }
     }
 
     /// evictContentOverBudget(keep)
     pub fn evict_over_budget(&mut self, keep: &str) {
-        if self.cached_bytes <= self.cache_max_bytes {
-            return;
-        }
         // Oldest first, skipping only `keep`: O(evicted), not O(cache) per insert.
-        let mut i = 0;
-        while self.cached_bytes > self.cache_max_bytes && i < self.content_lru.len() {
-            if self.content_lru.get_index(i).map_or(false, |(k, _)| k == keep) {
-                i += 1;
-                continue;
-            }
-            let Some((rel, bytes)) = self.content_lru.shift_remove_index(i) else { break };
+        while self.cached_bytes > self.cache_max_bytes {
+            let Some((rel, bytes)) = self.content_lru.pop_oldest_except(keep) else { break };
             if let Some(r) = self.files.get_mut(&rel) {
                 r.content = None;
             }
@@ -185,4 +222,26 @@ pub fn prepare_ingest(rel: &str, size: u64, mtime: Option<f64>, row_hash: Option
     };
     let rec = FileRecord::from_extract(rel, size, mtime, hash, parsed, lossless);
     (rec, text.map(Arc::from))
+}
+
+#[cfg(test)]
+mod lru_tests {
+    use super::Lru;
+
+    #[test]
+    fn oldest_first_touch_and_keep() {
+        let mut l = Lru::default();
+        for (i, r) in ["a", "b", "c", "d"].iter().enumerate() {
+            l.insert(r.to_string(), i + 1);
+        }
+        l.insert("b".into(), 2); // touched: now the most recent
+        assert_eq!(l.remove("c"), Some(3));
+        assert_eq!(l.remove("c"), None);
+        assert_eq!(l.len(), 3);
+        assert_eq!(l.pop_oldest_except("a"), Some(("d".into(), 4)));
+        assert_eq!(l.pop_oldest_except("zz"), Some(("a".into(), 1)));
+        assert_eq!(l.pop_oldest_except("b"), None);
+        assert_eq!(l.pop_oldest_except("x"), Some(("b".into(), 2)));
+        assert!(l.is_empty());
+    }
 }

@@ -57,6 +57,13 @@ created outside okcode are seen without a sync, and the first call-graph query a
   identical (checked for every record of 13 corpora, and by a permanent test).
 - **grep reads, decodes and counts its candidates in parallel** and hashes only files that match: a regex without a
   literal takes about half the wall time (django 152 → 65 ms) for roughly 45% more CPU (222 → 329 ms).
+- **`find` on a big repository reads only the symbols that contain the query**, when okdb can filter a range read by
+  text (the range `match` option; the C bridge lists `rangeMatch` in its `features`; the okdb release after 3.4.1):
+  okdb tests each stored symbol's name, path and doc before decoding it and sends only the hits, and okcode still
+  ranks exactly as before (same answers, checked over 225 outputs on vscode, django and WordPress). vscode warm
+  `find TextModel`: 9.6G → 2.9G instructions, 2.8 → 1.2 s CPU, wall about halved; django `find QuerySet` 1.8G →
+  0.8G; WordPress 0.80G → 0.46G. A query that occurs in nearly every symbol (`find e`) gains nothing. With okdb 3.4.1
+  (no `rangeMatch`) `find` reads every symbol as before; `OKCODE_RANGE_MATCH=0` does the same on a newer okdb.
 - The CLI's **`find` starts its symbol scan as soon as the store is open** (django warm find 133 → 116 ms at the time
   of that change).
 - The strict directory scan reads each directory once instead of twice.

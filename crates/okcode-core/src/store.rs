@@ -962,6 +962,8 @@ pub struct Store {
     ids_loading: Mutex<()>,
     /// a symbol scan started before it is asked for (`prefetch_matching`)
     prefetch: Mutex<Option<Prefetch>>,
+    /// okdb filters range reads by text (`range_match_supported`)
+    range_match: bool,
 }
 
 /// `symbols_matching` running ahead: what it was asked as, the writes begun (= finished) when it started, its thread.
@@ -1044,6 +1046,16 @@ pub struct FtsCaps {
     pub query: bool,
     /// builds park on a pending resolver, one owner per index, READY fenced (fts-trigram.md §16)
     pub parks: bool,
+}
+
+/// Does this okdb filter a range read by text (the range `match` option; `bridge.info` lists `rangeMatch` in `features`)? An
+/// okdb without the list cannot. `OKCODE_RANGE_MATCH=0` turns its use off (tests compare both paths).
+fn range_match_supported(db: &Arc<DbHost>) -> bool {
+    if std::env::var_os("OKCODE_RANGE_MATCH").is_some_and(|v| v == "0") {
+        return false;
+    }
+    let info = db.call("bridge", None, "info", vec![]).ok();
+    info.as_ref().and_then(|v| v.get("features")).and_then(Value::as_array).is_some_and(|f| f.iter().any(|x| x.as_str() == Some("rangeMatch")))
 }
 
 /// None = this okdb has no `capabilities()` (or it threw): probe as before.
@@ -1402,6 +1414,7 @@ impl Store {
         // A fresh store over the native local filesystem builds its symbol index after the initial scan too (as the
         // content indexes below): updated file by file it commits after every batch of the scan.
         let early_caps = fts_caps(&db);
+        let range_match = range_match_supported(&db);
         let sym_entry = builder.entry_of(SYMBOLS, FTS_NAME);
         let sym_bg = drains && early_caps.is_some_and(|c| c.parks);
         let sym_deferred = !has_files && opts.defer_content && access.local() && sym_bg && sym_entry.is_none();
@@ -1543,6 +1556,7 @@ impl Store {
             sym_writes: Default::default(),
             ids_loading: Mutex::new(()),
             prefetch: Mutex::new(None),
+            range_match,
         };
         for p in &opts.profiles {
             store.ensure_profile(p)?;
@@ -2145,11 +2159,12 @@ impl Store {
     /// entry handed over as its key and a cursor at its value. Ok(false) = this bridge cannot hand
     /// over raw replies (use `scan_rows`).
     fn scan_rows_raw(&self, ty: &str, each: &mut dyn FnMut(&str, &mut Pull) -> Result<()>) -> Result<bool> {
-        self.scan_rows_raw_range(ty, None, None, each)
+        self.scan_rows_raw_range(ty, None, None, None, each)
     }
 
-    /// `scan_rows_raw` over the rows of `ty` with keys in [`from`, `to`) (None: unbounded).
-    fn scan_rows_raw_range(&self, ty: &str, from: Option<&Value>, to: Option<&Value>, each: &mut dyn FnMut(&str, &mut Pull) -> Result<()>) -> Result<bool> {
+    /// `scan_rows_raw` over the rows of `ty` with keys in [`from`, `to`) (None: unbounded); with `filter`, only the rows okdb's
+    /// range `match` option keeps (pass one only when `range_match`).
+    fn scan_rows_raw_range(&self, ty: &str, from: Option<&Value>, to: Option<&Value>, filter: Option<&Value>, each: &mut dyn FnMut(&str, &mut Pull) -> Result<()>) -> Result<bool> {
         let bad = |e: String| Error::msg(format!("okdb reply: {e}"));
         let mut after: Option<String> = None;
         let mut first = true;
@@ -2163,6 +2178,9 @@ impl Store {
             }
             if let (true, Some(f)) = (first, from) {
                 opts.insert("start".into(), f.clone());
+            }
+            if let Some(m) = filter {
+                opts.insert("match".into(), m.clone());
             }
             first = false;
             if let Some(k) = after.take() {
@@ -2234,11 +2252,16 @@ impl Store {
     /// rows a single scan would have handed over, in the same order). A small type is one range. Ok(None) = this
     /// okdb cannot read in place (the caller scans the ordinary way).
     fn scan_rows_raw_par<V: Send>(&self, ty: &str, make: &(dyn Fn() -> V + Sync), visit: &(dyn Fn(&mut V, &str, &mut Pull) -> Result<()> + Sync)) -> Result<Option<Vec<V>>> {
+        self.scan_rows_raw_par_where(ty, None, make, visit)
+    }
+
+    /// [`scan_rows_raw_par`] with okdb's range `match` option (`filter`, see `scan_rows_raw_range`).
+    fn scan_rows_raw_par_where<V: Send>(&self, ty: &str, filter: Option<&Value>, make: &(dyn Fn() -> V + Sync), visit: &(dyn Fn(&mut V, &str, &mut Pull) -> Result<()> + Sync)) -> Result<Option<Vec<V>>> {
         let total = self.env_call("getCount", vec![json!(ty), json!({})]).ok().and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let parts = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(total / PAR_SCAN_MIN).max(1);
         if parts == 1 {
             let mut v = make();
-            let ok = self.scan_rows_raw(ty, &mut |k, p| visit(&mut v, k, p))?;
+            let ok = self.scan_rows_raw_range(ty, None, None, filter, &mut |k, p| visit(&mut v, k, p))?;
             return Ok(ok.then(|| vec![v]));
         }
         // The ranges are bounded by KEYS (the key at every chunk-th position): rows written meanwhile fall in one range,
@@ -2261,7 +2284,7 @@ impl Store {
         let range = move |i: usize| -> Result<(bool, V)> {
             let mut v = make();
             let (from, to) = (i.checked_sub(1).map(|j| &bounds[j]), bounds.get(i));
-            let ok = self.scan_rows_raw_range(ty, from, to, &mut |k, p| visit(&mut v, k, p))?;
+            let ok = self.scan_rows_raw_range(ty, from, to, filter, &mut |k, p| visit(&mut v, k, p))?;
             Ok((ok, v))
         };
         let got: Vec<Result<(bool, V)>> = std::thread::scope(|s| {
@@ -3088,9 +3111,12 @@ impl Store {
 
     /// The stored symbols for which `keep(name, path, doc, kind)` holds, streamed: each row's few
     /// string fields are read in place and only kept rows are decoded (no symbol table in memory).
-    pub fn symbols_matching(&self, keep: &(dyn Fn(&str, &str, &str, &str) -> bool + Sync)) -> Result<Vec<Value>> {
+    /// `text` (lowercase, non-empty): `keep` holds only for rows whose name, path or doc contains it, case-insensitively —
+    /// then an okdb that can (`range_match`) sends only those rows; `keep` still decides every row it sends.
+    pub fn symbols_matching(&self, keep: &(dyn Fn(&str, &str, &str, &str) -> bool + Sync), text: Option<&str>) -> Result<Vec<Value>> {
         let bad = |e: String| Error::msg(format!("okdb reply: {e}"));
-        let parts = self.scan_rows_raw_par(SYMBOLS, &Vec::new, &|out: &mut Vec<Value>, _, p| {
+        let filter = text.filter(|t| self.range_match && !t.is_empty()).map(|t| json!({ "fields": ["name", "path", "doc"], "contains": t, "ignoreCase": true }));
+        let parts = self.scan_rows_raw_par_where(SYMBOLS, filter.as_ref(), &Vec::new, &|out: &mut Vec<Value>, _, p| {
             let start = p.pos();
             let Some(n) = p.map_len().map_err(bad)? else { return Ok(()) };
             let (mut name, mut path, mut doc, mut kind) = (None, None, None, None);
@@ -3148,12 +3174,12 @@ impl Store {
 
     /// Start `symbols_matching(keep)` now on a thread of its own, for a question that asks it (as `key`) once the
     /// workspace is loaded and walked: the scan runs alongside both. `symbols_matching_as` takes it.
-    pub fn prefetch_matching(self: &Arc<Self>, key: String, keep: Box<dyn Fn(&str, &str, &str, &str) -> bool + Send + Sync>) {
+    pub fn prefetch_matching(self: &Arc<Self>, key: String, keep: Box<dyn Fn(&str, &str, &str, &str) -> bool + Send + Sync>, text: Option<String>) {
         let Some(at) = self.writes_quiet() else {
             return; // a write in flight: whatever it read could be half of it
         };
         let st = self.clone();
-        if let Ok(handle) = std::thread::Builder::new().name("okcode-prefetch".into()).spawn(move || st.symbols_matching(&*keep)) {
+        if let Ok(handle) = std::thread::Builder::new().name("okcode-prefetch".into()).spawn(move || st.symbols_matching(&*keep, text.as_deref())) {
             if let Some(old) = self.prefetch.lock().unwrap_or_else(|e| e.into_inner()).replace(Prefetch { key, at, handle }) {
                 let _ = old.handle.join();
             }
@@ -3162,7 +3188,7 @@ impl Store {
 
     /// `symbols_matching(keep)`: the prefetched answer when it was asked as `key`, nothing was written to the
     /// symbols since it started, and the caller has nothing unwritten (`settled`); else read now.
-    pub fn symbols_matching_as(&self, key: &str, keep: &(dyn Fn(&str, &str, &str, &str) -> bool + Sync), settled: bool) -> Result<Vec<Value>> {
+    pub fn symbols_matching_as(&self, key: &str, keep: &(dyn Fn(&str, &str, &str, &str) -> bool + Sync), text: Option<&str>, settled: bool) -> Result<Vec<Value>> {
         let mut slot = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
         // one that cannot answer this is not waited for (it is joined when the workspace closes)
         if slot.as_ref().is_some_and(|p| settled && p.key == key && self.writes_quiet() == Some(p.at)) {
@@ -3178,7 +3204,7 @@ impl Store {
         } else {
             drop(slot);
         }
-        self.symbols_matching(keep)
+        self.symbols_matching(keep, text)
     }
 
     /// The symbol writes begun so far, when every one of them has finished.

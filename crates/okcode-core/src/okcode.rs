@@ -552,7 +552,7 @@ impl Okcode {
         let store = Arc::new(Store::open(self.db.clone(), access.clone(), StoreOptions { id: id.to_string(), profiles, fts, log: self.log.clone(), defer_content: true, trigram })?);
         if let Some((q, kind)) = self.lock().find_prefetch.take() {
             use crate::workspace::lookup::{stream_filter, stream_key};
-            store.prefetch_matching(stream_key(&q, kind.as_deref()), Box::new(stream_filter(q, kind)));
+            store.prefetch_matching(stream_key(&q, kind.as_deref()), Box::new(stream_filter(q.clone(), kind)), Some(q));
         }
         // (both callers walk right after: the walk's listing starts beside the record load)
         let ws = match Workspace::open_with(id, access.clone(), caps, Some(store.clone()), merged, true) {

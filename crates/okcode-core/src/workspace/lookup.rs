@@ -1196,7 +1196,7 @@ impl Workspace {
                     let ix = self.read_ix();
                     ix.pending.is_empty() && ix.flushing.is_empty()
                 };
-                Some(st.symbols_matching_as(&stream_key(&q, kind), &stream_filter(q.clone(), kind.map(String::from)), settled)?)
+                Some(st.symbols_matching_as(&stream_key(&q, kind), &stream_filter(q.clone(), kind.map(String::from)), Some(&q), settled)?)
             }
             _ => None,
         };

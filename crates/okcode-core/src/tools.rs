@@ -17,7 +17,7 @@ use okcode_analysis::grep as g;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 pub const LOOKUPS: &[&str] = &["code_map", "code_find", "code_callers", "code_impact", "code_grep", "code_glob", "code_outline", "code_read", "code_package", "code_ask"];
@@ -1552,10 +1552,9 @@ impl<'a> Cx<'a> {
                 None => by_file.push((f, vec![m])),
             }
         }
-        let start_of = |file: &str| -> Option<i64> {
-            // Map semantics: the LAST entry of a duplicated key wins
-            counts.iter().rev().find(|f| get(f, "file").as_str() == Some(file)).and_then(|f| get(f, "start").as_i64())
-        };
+        // Map semantics: the LAST entry of a duplicated key wins (one pass: `counts` lists every matching file)
+        let starts: HashMap<&str, Option<i64>> = counts.iter().filter_map(|f| Some((get(f, "file").as_str()?, get(f, "start").as_i64()))).collect();
+        let start_of = |file: &str| -> Option<i64> { starts.get(file).copied().flatten() };
         let with_context = matches.iter().any(|m| !list(m, "before").is_empty() || !list(m, "after").is_empty());
         struct Row {
             text: String,

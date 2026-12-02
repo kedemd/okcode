@@ -16,7 +16,8 @@ Agentless workspace tools for code: **find, read and edit code by name** in loca
 ## Requirements
 
 - Node.js ≥ 20 (for the library and npm's `okcode` command), or no Node at all for the standalone native `okcode` binary.
-- `@kedem/okdb` ^3.4.1 (a normal dependency; npm dedupes it with your own). A host that passes its own `db` must pass an
+- `@kedem/okdb` ^3.4.1 (a normal dependency; npm dedupes it with your own; a later 3.4.x such as the upcoming 3.4.2 is
+  faster, nothing requires it). A host that passes its own `db` must pass an
   okdb **v3** instance; a v2 `db` is refused (`OKCODE_OKDB_V3_REQUIRED`) — v2 hosts stay on okcode 0.2.
 - linux-x64 with glibc 2.28+ (Debian 11+, Ubuntu 20.04+, RHEL 8+), the one platform 2.0.0 bundles a native addon for.
   Elsewhere `require('@kedem/okcode')` throws `OKCODE_UNSUPPORTED_PLATFORM`. See [docs/NATIVE.md](docs/NATIVE.md).
@@ -152,7 +153,7 @@ fuller text (binding kinds, docs, spans, `at=`, scope prose). `code_callers` / `
 - edit: `edit`, `edit-batch`, `write`, `check`
 - manage: `status`, `sync [--force] [--no-wait]`, `reset --scope vectors|fts|all`, `embedders`, `workspaces`, `remove-workspace`, `stats`
 - flags: `--root`, `--store`, `--id`, `--fts full|symbols`, `--embedder-config FILE`, `--license FILE`, `--json`, `--full`
-- environment: `OKCODE_VERBOSE=1` prints which binary (path, version) runs and routes okdb's log to stderr; `OKDB_LICENSE_FILE` installs a license on every open.
+- environment: `OKCODE_VERBOSE=1` prints which binary (path, version) runs and routes okdb's log to stderr; `OKDB_LICENSE_FILE` installs a license on every open; `OKCODE_TRACE_OPEN=1` prints where an open's time goes. Diagnostics: `OKCODE_TS_WALK=cursor` reads TypeScript/TSX with tree-sitter's query cursor instead of okcode's direct tree walk, `OKCODE_TS_WALK=verify` runs both, reports a file where they differ and uses the cursor's result.
 
 Answers are compact: a path printed once over its rows, signatures without their keyword (`fn Signer.sign(self,
 value)`), no docs or `at=` except where the next command needs it (`read`, the edit receipts). callers and impact answer

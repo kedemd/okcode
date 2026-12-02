@@ -348,12 +348,15 @@ pub fn typescript_facts(path: &str, src: &str) -> Vec<Value> {
         return Vec::new();
     }
     let st = if p.ends_with(".tsx") { SourceType::tsx() } else { SourceType::ts() };
-    let alloc = Allocator::default();
-    let r = Parser::new(&alloc, src, st).parse();
-    if r.fatal_error || r.diagnostics.has_errors() {
-        return Vec::new();
-    }
-    facts(&Geo::new(src), &r.program)
+    crate::deep::on_deep_stack(src, || {
+        let alloc = Allocator::default();
+        let r = Parser::new(&alloc, src, st).parse();
+        if r.fatal_error || r.diagnostics.has_errors() {
+            return Vec::new();
+        }
+        facts(&Geo::new(src), &r.program)
+    })
+    .unwrap_or_default()
 }
 
 #[cfg(test)]

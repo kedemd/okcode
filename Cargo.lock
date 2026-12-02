@@ -654,6 +654,7 @@ dependencies = [
 name = "okcode-chunk"
 version = "0.0.1"
 dependencies = [
+ "okcode-js",
  "oxc_allocator",
  "oxc_ast",
  "oxc_parser",

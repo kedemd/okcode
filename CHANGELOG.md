@@ -228,6 +228,11 @@ the later CPU work). The licence tests skip on the published bundle (it trusts o
 
 **Fixes**
 
+- A malformed or truncated PHP file no longer aborts indexing. One such file (for example a class cut off in the middle
+  of a method) made every indexing command on its tree fail, every time. More generally, a file whose analysis fails
+  is now recorded as not parsed (shown by `coverage`, with no symbols) and indexing goes on with the other files; and a
+  very deeply nested JavaScript or TypeScript file (generated code, a long `else if` chain, thousands of open
+  brackets) is parsed without overflowing the stack, which used to end the whole process.
 - refs and importers listed the files of a freshly indexed workspace in the order the filesystem lists a directory
   (ext4: hash order), and in path order once the index came back from the store: the same question answered two ways.
   A fresh walk now installs the files in path order too.

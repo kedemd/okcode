@@ -47,6 +47,10 @@ pub struct Args<'a> {
 }
 
 pub fn validate_source(a: &Args) -> Result<Value, String> {
+    crate::deep::on_deep_stack(a.text, || validate_here(a)).unwrap_or_else(|| Err(crate::parse::TOO_DEEP.into()))
+}
+
+fn validate_here(a: &Args) -> Result<Value, String> {
     let is_js = lang_of(a.rel) == "javascript";
     let ext = okjs_owns(a.rel);
     if !is_js && !ext && !ts_lang_for(a.rel) {

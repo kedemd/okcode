@@ -1040,6 +1040,18 @@ pub fn extract(path: &str, src: Option<&str>) -> Result<Value, String> {
         return Ok(Value::Object(empty_record(path, lang, lines, false, true, Some(format!("{lang} \u{2014} searchable, no symbol extractor yet")))));
     }
     let analyzer = format!("{JS_ANALYZER_VERSION}+jsx:{JSX_TAG}");
+    crate::deep::on_deep_stack(src, || extract_parsed(path, lang, lines, src, &analyzer)).unwrap_or_else(|| {
+        let mut m = empty_record(path, lang, lines, false, true, Some(TOO_DEEP.into()));
+        m.insert("analyzerVersion".into(), json!(analyzer));
+        Ok(Value::Object(m))
+    })
+}
+
+/// Why a source that needs a deep stack was not parsed: no thread with that stack could be started.
+pub const TOO_DEEP: &str = "nested too deeply to parse";
+
+/// `extract` of a JavaScript source, from the parse on.
+fn extract_parsed(path: &str, lang: &str, lines: usize, src: &str, analyzer: &str) -> Result<Value, String> {
     let g = Geo::new(src);
     let alloc = Allocator::default();
     // script first, then module (an .mjs parsed as a script fails on `import`).
@@ -1090,6 +1102,10 @@ pub fn extract(path: &str, src: Option<&str>) -> Result<Value, String> {
 
 /// parse.js#parseSource: script first, then module; the last failure is the error (acorn's wording).
 pub fn check_parse_source(src: &str) -> Result<&'static str, String> {
+    crate::deep::on_deep_stack(src, || check_parse_source_here(src)).unwrap_or_else(|| Err(TOO_DEEP.into()))
+}
+
+fn check_parse_source_here(src: &str) -> Result<&'static str, String> {
     let g = Geo::new(src);
     let alloc = Allocator::default();
     if fail_of(&parse(&alloc, src, Goal::Script, false)).is_none() {
@@ -1104,6 +1120,10 @@ pub fn check_parse_source(src: &str) -> Result<&'static str, String> {
 
 /// parse.js#extractJavaScript: `{symbols, imports, exports, references}`; Err is the parse failure.
 pub fn extract_javascript_source(src: &str) -> Result<Value, String> {
+    crate::deep::on_deep_stack(src, || extract_javascript_source_here(src)).unwrap_or_else(|| Err(TOO_DEEP.into()))
+}
+
+fn extract_javascript_source_here(src: &str) -> Result<Value, String> {
     let g = Geo::new(src);
     let alloc = Allocator::default();
     let r = parse(&alloc, src, Goal::Script, false);

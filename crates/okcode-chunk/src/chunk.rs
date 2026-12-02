@@ -95,6 +95,10 @@ fn ext_of(rel: &str) -> String {
 // ── boundaries ──────────────────────────────────────────────────────────────
 
 fn parse_estree(text: &str, st: oxc_span::SourceType) -> Option<Value> {
+    okcode_js::deep::on_deep_stack(text, || parse_estree_here(text, st)).flatten()
+}
+
+fn parse_estree_here(text: &str, st: oxc_span::SourceType) -> Option<Value> {
     let alloc = oxc_allocator::Allocator::default();
     let ret = oxc_parser::Parser::new(&alloc, text, st).parse();
     if ret.diagnostics.has_errors() {

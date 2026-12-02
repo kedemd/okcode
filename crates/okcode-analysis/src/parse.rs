@@ -44,8 +44,46 @@ pub fn generic_js_symbols(path: &str, src: &str) -> Vec<Value> {
     }
 }
 
-/// parse.js#extract. Always returns the JS record shape (never fails: errors become `reason`).
+/// parse.js#extract. Always returns the JS record shape (never fails: errors become `reason`). A panic in an
+/// analyser fails this file only: it is recorded as not parsed (no symbols), with the panic's message as its reason,
+/// and the caller (one file of an index walk, a relink, a chunking) goes on.
+/// A deeply nested source is analysed on a thread with a stack big enough for it (okcode_js::deep).
 pub fn extract(path: &str, src: Option<&str>) -> Value {
+    let run = || match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| extract_unguarded(path, src))) {
+        Ok(v) => v,
+        Err(p) => failed_record(path, src, &*p),
+    };
+    match src {
+        Some(s) => okcode_js::deep::on_deep_stack(s, run).unwrap_or_else(|| {
+            let mut m = record(path, lang_of(path), s.split('\n').count(), false, true);
+            m.insert("reason".into(), json!(okcode_js::parse::TOO_DEEP));
+            m.insert("analyzerVersion".into(), json!(analyzer_version_for(path)));
+            Value::Object(m)
+        }),
+        None => run(),
+    }
+}
+
+/// The record of a file whose analysis panicked (`payload`: the panic's).
+pub fn failed_record(path: &str, src: Option<&str>, payload: &(dyn std::any::Any + Send)) -> Value {
+    let msg = payload.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| payload.downcast_ref::<String>().cloned()).unwrap_or_default();
+    let lines = src.map_or(0, |s| s.split('\n').count());
+    let mut m = record(path, lang_of(path), lines, false, true);
+    m.insert("reason".into(), json!(slice160(&format!("analysis failed: {msg}"))));
+    m.insert("analyzerVersion".into(), json!(analyzer_version_for(path)));
+    Value::Object(m)
+}
+
+/// Tests: a source that contains this text panics in `extract` (as a bug in an analyser would).
+#[doc(hidden)]
+pub static PANIC_MARK: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+fn extract_unguarded(path: &str, src: Option<&str>) -> Value {
+    if let (Some(m), Some(s)) = (PANIC_MARK.get(), src) {
+        if s.contains(m) {
+            panic!("test panic in {path}");
+        }
+    }
     let lang = lang_of(path);
     let Some(src) = src else {
         let mut m = record(path, lang, 0, false, false);

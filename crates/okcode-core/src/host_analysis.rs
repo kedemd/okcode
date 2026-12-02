@@ -62,8 +62,15 @@ fn claimant(rel: &str) -> Option<Arc<dyn Host>> {
 /// `extract(path, text)` as indexing runs it: the host's for a path it claims, else native.
 pub fn extract(rel: &str, text: Option<&str>) -> Value {
     if let (Some(t), Some(h)) = (text, claimant(rel)) {
-        if let Some(v) = h.extract(rel, t) {
-            return v;
+        // a panic fails this file only (okcode_analysis::extract does the same for the native analysers)
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.extract(rel, t))) {
+            Ok(Some(v)) => return v,
+            Ok(None) => {}
+            Err(p) => {
+                let mut v = okcode_analysis::parse::failed_record(rel, text, &*p);
+                v["analyzerVersion"] = analyzer_version_for(rel).map_or(Value::Null, Value::String);
+                return v;
+            }
         }
     }
     okcode_analysis::extract(rel, text)

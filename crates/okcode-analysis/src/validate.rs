@@ -55,6 +55,11 @@ pub fn validate_source(a: &ValidateArgs) -> Result<Value, String> {
 /// fallback result or a throw, `{id, diagnostics: [..]}` otherwise. When present it replaces the
 /// embedded okjs analysis and makes the file count as extension-owned; the status mapping stays here.
 pub fn validate_source_ext(a: &ValidateArgs, ext_outcome: Option<&Value>) -> Result<Value, String> {
+    // a deeply nested source is parsed on a thread with a stack big enough for it (okcode_js::deep)
+    okcode_js::deep::on_deep_stack(&a.text, || validate_here(a, ext_outcome)).unwrap_or_else(|| Err(okcode_js::parse::TOO_DEEP.into()))
+}
+
+fn validate_here(a: &ValidateArgs, ext_outcome: Option<&Value>) -> Result<Value, String> {
     let rel = a.rel.as_str();
     let text = a.text.as_str();
     let is_js = okcode_js::parse::lang_of(rel) == "javascript";

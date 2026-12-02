@@ -1299,10 +1299,16 @@ fn show_matches(tags: &[TagCaps], imports: &[ImportCaps]) -> (Vec<String>, Vec<S
 /// pytags.rs, phptags.rs and tstags.rs: what tests/{pytags,phptags,tstags}.rs hold the two to.
 #[doc(hidden)]
 pub fn extract_for_by_queries(id: &str, path: &str, text: &str) -> Result<Value, String> {
+    // reset on the way out, a panic included (tests catch them and go on on the same thread)
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BY_QUERIES.with(|q| q.set(false));
+        }
+    }
     BY_QUERIES.with(|q| q.set(true));
-    let r = extract_for(id, path, text);
-    BY_QUERIES.with(|q| q.set(false));
-    r
+    let _reset = Reset;
+    extract_for(id, path, text)
 }
 
 /// A TypeScript/TSX file's tags and imports matches as text, from tstags.rs (`direct`) or from the query cursor: what

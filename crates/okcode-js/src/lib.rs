@@ -1,5 +1,6 @@
 //! okcode-js — the generic extract paths and JS extraction of analysis/parse.js, and the JS syntax
 //! gate of analysis/validate.js. Parsing is oxc.
+pub mod deep;
 pub mod parse;
 pub mod template_balance;
 pub mod text;

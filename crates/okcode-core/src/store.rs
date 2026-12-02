@@ -2258,18 +2258,21 @@ impl Store {
         }
         let parts = bounds.len() + 1;
         let bounds = &bounds;
+        let range = move |i: usize| -> Result<(bool, V)> {
+            let mut v = make();
+            let (from, to) = (i.checked_sub(1).map(|j| &bounds[j]), bounds.get(i));
+            let ok = self.scan_rows_raw_range(ty, from, to, &mut |k, p| visit(&mut v, k, p))?;
+            Ok((ok, v))
+        };
         let got: Vec<Result<(bool, V)>> = std::thread::scope(|s| {
-            let hs: Vec<_> = (0..parts)
-                .map(|i| {
-                    s.spawn(move || -> Result<(bool, V)> {
-                        let mut v = make();
-                        let (from, to) = (i.checked_sub(1).map(|j| &bounds[j]), bounds.get(i));
-                        let ok = self.scan_rows_raw_range(ty, from, to, &mut |k, p| visit(&mut v, k, p))?;
-                        Ok((ok, v))
-                    })
+            // (a range the OS gives no thread for is read here, after the others are started)
+            let hs: Vec<_> = (0..parts).map(|i| (i, std::thread::Builder::new().spawn_scoped(s, move || range(i)).ok())).collect();
+            hs.into_iter()
+                .map(|(i, h)| match h {
+                    Some(h) => h.join().unwrap_or_else(|_| Err(Error::msg("a range scan panicked"))),
+                    None => range(i),
                 })
-                .collect();
-            hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(Error::msg("a range scan panicked")))).collect()
+                .collect()
         });
         let mut out = Vec::with_capacity(parts);
         for r in got {

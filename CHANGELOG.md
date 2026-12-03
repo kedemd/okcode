@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-03
+
 Read [docs/UPGRADING.md](docs/UPGRADING.md) first: `close()` is now final, okcode runs its calls on its own threads, files
 created outside okcode are seen without a sync, and the first call-graph query after the upgrade relinks everything.
 

@@ -1,7 +1,7 @@
 {
     "name": "@kedem/okcode",
-    "version": "1.1.0",
-    "description": "Agentless workspace tools: find, read and edit code by name in local or remote workspaces \u2014 indexed with okdb (symbols, full-text, embeddings), content never copied.",
+    "version": "2.0.0",
+    "description": "Agentless workspace tools: find, read and edit code by name in local or remote workspaces — indexed with okdb (symbols, full-text, embeddings), content never copied.",
     "main": "lib/okcode.js",
     "bin": {
         "okcode": "bin/okcode.js"
